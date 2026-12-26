@@ -70,21 +70,60 @@ window.CritterMonitorView = (() => {
       modelMeta.textContent = "Start your shared Qwen launcher to enable free local Mochi runs.";
     }
 
-    // 5-Hour Rolling Agent Usage Cards
+    // Paid Subscription Quotas (5h + Weekly Remaining) & Agent Usage Cards
+    const quotas = data.subscription_quotas || {};
     const providers = [
-      { id: "qwen", title: "🐹 Mochi (Qwen)", tier: "Free Local GPU", color: "#f497a9" },
-      { id: "codex", title: "🦊 Bolt (Codex)", tier: "5h Rolling Quota", color: "#6ec4db" },
-      { id: "gemini", title: "🐰 Nova (Gemini)", tier: "5h Rolling Quota", color: "#b592e8" },
+      { id: "qwen", title: "🐹 Mochi (Qwen)", tier: "Free Local GPU", color: "#f497a9", paid: false },
+      { id: "codex", title: "🦊 Bolt (Codex)", tier: "Paid Subscription", color: "#6ec4db", paid: true },
+      { id: "gemini", title: "🐰 Nova (Gemini)", tier: "Paid Subscription", color: "#b592e8", paid: true },
     ];
     const provSettings = (settings && settings.providers) || {};
+
+    function quotaBarHtml(label, win) {
+      if (!win || win.remaining_percent == null) {
+        return `<div class="quota-row"><div class="quota-head"><span>${label}</span><span>N/A</span></div></div>`;
+      }
+      const rem = Math.max(0, Math.min(100, Number(win.remaining_percent)));
+      const barCol = rem >= 50 ? "#5c916d" : rem >= 20 ? "#e69d3e" : "#d95f76";
+      const resetNote = win.resets_in || "";
+      return `
+        <div class="quota-row">
+          <div class="quota-head">
+            <span>${label}</span>
+            <strong style="color:${barCol}">${rem.toFixed(rem % 1 === 0 ? 0 : 1)}% left</strong>
+          </div>
+          <div class="quota-track"><div class="quota-fill" style="width:${rem}%;background:${barCol}"></div></div>
+          ${resetNote ? `<div class="quota-meta"><span>${win.window_reset ? "✨ Window refreshed" : "Rolling window"}</span><span>${resetNote}</span></div>` : ""}
+        </div>`;
+    }
+
     document.getElementById("usageGrid").innerHTML = providers.map((p) => {
       const u = usage[p.id] || {};
       const cfg = provSettings[p.id] || {};
+      const q = quotas[p.id];
       const enabledLabel = cfg.enabled === false ? "⛔ Disabled" : `✅ ${cfg.model || "auto"} (${cfg.effort || "low"})`;
+      let tierChip = p.tier;
+      let quotaHtml = "";
+      if (p.paid) {
+        if (q && q.available) {
+          tierChip = `${q.plan_type || "Paid"} · Live`;
+          quotaHtml = `
+            <div class="quota-block">
+              ${quotaBarHtml("⏱️ 5-Hour Remaining", q.five_hour)}
+              ${quotaBarHtml("📅 Weekly Remaining", q.weekly)}
+            </div>`;
+        } else if (q && q.loading) {
+          tierChip = "Loading...";
+          quotaHtml = `<div class="quota-block"><div class="helper-text">⏳ ${q.error || "Fetching live quota..."}</div></div>`;
+        } else {
+          quotaHtml = `<div class="quota-block"><div class="helper-text">Quota unavailable: ${(q && q.error) || "no telemetry yet"}</div></div>`;
+        }
+      }
       return `
         <div class="usage-card" style="border-top: 3px solid ${p.color}">
-          <div class="usage-top"><span>${p.title}</span><span class="soft-chip">${p.tier}</span></div>
+          <div class="usage-top"><span>${p.title}</span><span class="soft-chip">${tierChip}</span></div>
           <div class="helper-text">${enabledLabel}</div>
+          ${quotaHtml}
           <div class="usage-stats">
             <div><strong>${u.runs_5h || 0}</strong>Runs (last 5h)</div>
             <div><strong>${(u.est_output_tokens_5h || 0).toLocaleString()}</strong>Est. out tok (5h)</div>
@@ -115,10 +154,11 @@ window.CritterMonitorView = (() => {
     document.getElementById("monitorUpdatedChip").textContent = `Updated ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}`;
   }
 
-  async function refresh() {
+  async function refresh(forceQuota = false) {
     if (!activeOfficeId) return;
+    const qSuffix = forceQuota ? "?refresh=1" : "";
     const [telRes, docRes, setRes, stateRes] = await Promise.all([
-      fetch(`/api/offices/${activeOfficeId}/telemetry`),
+      fetch(`/api/offices/${activeOfficeId}/telemetry${qSuffix}`),
       fetch("/api/doctor"),
       fetch(`/api/offices/${activeOfficeId}/settings`),
       fetch(`/api/offices/${activeOfficeId}/state`),
@@ -205,7 +245,7 @@ window.CritterMonitorView = (() => {
     rngKg.addEventListener("input", () => { document.getElementById("lblKgChars").textContent = rngKg.value; scheduleSaveTuning(); });
     rngTo.addEventListener("input", () => { document.getElementById("lblTimeout").textContent = rngTo.value; scheduleSaveTuning(); });
     chkHi.addEventListener("change", scheduleSaveTuning);
-    document.getElementById("btnRefreshMonitor").addEventListener("click", refresh);
+    document.getElementById("btnRefreshMonitor").addEventListener("click", () => refresh(true));
     document.getElementById("btnQwenStart").addEventListener("click", () => controlQwenServer("start"));
     document.getElementById("btnQwenRestart").addEventListener("click", () => controlQwenServer("restart"));
     document.getElementById("btnQwenStop").addEventListener("click", () => controlQwenServer("stop"));

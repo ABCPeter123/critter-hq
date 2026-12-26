@@ -109,7 +109,8 @@ def _make_handler(app: CritterApp):
                 return
             if path == "/api/telemetry":
                 oid = (qs.get("office_id") or [None])[0]
-                self._send_json(HTTPStatus.OK, app.telemetry.snapshot(office_id=oid))
+                refresh = (qs.get("refresh") or ["0"])[0] == "1"
+                self._send_json(HTTPStatus.OK, app.telemetry.snapshot(office_id=oid, force_quota_refresh=refresh))
                 return
             if path.startswith("/api/logs/"):
                 fname = path[len("/api/logs/"):]
@@ -173,7 +174,8 @@ def _make_handler(app: CritterApp):
                     return
 
                 if sub == "telemetry":
-                    self._send_json(HTTPStatus.OK, app.telemetry.snapshot(office_id=office_id))
+                    refresh = (qs.get("refresh") or ["0"])[0] == "1"
+                    self._send_json(HTTPStatus.OK, app.telemetry.snapshot(office_id=office_id, force_quota_refresh=refresh))
                     return
 
                 if sub == "shell":

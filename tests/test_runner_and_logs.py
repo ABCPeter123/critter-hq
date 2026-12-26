@@ -15,6 +15,7 @@ from critter_hq.core.context_guard import (
 from critter_hq.orchestrator.engine import OfficeOrchestrator
 from critter_hq.runners.cli_runner import RunResult, build_headless_invocation, clean_stderr_lines
 from critter_hq.store.db import CritterStore
+from critter_hq.telemetry.monitor import _parse_agy_usage_json, _read_codex_quota
 
 
 class TestRunnerAndDiagnostics(unittest.TestCase):
@@ -27,6 +28,8 @@ class TestRunnerAndDiagnostics(unittest.TestCase):
         self.assertEqual(model, "local-agent")
         self.assertEqual(stdin_text, multiline)
         self.assertIn("--bare", argv)
+        self.assertIn("--exclude-tools", argv)
+        self.assertIn("get_goal", argv)
         self.assertIn("stream-json", argv)
         # Prompt must NEVER be passed as an argv element (prevents Windows .cmd \n truncation!)
         self.assertFalse(any("\n" in a for a in argv))
@@ -155,6 +158,43 @@ class TestRunnerAndDiagnostics(unittest.TestCase):
         self.assertNotIn("Node.js 24.13.0", cleaned)
         self.assertNotIn("Could not find files", cleaned)
         self.assertIn("ECONNREFUSED 127.0.0.1:8081", cleaned)
+
+    def test_subscription_quota_parsers_for_codex_and_gemini(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sess = Path(td) / "2026" / "12" / "26"
+            sess.mkdir(parents=True)
+            rollout = sess / "rollout-sample.jsonl"
+            now_epoch = 1798250000.0
+            rollout.write_text(
+                '{"timestamp":"2026-12-26T00:00:00Z","payload":{"rate_limits":{'
+                '"plan_type":"plus",'
+                '"primary":{"used_percent":24.0,"window_minutes":300,"resets_at":1798253600},'
+                '"secondary":{"used_percent":94.0,"window_minutes":10080,"resets_at":1798336400}'
+                '}}}\n',
+                encoding="utf-8",
+            )
+            codex = _read_codex_quota(sessions_dir=Path(td), now_epoch=now_epoch)
+            self.assertTrue(codex["available"])
+            self.assertEqual(codex["five_hour"]["remaining_percent"], 76.0)
+            self.assertEqual(codex["weekly"]["remaining_percent"], 6.0)
+            self.assertIn("resets in", codex["five_hour"]["resets_in"])
+
+            # After the 5h reset timestamp passes, remaining automatically refreshes to 100%
+            codex_after = _read_codex_quota(sessions_dir=Path(td), now_epoch=1798260000.0)
+            self.assertEqual(codex_after["five_hour"]["remaining_percent"], 100.0)
+            self.assertTrue(codex_after["five_hour"]["window_reset"])
+            self.assertEqual(codex_after["weekly"]["remaining_percent"], 6.0)
+
+        agy_json = (
+            '{"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":['
+            '{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.88,"reset_time":"2027-01-01T21:50:35Z"},'
+            '{"id":"gemini-5h","window":"5h","remaining_fraction":0.613,"reset_time":"2026-12-26T10:04:53Z"}'
+            ']}]}}}'
+        )
+        gem = _parse_agy_usage_json(agy_json, now_epoch=1798272000.0)
+        self.assertTrue(gem["available"])
+        self.assertEqual(gem["five_hour"]["remaining_percent"], 61.3)
+        self.assertEqual(gem["weekly"]["remaining_percent"], 88.0)
 
 
 if __name__ == "__main__":

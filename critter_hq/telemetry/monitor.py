@@ -1,10 +1,12 @@
-"""Ultra-light system & LLM telemetry collector (ctypes RAM/CPU, nvidia-smi GPU/VRAM, llama-server Qwen slots, SQLite usage)."""
+"""Ultra-light system & LLM telemetry collector (ctypes RAM/CPU, nvidia-smi GPU/VRAM, llama-server Qwen slots, live paid quotas, SQLite usage)."""
 from __future__ import annotations
 
 import ctypes
+import datetime as dt
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -17,6 +19,7 @@ from critter_hq.core.policy import DEFAULT_QWEN_BASE_URL
 from critter_hq.store.db import CritterStore
 
 SANDBOX_LAUNCHER = Path(r"E:\workspace\orca-qwen-sandbox\start_shared_qwen.py")
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 class _MEMORYSTATUSEX(ctypes.Structure):
@@ -54,15 +57,199 @@ def _resolve_qwen_key() -> str:
     return "local-agent"
 
 
-class TelemetryCollector:
-    """Zero-bloat cached hardware + Qwen context + agent credit telemetry collector."""
+def _format_reset_in(reset_epoch: float | None, now_epoch: float) -> str:
+    if reset_epoch is None:
+        return ""
+    delta = int(reset_epoch - now_epoch)
+    if delta <= 0:
+        return "Reset (full)"
+    days, rem = divmod(delta, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins = max(1, rem // 60)
+    if days > 0:
+        return f"resets in {days}d {hours}h"
+    if hours > 0:
+        return f"resets in {hours}h {mins}m"
+    return f"resets in {mins}m"
 
-    def __init__(self, store: CritterStore, cache_ttl_s: float = 2.5) -> None:
+
+def _parse_iso_epoch(ts: str | None) -> float | None:
+    if not ts:
+        return None
+    try:
+        return dt.datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _build_window_quota(
+    *,
+    remaining_percent: float,
+    reset_epoch: float | None,
+    now_epoch: float,
+    reset_iso: str = "",
+) -> dict[str, Any]:
+    window_reset = reset_epoch is not None and now_epoch >= reset_epoch
+    rem = 100.0 if window_reset else round(max(0.0, min(100.0, remaining_percent)), 1)
+    iso = reset_iso
+    if not iso and reset_epoch is not None:
+        iso = dt.datetime.fromtimestamp(reset_epoch, tz=dt.timezone.utc).isoformat().replace("+00:00", "Z")
+    return {
+        "remaining_percent": rem,
+        "used_percent": round(max(0.0, min(100.0, 100.0 - rem)), 1),
+        "resets_at": iso,
+        "resets_in": _format_reset_in(reset_epoch, now_epoch),
+        "window_reset": window_reset,
+    }
+
+
+def _read_codex_quota(sessions_dir: Path | None = None, now_epoch: float | None = None) -> dict[str, Any]:
+    """Read Codex 5-hour & weekly rolling rate_limits from the newest local Codex rollout session."""
+    now_ts = time.time() if now_epoch is None else now_epoch
+    base_dir = sessions_dir if sessions_dir is not None else (Path.home() / ".codex" / "sessions")
+    if not base_dir.is_dir():
+        return {"available": False, "source": "codex-session", "error": "No local Codex sessions found"}
+
+    try:
+        files = sorted(base_dir.rglob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:8]
+    except OSError as exc:
+        return {"available": False, "source": "codex-session", "error": str(exc)}
+
+    for fpath in files:
+        try:
+            # Read tail chunks first (rollout files can be multi-MB; latest rate_limits is near EOF)
+            size = fpath.stat().st_size
+            read_bytes = min(size, 512 * 1024)
+            with fpath.open("rb") as fh:
+                if size > read_bytes:
+                    fh.seek(size - read_bytes)
+                chunk = fh.read().decode("utf-8", errors="ignore")
+            lines = chunk.splitlines()
+            for raw in reversed(lines):
+                if '"rate_limits"' not in raw:
+                    continue
+                try:
+                    ev = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                payload = ev.get("payload") if isinstance(ev, dict) else None
+                rl = payload.get("rate_limits") if isinstance(payload, dict) else None
+                if not isinstance(rl, dict):
+                    continue
+                five_hour = None
+                weekly = None
+                for key in ("primary", "secondary"):
+                    bucket = rl.get(key)
+                    if not isinstance(bucket, dict) or bucket.get("used_percent") is None:
+                        continue
+                    win_min = int(bucket.get("window_minutes") or 0)
+                    rem_pct = 100.0 - float(bucket["used_percent"])
+                    rst = float(bucket["resets_at"]) if bucket.get("resets_at") is not None else None
+                    entry = _build_window_quota(remaining_percent=rem_pct, reset_epoch=rst, now_epoch=now_ts)
+                    if win_min <= 360 or (key == "primary" and five_hour is None):
+                        five_hour = entry
+                    else:
+                        weekly = entry
+                if five_hour or weekly:
+                    return {
+                        "available": True,
+                        "source": "codex-session",
+                        "plan_type": str(rl.get("plan_type") or "subscription").title(),
+                        "as_of": str(ev.get("timestamp") or ""),
+                        "five_hour": five_hour,
+                        "weekly": weekly,
+                    }
+        except OSError:
+            continue
+
+    return {"available": False, "source": "codex-session", "error": "No Codex rate-limit snapshot found yet"}
+
+
+def _parse_agy_usage_json(raw_text: str, now_epoch: float | None = None) -> dict[str, Any]:
+    """Parse `agy usage --json` output into normalized 5-hour & weekly remaining quota objects."""
+    now_ts = time.time() if now_epoch is None else now_epoch
+    try:
+        doc = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        return {"available": False, "source": "agy-usage", "error": f"Invalid agy usage JSON: {exc}"}
+
+    groups = (((doc.get("command") or {}).get("data") or {}).get("groups")) or []
+    target_group = None
+    for g in groups:
+        if isinstance(g, dict) and "gemini" in str(g.get("name") or "").lower():
+            target_group = g
+            break
+    if target_group is None and groups and isinstance(groups[0], dict):
+        target_group = groups[0]
+    if not target_group:
+        return {"available": False, "source": "agy-usage", "error": "No quota groups returned by agy usage"}
+
+    five_hour = None
+    weekly = None
+    for b in target_group.get("buckets") or []:
+        if not isinstance(b, dict) or b.get("remaining_fraction") is None:
+            continue
+        rem_pct = float(b["remaining_fraction"]) * 100.0
+        reset_iso = str(b.get("reset_time") or "")
+        reset_epoch = _parse_iso_epoch(reset_iso)
+        entry = _build_window_quota(
+            remaining_percent=rem_pct, reset_epoch=reset_epoch, now_epoch=now_ts, reset_iso=reset_iso
+        )
+        win = str(b.get("window") or "").lower()
+        bid = str(b.get("id") or "").lower()
+        if win == "5h" or "5h" in bid:
+            five_hour = entry
+        elif win == "weekly" or "week" in bid:
+            weekly = entry
+
+    if not five_hour and not weekly:
+        return {"available": False, "source": "agy-usage", "error": "No 5h/weekly buckets found"}
+
+    return {
+        "available": True,
+        "source": "agy-usage",
+        "plan_type": str(target_group.get("name") or "Gemini"),
+        "as_of": dt.datetime.fromtimestamp(now_ts, tz=dt.timezone.utc).isoformat().replace("+00:00", "Z"),
+        "five_hour": five_hour,
+        "weekly": weekly,
+    }
+
+
+def _read_gemini_quota(agy_exe: str | None = None, now_epoch: float | None = None) -> dict[str, Any]:
+    """Query `agy usage --json` for live Gemini 5-hour & weekly remaining subscription quotas."""
+    exe = agy_exe or shutil.which("agy.exe") or shutil.which("agy")
+    if not exe:
+        fallback = Path(os.environ.get("LOCALAPPDATA", "")) / "agy" / "bin" / "agy.exe"
+        if fallback.is_file():
+            exe = str(fallback)
+    if not exe:
+        return {"available": False, "source": "agy-usage", "error": "agy CLI not found"}
+    try:
+        kwargs: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 8.0, "encoding": "utf-8", "errors": "replace"}
+        if sys.platform == "win32":
+            kwargs["creationflags"] = _CREATE_NO_WINDOW
+        proc = subprocess.run([exe, "usage", "--json"], **kwargs)
+        if proc.returncode != 0 or not (proc.stdout or "").strip():
+            err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:160]
+            return {"available": False, "source": "agy-usage", "error": err}
+        return _parse_agy_usage_json(proc.stdout.strip(), now_epoch=now_epoch)
+    except Exception as exc:
+        return {"available": False, "source": "agy-usage", "error": str(exc)[:160]}
+
+
+class TelemetryCollector:
+    """Zero-bloat cached hardware + Qwen context + live subscription quota + SQLite usage collector."""
+
+    def __init__(self, store: CritterStore, cache_ttl_s: float = 2.5, quota_ttl_s: float = 45.0) -> None:
         self.store = store
         self.cache_ttl_s = cache_ttl_s
+        self.quota_ttl_s = quota_ttl_s
         self._lock = threading.Lock()
         self._last_cpu_times: tuple[int, int, int] | None = None
         self._cached_hw: tuple[float, dict[str, Any]] | None = None
+        self._cached_codex_quota: tuple[float, dict[str, Any]] | None = None
+        self._cached_gemini_quota: tuple[float, dict[str, Any]] | None = None
+        self._gemini_refreshing = False
 
     def _read_ram(self) -> dict[str, Any]:
         if sys.platform == "win32":
@@ -211,10 +398,56 @@ class TelemetryCollector:
             pass
         return info
 
-    def snapshot(self, office_id: str | None = None) -> dict[str, Any]:
+    def _refresh_gemini_quota_async(self) -> None:
+        def _worker() -> None:
+            try:
+                data = _read_gemini_quota()
+                with self._lock:
+                    self._cached_gemini_quota = (time.monotonic(), data)
+            finally:
+                with self._lock:
+                    self._gemini_refreshing = False
+
+        with self._lock:
+            if self._gemini_refreshing:
+                return
+            self._gemini_refreshing = True
+        threading.Thread(target=_worker, daemon=True, name="critter-gemini-quota").start()
+
+    def _get_subscription_quotas(self, *, force_refresh: bool = False) -> dict[str, Any]:
         now = time.monotonic()
         with self._lock:
-            if self._cached_hw and (now - self._cached_hw[0]) < self.cache_ttl_s:
+            codex_entry = self._cached_codex_quota
+            gemini_entry = self._cached_gemini_quota
+            gemini_busy = self._gemini_refreshing
+
+        if force_refresh or not codex_entry or (now - codex_entry[0]) >= self.quota_ttl_s:
+            codex = _read_codex_quota()
+            with self._lock:
+                self._cached_codex_quota = (now, codex)
+        else:
+            codex = codex_entry[1]
+
+        gemini_stale = force_refresh or not gemini_entry or (now - gemini_entry[0]) >= self.quota_ttl_s
+        if gemini_stale and not gemini_busy:
+            self._refresh_gemini_quota_async()
+
+        if gemini_entry:
+            gemini = gemini_entry[1]
+        else:
+            gemini = {
+                "available": False,
+                "loading": True,
+                "source": "agy-usage",
+                "error": "Fetching live Gemini quota...",
+            }
+
+        return {"codex": codex, "gemini": gemini}
+
+    def snapshot(self, office_id: str | None = None, *, force_quota_refresh: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            if not force_quota_refresh and self._cached_hw and (now - self._cached_hw[0]) < self.cache_ttl_s:
                 hw = self._cached_hw[1]
             else:
                 hw = {
@@ -226,8 +459,10 @@ class TelemetryCollector:
                 self._cached_hw = (now, hw)
 
         usage = self.store.get_usage_summary(office_id=office_id, window_hours=5)
+        quotas = self._get_subscription_quotas(force_refresh=force_quota_refresh)
         return {
             "ok": True,
             **hw,
             "usage": usage,
+            "subscription_quotas": quotas,
         }

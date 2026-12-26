@@ -159,6 +159,7 @@ def build_headless_invocation(
             "--openai-base-url", base_url,
             "--openai-api-key", key,
             "--approval-mode", approval,
+            "--exclude-tools", "get_goal", "update_goal", "notebook_edit",
             "-o", "stream-json",
         ]
         env_overrides["OPENAI_BASE_URL"] = base_url

@@ -7,15 +7,28 @@ from typing import Any
 from critter_hq.store.db import CritterStore
 
 STOPWORDS = frozenset({
-    "the", "and", "for", "with", "that", "this", "from", "into", "about", "what", "where",
-    "when", "how", "why", "can", "could", "should", "would", "please", "make", "fix", "add",
-    "update", "check", "find", "show", "read", "run", "using", "use", "files", "file", "code",
+    "to", "in", "on", "of", "is", "be", "do", "my", "we", "it", "or", "as", "at", "by", "an",
+    "so", "up", "no", "if", "us", "he", "me", "am", "are", "was", "has", "had", "not", "all",
+    "any", "out", "now", "our", "you", "your", "the", "and", "for", "with", "that", "this",
+    "from", "into", "about", "what", "where", "when", "how", "why", "can", "could", "should",
+    "would", "please", "make", "fix", "add", "update", "check", "find", "show", "read", "run",
+    "using", "use", "files", "file", "code", "want", "see", "need", "just", "also", "more",
+    "some", "like", "them", "they", "their", "there", "here", "very", "much", "hte", "teh",
+    "get", "set", "amount", "thing", "things", "display",
 })
 
 
 def _fts_query_terms(query: str) -> str:
     tokens = re.findall(r"[A-Za-z0-9_]{2,}", query.lower())
-    filtered = [t for t in tokens if t not in STOPWORDS]
+    seen: set[str] = set()
+    filtered: list[str] = []
+    for t in tokens:
+        if t in STOPWORDS or t in seen or len(t) < 3:
+            continue
+        seen.add(t)
+        filtered.append(t)
+    if not filtered:
+        filtered = [t for t in tokens if t not in STOPWORDS]
     chosen = filtered[:10] or tokens[:6]
     if not chosen:
         return ""

@@ -68,6 +68,14 @@ class TestKnowledgeGraph(unittest.TestCase):
         self.assertIn("core_math.py", pkt["packet"])
         self.assertIn("Blast radius", pkt["packet"])
 
+    def test_stopwords_filter_short_filler_words(self) -> None:
+        from critter_hq.kg.query import _fts_query_terms
+        expr = _fts_query_terms("i want to display the monitor for paid agents")
+        self.assertNotIn('"to"*', expr)
+        self.assertNotIn('"want"*', expr)
+        self.assertIn('"monitor"*', expr)
+        self.assertIn('"paid"*', expr)
+
 
 if __name__ == "__main__":
     unittest.main()
