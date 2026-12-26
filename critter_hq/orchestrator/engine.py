@@ -317,6 +317,32 @@ class OfficeOrchestrator:
                     prev_id = t["task_id"]
                 return run, tasks
 
+        def _blueprint_prompt(obj: str) -> str:
+            return (
+                "Write a precise, copy-paste-ready IMPLEMENTATION BLUEPRINT for a small local coding agent (Mochi) "
+                "to execute with exact `edit`/`write_file` tool calls. Do NOT modify any files yourself.\n"
+                "Inspect the exact relevant files first, then output ONLY:\n"
+                "1. Exact relative file path(s) to edit\n"
+                "2. For each edit: exact TARGET snippet (copied verbatim from the file) and exact REPLACEMENT snippet\n"
+                "3. Exact single verification command to run (e.g. pytest / unittest / python -B scripts/ci.py)\n"
+                "Keep it concise and 100% grounded in the real files — no vague advice.\n\n"
+                f"TASK: {obj}"
+            )
+
+        def _pick_planner(preferred: str | None = None) -> dict[str, str] | None:
+            order = [preferred] if preferred else ["gemini", "codex"]
+            for p in order:
+                if p and settings["providers"].get(p, {}).get("enabled"):
+                    return resolve_route(
+                        settings,
+                        task_type="architecture",
+                        explicit_provider=p,
+                        model_override=model,
+                        effort_override=effort,
+                        allow_high_cost=allow_high_cost,
+                    )
+            return None
+
         tasks = []
         if strategy_key == "auto":
             primary = resolve_route(
@@ -326,7 +352,28 @@ class OfficeOrchestrator:
                 effort_override=effort,
                 allow_high_cost=allow_high_cost,
             )
-            if inferred_type == "review":
+            # Planner -> Mochi pipeline for EDIT tasks: paid agent writes exact blueprint, free local Mochi implements!
+            if mode != "read-only" and settings["providers"]["qwen"]["enabled"] and primary["provider"] == "qwen":
+                planner_route = _pick_planner()
+                if planner_route is not None:
+                    coder_route = resolve_route(settings, task_type="coding", explicit_provider="qwen")
+                    t1 = make_task(
+                        f"Blueprint: {objective[:52]}",
+                        _blueprint_prompt(objective),
+                        planner_route,
+                        "read-only",
+                    )
+                    t2 = make_task(
+                        f"Implement: {objective[:52]}",
+                        f"Execute the exact Implementation Blueprint from your teammate handoff to complete: {objective}",
+                        coder_route,
+                        mode,
+                        deps=[t1["task_id"]],
+                    )
+                    tasks.extend([t1, t2])
+                else:
+                    tasks.append(make_task(objective[:72], objective, primary, mode))
+            elif inferred_type == "review":
                 # Do a free local pass if qwen is enabled and different from reviewer, then review!
                 if settings["providers"]["qwen"]["enabled"] and primary["provider"] != "qwen":
                     first = resolve_route(settings, task_type="analysis", explicit_provider="qwen")
@@ -343,6 +390,23 @@ class OfficeOrchestrator:
                     tasks.append(make_task(objective[:72], objective, primary, mode))
             else:
                 tasks.append(make_task(objective[:72], objective, primary, mode))
+
+        elif strategy_key in ("planner-then-mochi", "gemini-then-qwen", "codex-then-qwen"):
+            pref = "gemini" if strategy_key.startswith("gemini") else ("codex" if strategy_key.startswith("codex") else None)
+            planner_route = _pick_planner(pref)
+            coder_route = resolve_route(settings, task_type="coding", explicit_provider="qwen")
+            if planner_route is not None:
+                t1 = make_task(f"Blueprint: {objective[:52]}", _blueprint_prompt(objective), planner_route, "read-only")
+                t2 = make_task(
+                    f"Implement: {objective[:52]}",
+                    f"Execute the exact Implementation Blueprint from your teammate handoff to complete: {objective}",
+                    coder_route,
+                    mode,
+                    deps=[t1["task_id"]],
+                )
+                tasks.extend([t1, t2])
+            else:
+                tasks.append(make_task(objective[:72], objective, coder_route, mode))
 
         elif strategy_key in ("qwen-only", "qwen", "codex-only", "codex", "gemini-only", "gemini"):
             explicit = strategy_key.replace("-only", "")
@@ -737,19 +801,55 @@ class OfficeOrchestrator:
             kg_packet = build_context_packet(self.store, office_id, task["prompt"], max_chars=kg_budget)
 
             upstream_notes = ""
+            has_blueprint = False
             if task["deps"]:
                 parts = []
                 for dep_id in task["deps"]:
                     dep = by_id.get(dep_id)
                     if dep and dep.get("result_summary"):
-                        parts.append(f"[Teammate handoff]: {dep['result_summary'][:1400]}")
+                        # Keep full exact edit blueprints (up to 6,000 chars) so Mochi never loses target/replacement blocks!
+                        parts.append(f"[Teammate handoff]: {dep['result_summary'][:6000]}")
                 if parts:
+                    has_blueprint = True
                     upstream_notes = "\n\n=== TEAMMATE HANDOFF ===\n" + "\n".join(parts)
 
+            # For solo Qwen runs without an upstream blueprint, pre-inject compact slices of top 2 matched files
+            # so Mochi can edit directly instead of burning turns on broad glob/grep loops.
+            snippet_block = ""
+            if provider == "qwen" and not has_blueprint and kg_packet.get("matched_files"):
+                chunks: list[str] = []
+                total_chars = 0
+                for rel in kg_packet["matched_files"][:2]:
+                    fp = workspace / rel
+                    if not fp.is_file():
+                        continue
+                    try:
+                        raw_lines = fp.read_text(encoding="utf-8", errors="ignore").splitlines()
+                    except OSError:
+                        continue
+                    excerpt = "\n".join(f"{i+1}: {ln}" for i, ln in enumerate(raw_lines[:100]))
+                    if total_chars + len(excerpt) > 3600:
+                        excerpt = excerpt[: max(0, 3600 - total_chars)]
+                    if excerpt:
+                        chunks.append(f"--- {rel} (first 100 lines) ---\n{excerpt}")
+                        total_chars += len(excerpt)
+                    if total_chars >= 3600:
+                        break
+                if chunks:
+                    snippet_block = "\n\n=== PRELOADED FILE SLICES ===\n" + "\n".join(chunks)
+
+            coder_guidance = (
+                "Apply the exact TARGET -> REPLACEMENT edits from TEAMMATE HANDOFF directly using `edit`/`write_file` "
+                "(do NOT scan directories or re-read unrelated files). Then run the verification command and reply concisely "
+                "with files changed and test result."
+                if (provider == "qwen" and has_blueprint and task["mode"] != "read-only")
+                else "Respond concisely with verified facts and exact file paths."
+            )
+
             full_prompt = (
-                f"{kg_packet['packet']}{upstream_notes}\n\n"
+                f"{kg_packet['packet']}{snippet_block}{upstream_notes}\n\n"
                 f"=== TASK ({task['mode']}) ===\n{task['prompt']}\n\n"
-                "Respond concisely with verified facts and exact file paths."
+                f"{coder_guidance}"
             )
 
             # Pre-flight Zero-Loss Context Window Guard for local Qwen!
@@ -760,12 +860,13 @@ class OfficeOrchestrator:
                 stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
                 preflight_path = self.checkpoint_dir / f"{stamp}-{task_id}-preflight.md"
                 guarded = guard_and_compact_prompt(
-                    kg_packet=kg_packet["packet"],
+                    kg_packet=f"{kg_packet['packet']}{snippet_block}",
                     upstream_notes=upstream_notes,
                     task_prompt=task["prompt"],
                     mode=task["mode"],
                     live_n_ctx=live_n_ctx,
                     checkpoint_file_hint=str(preflight_path),
+                    footer_guidance=coder_guidance,
                 )
                 full_prompt = guarded["prompt"]
                 if guarded["compacted"]:

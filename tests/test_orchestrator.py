@@ -110,6 +110,37 @@ class TestOrchestrator(unittest.TestCase):
         remaining = [p for p in self.store.get_office_presence(oid) if not p["profile"]["is_ephemeral"]]
         self.assertEqual(len(remaining), 4)
 
+    def test_auto_edit_uses_planner_blueprint_then_mochi(self) -> None:
+        runner = FakeRunner()
+        orch = OfficeOrchestrator(self.store, runner=runner)
+        oid = self.office["office_id"]
+        run, tasks = orch.plan_tasks(
+            office_id=oid,
+            objective="i want luna and terra for codex and move subagent option to pip tab",
+            strategy="auto",
+            mode="edit",
+        )
+        self.assertEqual(len(tasks), 2)
+        self.assertTrue(tasks[0]["assigned_agent"].startswith("gemini|"))
+        self.assertEqual(tasks[0]["mode"], "read-only")
+        self.assertTrue(tasks[1]["assigned_agent"].startswith("qwen|"))
+        self.assertEqual(tasks[1]["mode"], "edit")
+
+        res = orch.execute_run(office_id=oid, run_id=run["run_id"])
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual([c["agent"] for c in runner.calls], ["gemini", "qwen"])
+        self.assertIn("TEAMMATE HANDOFF", str(runner.calls[1]["prompt"]))
+        self.assertIn("Apply the exact TARGET -> REPLACEMENT edits", str(runner.calls[1]["prompt"]))
+
+        # When both paid agents are disabled, auto edit falls back cleanly to solo Mochi with preloaded file slices!
+        self.store.update_office_settings(oid, {"providers": {"codex": {"enabled": False}, "gemini": {"enabled": False}}})
+        run2, tasks2 = orch.plan_tasks(office_id=oid, objective="Fix greet() in app.py", strategy="auto", mode="edit")
+        self.assertEqual(len(tasks2), 1)
+        self.assertTrue(tasks2[0]["assigned_agent"].startswith("qwen|"))
+        res2 = orch.execute_run(office_id=oid, run_id=run2["run_id"])
+        self.assertEqual(res2["status"], "completed")
+        self.assertIn("PRELOADED FILE SLICES", str(runner.calls[-1]["prompt"]))
+
 
 if __name__ == "__main__":
     unittest.main()

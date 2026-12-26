@@ -11,8 +11,8 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-# Empirically measured on Qwen Code v0.31.1 (--bare) against Qwen3.5-4B Q4_0:
-QWEN_CLI_OVERHEAD_TOKENS = 6400   # System prompt + built-in tool schemas (~6,393 measured)
+# Empirically measured on Qwen Code v0.31.1 (--safe-mode, 6 core tools) against Qwen3.5-4B Q4_0:
+QWEN_CLI_OVERHEAD_TOKENS = 8200   # System prompt + 6 core tool schemas (~8,135 measured)
 QWEN_OUTPUT_RESERVE_TOKENS = 4096 # Headroom for reasoning + tool calls + final reply
 SAFE_CTX_RATIO = 0.78             # Compact/checkpoint proactively above 78% of live n_ctx
 CONSERVATIVE_FALLBACK_CTX = 16384 # Never assume 32k if live server /slots cannot be queried
@@ -64,6 +64,7 @@ def guard_and_compact_prompt(
     mode: str,
     live_n_ctx: int | None,
     checkpoint_file_hint: str,
+    footer_guidance: str = "Respond concisely with verified facts and exact file paths.",
 ) -> dict[str, Any]:
     """Ensure the assembled prompt strictly fits inside Qwen's safe context ceiling.
 
@@ -74,7 +75,7 @@ def guard_and_compact_prompt(
     full_assembled = (
         f"{kg_packet}{upstream_notes}\n\n"
         f"=== TASK ({mode}) ===\n{task_prompt}\n\n"
-        "Respond concisely with verified facts and exact file paths."
+        f"{footer_guidance}"
     )
     est_tok = estimate_tokens(full_assembled)
     if est_tok <= budget.max_user_prompt_tokens:

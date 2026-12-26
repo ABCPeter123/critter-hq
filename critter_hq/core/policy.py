@@ -118,7 +118,14 @@ def classify_task_type(objective: str) -> str:
         return "review"
     if any(k in lower for k in ("architect", "design", "refactor", "system plan", "migration", "multi-file")):
         return "architecture"
-    if any(k in lower for k in ("fix", "implement", "build", "write", "add ", "create ", "patch", "edit", "bug")):
+    if any(
+        k in lower
+        for k in (
+            "fix", "implement", "build", "write", "add ", "create ", "patch", "edit", "bug",
+            "move ", "configure", "change ", "replace ", "update ", "remove ", "delete ",
+            "enable ", "disable ", "display", "show ", "support ", "switch ", "i want ",
+        )
+    ):
         return "coding"
     return "analysis"
 

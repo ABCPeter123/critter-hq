@@ -203,6 +203,37 @@ class TestRunnerAndDiagnostics(unittest.TestCase):
         self.assertEqual(gem["five_hour"]["remaining_percent"], 61.3)
         self.assertEqual(gem["weekly"]["remaining_percent"], 88.0)
 
+    def test_qwen_slot_lock_reclaims_dead_pid_immediately(self) -> None:
+        import tempfile as tf
+        from critter_hq.runners.cli_runner import qwen_slot_lock
+
+        lock_path = Path(tf.gettempdir()) / "critter-hq-qwen-slot.lock"
+        # Write a guaranteed-dead PID (999999) into the lock file
+        lock_path.write_text("999999\n1000.0\n", encoding="ascii")
+        try:
+            with qwen_slot_lock(timeout_s=2.0):
+                self.assertTrue(lock_path.is_file())
+            self.assertFalse(lock_path.exists())
+        finally:
+            lock_path.unlink(missing_ok=True)
+
+    def test_extract_stream_progress_parses_agy_result_response(self) -> None:
+        from critter_hq.runners.cli_runner import _extract_stream_progress
+
+        ev, txt, it, ot = _extract_stream_progress({
+            "event": "result",
+            "result": {
+                "status": "SUCCESS",
+                "response": "1. Edit pricing.py\n2. Run unittest\n",
+                "usage": {"input_tokens": 1200, "output_tokens": 85},
+            },
+        })
+        self.assertIsNotNone(ev)
+        self.assertEqual(ev["kind"], "result")
+        self.assertEqual(txt, "1. Edit pricing.py\n2. Run unittest")
+        self.assertEqual(it, 1200)
+        self.assertEqual(ot, 85)
+
 
 if __name__ == "__main__":
     unittest.main()

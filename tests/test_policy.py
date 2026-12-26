@@ -66,6 +66,7 @@ class TestPolicy(unittest.TestCase):
         self.assertEqual(classify_task_type("Please review my PR"), "review")
         self.assertEqual(classify_task_type("Refactor the architecture"), "architecture")
         self.assertEqual(classify_task_type("Fix the login bug"), "coding")
+        self.assertEqual(classify_task_type("i want luna and terra for codex and move subagent option"), "coding")
         self.assertEqual(classify_task_type("Explain how KG works"), "analysis")
 
 

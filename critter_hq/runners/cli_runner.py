@@ -218,6 +218,31 @@ def build_headless_invocation(
     raise ValueError(f"Unsupported runner agent: {norm}")
 
 
+def _is_pid_alive(pid: int) -> bool:
+    """Return True if process `pid` is currently alive (Windows + POSIX safe, stdlib-only)."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong(0)
+            if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return code.value == STILL_ACTIVE
+            return True
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
 @contextlib.contextmanager
 def qwen_slot_lock(timeout_s: float = 180.0):
     lock_path = Path(tempfile.gettempdir()) / "critter-hq-qwen-slot.lock"
@@ -229,12 +254,22 @@ def qwen_slot_lock(timeout_s: float = 180.0):
             os.close(fd)
             break
         except FileExistsError:
+            stale = False
             try:
-                if time.time() - lock_path.stat().st_mtime > 1200:
-                    lock_path.unlink(missing_ok=True)
-                    continue
+                raw = lock_path.read_text(encoding="ascii", errors="ignore").splitlines()
+                owner_pid = int(raw[0].strip()) if raw and raw[0].strip().isdigit() else 0
+                if owner_pid > 0 and not _is_pid_alive(owner_pid):
+                    stale = True
+                elif time.time() - lock_path.stat().st_mtime > 1200:
+                    stale = True
             except OSError:
-                pass
+                stale = True
+            if stale:
+                try:
+                    lock_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                continue
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"Timed out waiting for local Qwen GPU slot lock: {lock_path}")
             time.sleep(0.4)
@@ -250,6 +285,7 @@ def qwen_slot_lock(timeout_s: float = 180.0):
 def _extract_stream_progress(obj: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None, int, int]:
     """Parse one NDJSON event line from qwen / codex / agy into (progress_event, final_text, in_tok, out_tok)."""
     etype = str(obj.get("type") or "")
+    agy_ev = str(obj.get("event") or "")
     in_tok = 0
     out_tok = 0
 
@@ -257,6 +293,31 @@ def _extract_stream_progress(obj: dict[str, Any]) -> tuple[dict[str, Any] | None
     if isinstance(usage, dict):
         in_tok = int(usage.get("input_tokens") or 0)
         out_tok = int(usage.get("output_tokens") or 0)
+
+    # Antigravity / Gemini (`agy --output-format stream-json`) schema
+    if agy_ev == "init" and isinstance(obj.get("init"), dict):
+        return {"kind": "init", "summary": f"Session ready ({obj['init'].get('model') or 'gemini'})"}, None, in_tok, out_tok
+
+    if agy_ev == "result" and isinstance(obj.get("result"), dict):
+        res_obj = obj["result"]
+        if isinstance(res_obj.get("usage"), dict):
+            in_tok = max(in_tok, int(res_obj["usage"].get("input_tokens") or 0))
+            out_tok = max(out_tok, int(res_obj["usage"].get("output_tokens") or 0))
+        res_txt = res_obj.get("response")
+        if isinstance(res_txt, str) and res_txt.strip():
+            return {"kind": "result", "summary": "Finished response!"}, res_txt.strip(), in_tok, out_tok
+        return {"kind": "result", "summary": f"Finished ({res_obj.get('status') or 'done'})"}, None, in_tok, out_tok
+
+    if agy_ev == "step_update" and isinstance(obj.get("step_update"), dict):
+        su = obj["step_update"]
+        if isinstance(su.get("usage"), dict):
+            in_tok = max(in_tok, int(su["usage"].get("input_tokens") or 0))
+            out_tok = max(out_tok, int(su["usage"].get("output_tokens") or 0))
+        stype = str(su.get("step_type") or "")
+        if stype == "tool_call" and su.get("state") == "ACTIVE":
+            tname = str(su.get("tool_name") or su.get("name") or "tool")
+            return {"kind": "tool", "tool": tname, "target": "", "summary": f"Using {tname}"}, None, in_tok, out_tok
+        return None, None, in_tok, out_tok
 
     if etype == "system" and obj.get("subtype") == "init":
         return {"kind": "init", "summary": f"Session ready ({obj.get('model') or 'agent'})"}, None, in_tok, out_tok
@@ -480,6 +541,58 @@ class HeadlessCLIRunner:
                 if on_progress:
                     on_progress({"kind": "started", "pid": pid, "elapsed_s": 0.0, "summary": f"Process started (PID {pid})"})
 
+                # Prepare live incremental diagnostic log path so crashes/hangs always leave a trail!
+                live_log_path: Path | None = None
+                if log_dir is not None:
+                    try:
+                        log_dir.mkdir(parents=True, exist_ok=True)
+                        stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+                        safe_id = dispatch_id or f"pid{pid}"
+                        live_log_path = log_dir / f"{stamp}-{norm}-{safe_id}.json"
+                    except OSError:
+                        live_log_path = None
+
+                last_log_flush = [0.0]
+
+                def _flush_log(*, finished: bool = False, exit_cd: int | None = None, out_s: str = "", err_s: str = "") -> None:
+                    if live_log_path is None:
+                        return
+                    now_m = time.monotonic()
+                    if not finished and (now_m - last_log_flush[0]) < 2.0:
+                        return
+                    last_log_flush[0] = now_m
+                    try:
+                        diag = {
+                            "dispatch_id": dispatch_id,
+                            "agent": norm,
+                            "model": eff_model,
+                            "effort": "local" if norm == "qwen" else effort,
+                            "mode": mode,
+                            "cwd": str(cwd),
+                            "pid": pid,
+                            "status": "finished" if finished else "running",
+                            "started_at": started_iso,
+                            "finished_at": dt.datetime.now(dt.timezone.utc).isoformat() if finished else None,
+                            "duration_s": round(time.monotonic() - t0, 2),
+                            "exit_code": exit_cd,
+                            "timed_out": timed_out,
+                            "cancelled": cancelled,
+                            "input_tokens": in_tokens,
+                            "output_tokens": out_tokens,
+                            "argv_redacted": [redact_secrets(a, secrets_to_hide) for a in argv],
+                            "prompt": redact_secrets(prompt, secrets_to_hide),
+                            "stream_events": stream_events[-60:],
+                            "output": out_s,
+                            "stderr": err_s[-6000:],
+                        }
+                        tmp_lp = live_log_path.with_suffix(".tmp")
+                        tmp_lp.write_text(json.dumps(diag, indent=2, ensure_ascii=False), encoding="utf-8")
+                        tmp_lp.replace(live_log_path)
+                    except OSError:
+                        pass
+
+                _flush_log(finished=False)
+
                 # Feed prompt cleanly via stdin in a short helper thread so PIPE never deadlocks
                 if stdin_text is not None and proc.stdin is not None:
                     def _write_stdin() -> None:
@@ -523,6 +636,8 @@ class HeadlessCLIRunner:
                             stream_events.append(ev)
                             if on_progress:
                                 on_progress(ev)
+                            if ev.get("kind") in ("init", "tool", "result"):
+                                _flush_log(finished=False)
                             if ev.get("kind") == "tool":
                                 sig = f"{ev.get('tool') or ''}|{ev.get('target') or ''}"
                                 if sig == last_tool_sig[0]:
@@ -558,14 +673,16 @@ class HeadlessCLIRunner:
                         timed_out = True
                         proc.kill()
                         break
-                    if on_progress and (now - last_hb) >= 12.0:
+                    if (now - last_hb) >= 12.0:
                         last_hb = now
-                        on_progress({
-                            "kind": "heartbeat",
-                            "pid": pid,
-                            "elapsed_s": round(now - t0, 1),
-                            "summary": f"Still working ({int(now - t0)}s elapsed, PID {pid})...",
-                        })
+                        _flush_log(finished=False)
+                        if on_progress:
+                            on_progress({
+                                "kind": "heartbeat",
+                                "pid": pid,
+                                "elapsed_s": round(now - t0, 1),
+                                "summary": f"Still working ({int(now - t0)}s elapsed, PID {pid})...",
+                            })
                     time.sleep(0.2)
 
                 try:
@@ -591,46 +708,20 @@ class HeadlessCLIRunner:
                 stderr_clean = (stderr_clean + f"\nTimed out after {timeout_s}s.").strip()
             if cancelled:
                 stderr_clean = (stderr_clean + "\nStopped by Boss.").strip()
+            if loop_broken and "Aborted repetitive tool loop" not in stderr_clean:
+                stderr_clean = (stderr_clean + "\nAborted repetitive tool loop.").strip()
             # Prefer explicit API error in output if stderr only had retry noise
             if exit_code != 0 and "[API Error:" in output_clean:
                 stderr_clean = f"{output_clean}\n{stderr_clean}".strip()
             stderr_tail = "\n".join(stderr_clean.splitlines()[-12:])
             duration_s = round(time.monotonic() - t0, 2)
 
-            # Persist full diagnostic log to SSD!
+            # Finalize diagnostic log on SSD!
             log_path_str = ""
-            if log_dir is not None:
-                try:
-                    log_dir.mkdir(parents=True, exist_ok=True)
-                    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-                    safe_id = dispatch_id or f"pid{pid}"
-                    lp = log_dir / f"{stamp}-{norm}-{safe_id}.json"
-                    diag = {
-                        "dispatch_id": dispatch_id,
-                        "agent": norm,
-                        "model": eff_model,
-                        "effort": "local" if norm == "qwen" else effort,
-                        "mode": mode,
-                        "cwd": str(cwd),
-                        "pid": pid,
-                        "started_at": started_iso,
-                        "finished_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-                        "duration_s": duration_s,
-                        "exit_code": exit_code,
-                        "timed_out": timed_out,
-                        "cancelled": cancelled,
-                        "input_tokens": in_tokens,
-                        "output_tokens": out_tokens,
-                        "argv_redacted": [redact_secrets(a, secrets_to_hide) for a in argv],
-                        "prompt": redact_secrets(prompt, secrets_to_hide),
-                        "stream_events": stream_events[-60:],
-                        "output": output_clean,
-                        "stderr": stderr_clean[-6000:],
-                    }
-                    lp.write_text(json.dumps(diag, indent=2, ensure_ascii=False), encoding="utf-8")
-                    log_path_str = str(lp)
-                except OSError:
-                    pass
+            if live_log_path is not None:
+                _flush_log(finished=True, exit_cd=exit_code, out_s=output_clean, err_s=stderr_clean)
+                if live_log_path.is_file():
+                    log_path_str = str(live_log_path)
 
             return RunResult(
                 ok=(exit_code == 0 and not timed_out and not cancelled and bool(output_clean)),
