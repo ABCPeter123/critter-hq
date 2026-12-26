@@ -35,7 +35,8 @@ def _find_qwen_server_pids() -> list[int]:
             ["powershell", "-NoProfile", "-Command", ps],
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=3,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         pids: list[int] = []
         for ln in (proc.stdout or "").splitlines():
@@ -49,7 +50,8 @@ def _find_qwen_server_pids() -> list[int]:
 
 def qwen_server_status(base_url: str = DEFAULT_QWEN_BASE_URL) -> dict[str, Any]:
     probe = check_qwen_server(base_url)
-    pids = _find_qwen_server_pids()
+    launcher_ok = SANDBOX_LAUNCHER.is_file()
+    pids = _find_qwen_server_pids() if (probe.get("reachable") or launcher_ok) else []
     n_ctx = get_live_qwen_ctx(base_url) if probe.get("reachable") else None
     return {
         "ok": True,
@@ -58,7 +60,7 @@ def qwen_server_status(base_url: str = DEFAULT_QWEN_BASE_URL) -> dict[str, Any]:
         "models": probe.get("models", []),
         "n_ctx": n_ctx,
         "pids": pids,
-        "launcher_available": SANDBOX_LAUNCHER.is_file(),
+        "launcher_available": launcher_ok,
         "launcher_path": str(SANDBOX_LAUNCHER),
         "base_url": base_url,
     }

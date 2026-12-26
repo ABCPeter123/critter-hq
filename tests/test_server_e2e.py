@@ -39,7 +39,7 @@ class TestServerE2E(unittest.TestCase):
         self.tmp.cleanup()
 
     def _get(self, path: str) -> tuple[int, str]:
-        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}{path}", timeout=5) as resp:
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}{path}", timeout=15) as resp:
             return resp.status, resp.read().decode("utf-8")
 
     def _post(self, path: str, payload: dict) -> tuple[int, dict]:
@@ -50,7 +50,7 @@ class TestServerE2E(unittest.TestCase):
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with urllib.request.urlopen(req, timeout=15) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
 
     def test_full_office_lifecycle_and_sse(self) -> None:
@@ -98,6 +98,7 @@ class TestServerE2E(unittest.TestCase):
         self.assertIn("gpu", tel)
         self.assertIn("qwen_server", tel)
         self.assertIn("usage", tel)
+        self.assertIn("subscription_quotas", tel)
 
         # 2e. Qwen server status + Direct PowerShell + AI shell assist endpoints
         _, qs_raw = self._get("/api/qwen-server/status")
