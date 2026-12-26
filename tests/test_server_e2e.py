@@ -54,17 +54,34 @@ class TestServerE2E(unittest.TestCase):
             return resp.status, json.loads(resp.read().decode("utf-8"))
 
     def test_full_office_lifecycle_and_sse(self) -> None:
-        # 1. Static UI loads
+        # 1. Static UI & cozy office illustration load
         status, html = self._get("/")
         self.assertEqual(status, 200)
         self.assertIn("CritterHQ", html)
         self.assertIn("officeCanvas", html)
+        self.assertIn("kgCanvas", html)
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/assets/office-bg.jpg", timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertGreater(len(resp.read()), 10000)
 
         # 2. Register an Office -> auto-indexes SQLite KG
         code, created = self._post("/api/offices", {"name": "Demo Office", "workspace_path": str(self.ws)})
         self.assertEqual(code, 201)
         oid = created["office"]["office_id"]
         self.assertEqual(created["kg"]["total_files"], 1)
+
+        # 2b. Visual KG endpoint returns nodes + symbols
+        _, graph_raw = self._get(f"/api/offices/{oid}/kg/graph")
+        graph_data = json.loads(graph_raw)
+        self.assertTrue(graph_data["ok"])
+        self.assertEqual(graph_data["node_count"], 1)
+        self.assertEqual(graph_data["nodes"][0]["id"], "voice.py")
+
+        # 2c. Switch orchestrator mode cleanly
+        code, orch_res = self._post(f"/api/offices/{oid}/orchestrator", {"mode": "llm-qwen"})
+        self.assertEqual(code, 200)
+        self.assertEqual(orch_res["office"]["orchestrator_mode"], "llm-qwen")
+        self._post(f"/api/offices/{oid}/orchestrator", {"mode": "deterministic"})
 
         # 3. Search KG cabinet
         _, kg_raw = self._get(f"/api/offices/{oid}/kg/search?q=start_mic")

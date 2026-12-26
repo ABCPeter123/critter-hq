@@ -88,6 +88,24 @@ class TestOrchestrator(unittest.TestCase):
         self.assertEqual(self.store.get_task(tid)["status"], "circuit_broken")
         self.assertEqual(len(runner.calls), 0)
 
+    def test_dynamic_subagents_spawn_distinct_critters_and_despawn(self) -> None:
+        runner = FakeRunner()
+        orch = OfficeOrchestrator(self.store, runner=runner)
+        oid = self.office["office_id"]
+        run, tasks = orch.plan_tasks(office_id=oid, objective="Explore and check risks", strategy="spawn-subagents")
+        self.assertEqual(len(tasks), 2)
+        res = orch.execute_run(office_id=oid, run_id=run["run_id"], spawn_as_subagents=True)
+        self.assertEqual(res["status"], "completed")
+        events = self.store.list_events_since(oid, after_seq=0, limit=200)
+        spawned = [e["payload"]["profile"]["creature_name"] for e in events if e["event_type"] == "worker_spawned"]
+        despawned = [e["agent_id"] for e in events if e["event_type"] == "worker_despawned"]
+        self.assertEqual(len(spawned), 2)
+        self.assertEqual(len(set(spawned)), 2)  # Each sub-agent has its own unique person name!
+        self.assertEqual(len(despawned), 2)
+        # Permanent crew remains intact after ephemeral sub-agents leave
+        remaining = [p for p in self.store.get_office_presence(oid) if not p["profile"]["is_ephemeral"]]
+        self.assertEqual(len(remaining), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

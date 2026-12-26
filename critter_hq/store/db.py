@@ -1,4 +1,4 @@
-"""SSD-optimized SQLite WAL store for City, Offices, Knowledge Graph, Task DAG, Leases, and Mailbox."""
+"""SSD-optimized SQLite WAL store for City, Offices, Dynamic Sub-Agents, Knowledge Graph, Task DAG, Leases, and Mailbox."""
 from __future__ import annotations
 
 import datetime as dt
@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from critter_hq.core.models import CREW_BY_ID, DEFAULT_CREW
+from critter_hq.core.models import CREW_BY_ID, DEFAULT_CREW, ORCHESTRATOR_MODES, CreatureProfile, allocate_subagent_profile
 from critter_hq.core.policy import station_for_state
 
 SCHEMA_SQL = """
@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS offices (
     district TEXT NOT NULL DEFAULT 'engineering',
     building_type TEXT NOT NULL DEFAULT 'office',
     description TEXT NOT NULL DEFAULT '',
+    orchestrator_mode TEXT NOT NULL DEFAULT 'deterministic',
     created_at TEXT NOT NULL
 );
 
@@ -36,6 +37,14 @@ CREATE TABLE IF NOT EXISTS agent_presence (
     station TEXT NOT NULL DEFAULT 'nap_zone',
     bubble TEXT NOT NULL DEFAULT 'Zzz...',
     active_task_id TEXT,
+    display_name TEXT NOT NULL DEFAULT '',
+    species TEXT NOT NULL DEFAULT 'hamster',
+    color TEXT NOT NULL DEFAULT '#f497a9',
+    accent TEXT NOT NULL DEFAULT '#fff0f3',
+    provider TEXT NOT NULL DEFAULT 'qwen',
+    accessory TEXT NOT NULL DEFAULT '',
+    is_ephemeral INTEGER NOT NULL DEFAULT 0,
+    parent_agent_id TEXT,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (office_id, agent_id),
     FOREIGN KEY (office_id) REFERENCES offices(office_id) ON DELETE CASCADE
@@ -117,7 +126,7 @@ CREATE TABLE IF NOT EXISTS milestones (
     office_id TEXT NOT NULL,
     title TEXT NOT NULL,
     kind TEXT NOT NULL DEFAULT 'milestone',
-    status TEXT NOT NULL DEFAULT 'planned',
+    status TEXT NOT NULL DEFAULT 'done',
     details TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -137,7 +146,6 @@ CREATE INDEX IF NOT EXISTS idx_events_office_seq ON activity_events(office_id, s
 CREATE INDEX IF NOT EXISTS idx_tasks_run_status ON tasks(run_id, status);
 CREATE INDEX IF NOT EXISTS idx_messages_office_time ON messages(office_id, created_at);
 
--- Knowledge Graph tables (SSD-first AST + FTS5)
 CREATE TABLE IF NOT EXISTS kg_files (
     office_id TEXT NOT NULL,
     rel_path TEXT NOT NULL,
@@ -203,7 +211,7 @@ def new_id(prefix: str) -> str:
 
 
 class CritterStore:
-    """Thread-safe SQLite WAL store for CritterHQ state and Knowledge Graph."""
+    """Thread-safe SQLite WAL store for CritterHQ state, dynamic sub-agents, and Knowledge Graph."""
 
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
@@ -213,7 +221,40 @@ class CritterStore:
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(SCHEMA_SQL)
+            self._migrate_existing_tables()
             self._conn.commit()
+
+    def _migrate_existing_tables(self) -> None:
+        """Safely add newer columns when opening an existing CritterHQ SQLite database."""
+        office_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(offices)").fetchall()}
+        if "orchestrator_mode" not in office_cols:
+            self._conn.execute("ALTER TABLE offices ADD COLUMN orchestrator_mode TEXT NOT NULL DEFAULT 'deterministic'")
+
+        pres_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(agent_presence)").fetchall()}
+        additions = [
+            ("display_name", "TEXT NOT NULL DEFAULT ''"),
+            ("species", "TEXT NOT NULL DEFAULT 'hamster'"),
+            ("color", "TEXT NOT NULL DEFAULT '#f497a9'"),
+            ("accent", "TEXT NOT NULL DEFAULT '#fff0f3'"),
+            ("provider", "TEXT NOT NULL DEFAULT 'qwen'"),
+            ("accessory", "TEXT NOT NULL DEFAULT ''"),
+            ("is_ephemeral", "INTEGER NOT NULL DEFAULT 0"),
+            ("parent_agent_id", "TEXT"),
+        ]
+        for col, ddl in additions:
+            if col not in pres_cols:
+                self._conn.execute(f"ALTER TABLE agent_presence ADD COLUMN {col} {ddl}")
+
+        # Backfill permanent crew metadata
+        for member in DEFAULT_CREW:
+            self._conn.execute(
+                """
+                UPDATE agent_presence
+                SET display_name = ?, species = ?, color = ?, accent = ?, provider = ?, accessory = ?
+                WHERE agent_id = ? AND (display_name = '' OR display_name IS NULL)
+                """,
+                (member.creature_name, member.species, member.color, member.accent, member.provider, member.accessory, member.agent_id),
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -237,6 +278,7 @@ class CritterStore:
         district: str = "engineering",
         building_type: str = "office",
         description: str = "",
+        orchestrator_mode: str = "deterministic",
     ) -> dict[str, Any]:
         resolved = str(Path(workspace_path).resolve())
         now = utc_now()
@@ -254,21 +296,37 @@ class CritterStore:
                 office_id = new_id("off")
                 self._conn.execute(
                     """
-                    INSERT INTO offices(office_id, name, workspace_path, district, building_type, description, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO offices(office_id, name, workspace_path, district, building_type, description, orchestrator_mode, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (office_id, name, resolved, district, building_type, description, now),
+                    (office_id, name, resolved, district, building_type, description, orchestrator_mode, now),
                 )
             for member in DEFAULT_CREW:
                 default_station = "boss_desk" if member.is_orchestrator else "nap_zone"
                 default_bubble = "Ready for orders!" if member.is_orchestrator else "Zzz..."
                 self._conn.execute(
                     """
-                    INSERT OR IGNORE INTO agent_presence(office_id, agent_id, state, station, bubble, active_task_id, updated_at)
-                    VALUES (?, ?, 'sleeping', ?, ?, NULL, ?)
+                    INSERT OR IGNORE INTO agent_presence(
+                        office_id, agent_id, state, station, bubble, active_task_id,
+                        display_name, species, color, accent, provider, accessory, is_ephemeral, updated_at
+                    )
+                    VALUES (?, ?, 'sleeping', ?, ?, NULL, ?, ?, ?, ?, ?, ?, 0, ?)
                     """,
-                    (office_id, member.agent_id, default_station, default_bubble, now),
+                    (
+                        office_id, member.agent_id, default_station, default_bubble,
+                        member.creature_name, member.species, member.color, member.accent,
+                        member.provider, member.accessory, now,
+                    ),
                 )
+            self._conn.commit()
+            return self.get_office(office_id)  # type: ignore[return-value]
+
+    def set_orchestrator_mode(self, office_id: str, mode: str) -> dict[str, Any]:
+        if mode not in ORCHESTRATOR_MODES:
+            raise ValueError(f"Invalid orchestrator_mode {mode!r}. Expected one of {ORCHESTRATOR_MODES}.")
+        with self._lock:
+            self._conn.execute("UPDATE offices SET orchestrator_mode = ? WHERE office_id = ?", (mode, office_id))
+            self._append_event_unlocked(office_id, "orchestrator_mode", "orchestrator", {"mode": mode}, utc_now())
             self._conn.commit()
             return self.get_office(office_id)  # type: ignore[return-value]
 
@@ -297,7 +355,61 @@ class CritterStore:
             row = self._conn.execute("SELECT * FROM offices WHERE office_id = ?", (office_id,)).fetchone()
             return dict(row) if row else None
 
-    # --- Agent Presence & Live Events ---
+    # --- Permanent Crew & Dynamic Sub-Agent Workers ---
+
+    def spawn_subagent(
+        self,
+        office_id: str,
+        *,
+        provider: str,
+        role_label: str = "",
+        parent_agent_id: str = "orchestrator",
+        active_task_id: str | None = None,
+        bubble: str = "Just arrived! Ready to help!",
+    ) -> CreatureProfile:
+        """Spawn a brand-new distinct critter person into the office for a sub-agent task."""
+        worker_id = new_id("sub")
+        now = utc_now()
+        with self._lock:
+            count = self._conn.execute(
+                "SELECT COUNT(*) FROM agent_presence WHERE office_id = ? AND is_ephemeral = 1",
+                (office_id,),
+            ).fetchone()[0]
+            profile = allocate_subagent_profile(worker_id, provider, int(count), role_label=role_label)
+            self._conn.execute(
+                """
+                INSERT INTO agent_presence(
+                    office_id, agent_id, state, station, bubble, active_task_id,
+                    display_name, species, color, accent, provider, accessory, is_ephemeral, parent_agent_id, updated_at
+                )
+                VALUES (?, ?, 'waking', 'door', ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                """,
+                (
+                    office_id, worker_id, bubble[:160], active_task_id,
+                    profile.creature_name, profile.species, profile.color, profile.accent,
+                    profile.provider, profile.accessory, parent_agent_id, now,
+                ),
+            )
+            self._append_event_unlocked(
+                office_id,
+                "worker_spawned",
+                worker_id,
+                {"agent_id": worker_id, "profile": profile.to_dict(), "parent_agent_id": parent_agent_id},
+                now,
+            )
+            self._conn.commit()
+            return profile
+
+    def despawn_subagent(self, office_id: str, worker_id: str) -> None:
+        """Remove a finished ephemeral sub-agent worker from the office floor."""
+        now = utc_now()
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM agent_presence WHERE office_id = ? AND agent_id = ? AND is_ephemeral = 1",
+                (office_id, worker_id),
+            )
+            self._append_event_unlocked(office_id, "worker_despawned", worker_id, {"agent_id": worker_id}, now)
+            self._conn.commit()
 
     def set_agent_presence(
         self,
@@ -309,22 +421,44 @@ class CritterStore:
         station: str | None = None,
         active_task_id: str | None = None,
     ) -> dict[str, Any]:
-        target_station = station or station_for_state(agent_id, state)
         now = utc_now()
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO agent_presence(office_id, agent_id, state, station, bubble, active_task_id, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(office_id, agent_id) DO UPDATE SET
-                    state = excluded.state,
-                    station = excluded.station,
-                    bubble = excluded.bubble,
-                    active_task_id = excluded.active_task_id,
-                    updated_at = excluded.updated_at
-                """,
-                (office_id, agent_id, state, target_station, bubble[:160], active_task_id, now),
-            )
+            existing = self._conn.execute(
+                "SELECT * FROM agent_presence WHERE office_id = ? AND agent_id = ?",
+                (office_id, agent_id),
+            ).fetchone()
+            provider = existing["provider"] if existing else (CREW_BY_ID[agent_id].provider if agent_id in CREW_BY_ID else "qwen")
+            target_station = station or station_for_state(agent_id, state, provider=provider)
+            if existing:
+                self._conn.execute(
+                    """
+                    UPDATE agent_presence
+                    SET state = ?, station = ?, bubble = ?, active_task_id = ?, updated_at = ?
+                    WHERE office_id = ? AND agent_id = ?
+                    """,
+                    (state, target_station, bubble[:160], active_task_id, now, office_id, agent_id),
+                )
+            else:
+                prof = CREW_BY_ID.get(agent_id)
+                self._conn.execute(
+                    """
+                    INSERT INTO agent_presence(
+                        office_id, agent_id, state, station, bubble, active_task_id,
+                        display_name, species, color, accent, provider, accessory, is_ephemeral, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                    """,
+                    (
+                        office_id, agent_id, state, target_station, bubble[:160], active_task_id,
+                        prof.creature_name if prof else agent_id,
+                        prof.species if prof else "hamster",
+                        prof.color if prof else "#f497a9",
+                        prof.accent if prof else "#fff0f3",
+                        provider,
+                        prof.accessory if prof else "",
+                        now,
+                    ),
+                )
             payload = {
                 "agent_id": agent_id,
                 "state": state,
@@ -339,15 +473,25 @@ class CritterStore:
     def get_office_presence(self, office_id: str) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM agent_presence WHERE office_id = ? ORDER BY agent_id ASC",
+                "SELECT * FROM agent_presence WHERE office_id = ? ORDER BY is_ephemeral ASC, agent_id ASC",
                 (office_id,),
             ).fetchall()
             out: list[dict[str, Any]] = []
             for row in rows:
                 d = dict(row)
                 prof = CREW_BY_ID.get(d["agent_id"])
-                if prof:
-                    d["profile"] = prof.to_dict()
+                d["profile"] = {
+                    "agent_id": d["agent_id"],
+                    "creature_name": d["display_name"] or (prof.creature_name if prof else d["agent_id"]),
+                    "species": d["species"] or (prof.species if prof else "hamster"),
+                    "role": prof.role if prof else f"Sub-agent ({d['provider']})",
+                    "color": d["color"] or (prof.color if prof else "#f497a9"),
+                    "accent": d["accent"] or (prof.accent if prof else "#fff0f3"),
+                    "provider": d["provider"] or (prof.provider if prof else "qwen"),
+                    "accessory": d["accessory"] or (prof.accessory if prof else ""),
+                    "is_ephemeral": bool(d["is_ephemeral"]),
+                    "is_orchestrator": bool(prof and prof.is_orchestrator),
+                }
                 out.append(d)
             return out
 
@@ -547,7 +691,6 @@ class CritterStore:
     # --- Conflict-Prevention File Leases ---
 
     def acquire_leases(self, office_id: str, task_id: str, agent_id: str, paths: list[str]) -> tuple[bool, list[str]]:
-        """Atomically acquire path leases so two agents never edit the same file at once."""
         norm_paths = sorted({p.replace("\\", "/").strip().lower() for p in paths if p.strip()})
         if not norm_paths:
             return True, []

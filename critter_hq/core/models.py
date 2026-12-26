@@ -1,10 +1,9 @@
-"""Core domain models for CritterHQ (City -> Offices -> Stations -> Creatures -> Tasks/KG)."""
+"""Core domain models for CritterHQ (City -> Offices -> Dynamic Critter Workers -> Tasks/KG)."""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-# Visual stations in an Office (expandable to other City building types later).
 STATIONS = (
     "boss_desk",
     "desk_qwen",
@@ -14,6 +13,7 @@ STATIONS = (
     "whiteboard",
     "lounge",
     "nap_zone",
+    "door",
 )
 
 AGENT_STATES = (
@@ -29,13 +29,10 @@ AGENT_STATES = (
     "blocked",
 )
 
-TASK_STATUSES = (
-    "pending",
-    "ready",
-    "dispatched",
-    "completed",
-    "failed",
-    "circuit_broken",
+ORCHESTRATOR_MODES = (
+    "deterministic",  # Fast 0-token rule-based DAG router (default)
+    "llm-qwen",       # Pip asks local free Qwen to decompose complex goals into sub-agent DAGs
+    "llm-gemini",     # Pip asks Gemini low-effort to decompose complex goals into sub-agent DAGs
 )
 
 
@@ -49,6 +46,7 @@ class CreatureProfile:
     accent: str
     home_desk: str
     provider: str
+    accessory: str = ""
     is_local: bool = False
     is_orchestrator: bool = False
 
@@ -62,10 +60,11 @@ DEFAULT_CREW: tuple[CreatureProfile, ...] = (
         creature_name="Pip",
         species="owl",
         role="Office Orchestrator",
-        color="#f4b942",
-        accent="#fff3d1",
+        color="#f0b65a",
+        accent="#fff5df",
         home_desk="boss_desk",
         provider="orchestrator",
+        accessory="headset",
         is_local=True,
         is_orchestrator=True,
     ),
@@ -74,10 +73,11 @@ DEFAULT_CREW: tuple[CreatureProfile, ...] = (
         creature_name="Mochi",
         species="hamster",
         role="Local Coder (Free GPU)",
-        color="#ff8fab",
-        accent="#ffe5ec",
+        color="#f497a9",
+        accent="#fff0f3",
         home_desk="desk_qwen",
         provider="qwen",
+        accessory="glasses",
         is_local=True,
     ),
     CreatureProfile(
@@ -85,10 +85,11 @@ DEFAULT_CREW: tuple[CreatureProfile, ...] = (
         creature_name="Bolt",
         species="fox",
         role="Architect & Reviewer",
-        color="#56cfe1",
-        accent="#e0fbfc",
+        color="#6ec4db",
+        accent="#eaf9fd",
         home_desk="desk_codex",
         provider="codex",
+        accessory="scarf",
         is_local=False,
     ),
     CreatureProfile(
@@ -96,15 +97,54 @@ DEFAULT_CREW: tuple[CreatureProfile, ...] = (
         creature_name="Nova",
         species="bunny",
         role="Independent Verifier",
-        color="#b388eb",
-        accent="#f3e8ff",
+        color="#b592e8",
+        accent="#f5edff",
         home_desk="desk_gemini",
         provider="gemini",
+        accessory="star",
         is_local=False,
     ),
 )
 
+# Distinct personalities spawned when sub-agents are created dynamically!
+SUBAGENT_PERSONAS: tuple[dict[str, str], ...] = (
+    {"creature_name": "Pebble", "species": "frog", "color": "#8bd3a8", "accent": "#ebf9f0", "accessory": "leaf"},
+    {"creature_name": "Biscuit", "species": "shiba", "color": "#efb476", "accent": "#fff4e6", "accessory": "bandana"},
+    {"creature_name": "Clover", "species": "cat", "color": "#f3a8c3", "accent": "#fff0f6", "accessory": "bell"},
+    {"creature_name": "Yuzu", "species": "red_panda", "color": "#ee9b7a", "accent": "#fff1ea", "accessory": "glasses"},
+    {"creature_name": "Boba", "species": "penguin", "color": "#7fb5e6", "accent": "#edf6ff", "accessory": "beanie"},
+    {"creature_name": "Sprout", "species": "axolotl", "color": "#f6a5c0", "accent": "#fff0f5", "accessory": "leaf"},
+    {"creature_name": "Waffle", "species": "hamster", "color": "#e9c46a", "accent": "#fef9e7", "accessory": "scarf"},
+    {"creature_name": "Nori", "species": "cat", "color": "#9ca8d8", "accent": "#eef1fc", "accessory": "star"},
+)
+
 CREW_BY_ID: dict[str, CreatureProfile] = {c.agent_id: c for c in DEFAULT_CREW}
+
+PROVIDER_DESK: dict[str, str] = {
+    "qwen": "desk_qwen",
+    "codex": "desk_codex",
+    "gemini": "desk_gemini",
+    "orchestrator": "boss_desk",
+}
+
+
+def allocate_subagent_profile(worker_id: str, provider: str, spawn_index: int, role_label: str = "") -> CreatureProfile:
+    """Give each newly spawned sub-agent its own distinct name, species, color, and desk."""
+    persona = SUBAGENT_PERSONAS[spawn_index % len(SUBAGENT_PERSONAS)]
+    suffix = "" if spawn_index < len(SUBAGENT_PERSONAS) else f" #{(spawn_index // len(SUBAGENT_PERSONAS)) + 1}"
+    desk = PROVIDER_DESK.get(provider, "desk_qwen")
+    return CreatureProfile(
+        agent_id=worker_id,
+        creature_name=f"{persona['creature_name']}{suffix}",
+        species=persona["species"],
+        role=role_label or f"Sub-agent ({provider})",
+        color=persona["color"],
+        accent=persona["accent"],
+        home_desk=desk,
+        provider=provider,
+        accessory=persona["accessory"],
+        is_local=(provider == "qwen"),
+    )
 
 
 @dataclass
@@ -115,28 +155,11 @@ class Office:
     district: str = "engineering"
     building_type: str = "office"
     description: str = ""
+    orchestrator_mode: str = "deterministic"
     created_at: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
-
-
-@dataclass
-class AgentPresence:
-    office_id: str
-    agent_id: str
-    state: str = "sleeping"
-    station: str = "nap_zone"
-    bubble: str = "Zzz..."
-    active_task_id: str | None = None
-    updated_at: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        profile = CREW_BY_ID.get(self.agent_id)
-        data = asdict(self)
-        if profile:
-            data["profile"] = profile.to_dict()
-        return data
 
 
 @dataclass

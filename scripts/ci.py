@@ -10,7 +10,8 @@ from pathlib import Path
 from check_boundaries import check_repo_boundaries
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-UI_BUDGET_BYTES = 100 * 1024  # Enforce ultra-light UI (<100 KB total static assets!)
+UI_CODE_BUDGET_BYTES = 120 * 1024   # Keep JS/CSS/HTML zero-dependency and tiny!
+UI_ASSET_BUDGET_BYTES = 1500 * 1024  # Keep illustrated art crisp & lightweight!
 
 
 def check_syntax() -> None:
@@ -22,19 +23,28 @@ def check_syntax() -> None:
 
 def check_ui_budget() -> None:
     ui_dir = REPO_ROOT / "ui"
-    required = ["index.html", "styles.css", "app.js"]
-    total = 0
-    for name in required:
+    required_code = ["index.html", "styles.css", "app.js", "kg_view.js"]
+    code_total = 0
+    for name in required_code:
         p = ui_dir / name
         if not p.is_file():
             raise RuntimeError(f"Missing required UI asset: {p}")
-        total += p.stat().st_size
-    if total > UI_BUDGET_BYTES:
+        code_total += p.stat().st_size
+    if code_total > UI_CODE_BUDGET_BYTES:
         raise RuntimeError(
-            f"UI asset budget exceeded: {total} bytes > {UI_BUDGET_BYTES} bytes. "
+            f"UI code budget exceeded: {code_total} bytes > {UI_CODE_BUDGET_BYTES} bytes. "
             "FIX: Keep ui/ zero-dependency and lightweight."
         )
-    print(f"[3/4] UI lightweight budget passed ({total:,} bytes / {UI_BUDGET_BYTES:,} byte limit).")
+    bg = ui_dir / "assets" / "office-bg.jpg"
+    if not bg.is_file():
+        raise RuntimeError(f"Missing required cozy office art asset: {bg}")
+    asset_total = sum(p.stat().st_size for p in (ui_dir / "assets").rglob("*") if p.is_file())
+    if asset_total > UI_ASSET_BUDGET_BYTES:
+        raise RuntimeError(f"UI art budget exceeded: {asset_total} bytes > {UI_ASSET_BUDGET_BYTES} bytes.")
+    print(
+        f"[3/4] UI lightweight budget passed (code: {code_total:,} / {UI_CODE_BUDGET_BYTES:,} B; "
+        f"art: {asset_total:,} / {UI_ASSET_BUDGET_BYTES:,} B)."
+    )
 
 
 def main() -> int:

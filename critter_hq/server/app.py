@@ -12,8 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from critter_hq import __version__
-from critter_hq.core.models import DEFAULT_CREW
-from critter_hq.kg.query import build_context_packet, get_blast_radius, get_graph_overview, search_symbols
+from critter_hq.core.models import DEFAULT_CREW, ORCHESTRATOR_MODES
+from critter_hq.kg.query import build_context_packet, get_blast_radius, get_graph_overview, get_visual_graph, search_symbols
 from critter_hq.orchestrator.engine import OfficeOrchestrator
 from critter_hq.runners.cli_runner import AgentRunner, doctor_status
 from critter_hq.store.db import CritterStore
@@ -39,7 +39,7 @@ def _make_handler(app: CritterApp):
         protocol_version = "HTTP/1.1"
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            return  # Keep terminal clean and low-overhead
+            return
 
         def _send_json(self, status: int, payload: Any) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -50,16 +50,20 @@ def _make_handler(app: CritterApp):
             self.end_headers()
             self.wfile.write(body)
 
-        def _send_file(self, file_path: Path) -> None:
-            if not file_path.is_file():
+        def _send_file(self, file_path: Path, cache: str = "no-cache") -> None:
+            resolved = file_path.resolve()
+            if not str(resolved).startswith(str(app.ui_dir.resolve())) or not resolved.is_file():
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
                 return
-            content = file_path.read_bytes()
-            ctype, _ = mimetypes.guess_type(str(file_path))
+            content = resolved.read_bytes()
+            ctype, _ = mimetypes.guess_type(str(resolved))
+            header_type = ctype or "application/octet-stream"
+            if header_type.startswith("text/") or header_type in ("application/javascript", "application/json"):
+                header_type += "; charset=utf-8"
             self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", f"{ctype or 'application/octet-stream'}; charset=utf-8")
+            self.send_header("Content-Type", header_type)
             self.send_header("Content-Length", str(len(content)))
-            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Cache-Control", cache)
             self.end_headers()
             self.wfile.write(content)
 
@@ -75,15 +79,18 @@ def _make_handler(app: CritterApp):
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
 
-            # Static UI routes
             if path in ("/", "/index.html"):
                 self._send_file(app.ui_dir / "index.html")
                 return
-            if path in ("/styles.css", "/app.js"):
+            if path in ("/styles.css", "/app.js", "/kg_view.js"):
                 self._send_file(app.ui_dir / path.lstrip("/"))
                 return
+            if path.startswith("/assets/"):
+                rel = path[len("/assets/"):]
+                if ".." not in rel and "/" not in rel and "\\" not in rel:
+                    self._send_file(app.ui_dir / "assets" / rel, cache="public, max-age=3600")
+                    return
 
-            # API routes
             if path == "/api/health":
                 self._send_json(HTTPStatus.OK, {"ok": True, "version": __version__, "offices": len(app.store.list_offices())})
                 return
@@ -100,6 +107,7 @@ def _make_handler(app: CritterApp):
                         "city_name": "CritterHQ",
                         "districts": districts,
                         "offices": offices,
+                        "orchestrator_modes": list(ORCHESTRATOR_MODES),
                         "crew": [c.to_dict() for c in DEFAULT_CREW],
                     },
                 )
@@ -129,6 +137,11 @@ def _make_handler(app: CritterApp):
                             "latest_seq": app.store.latest_event_seq(office_id),
                         },
                     )
+                    return
+
+                if sub == "kg/graph":
+                    max_nodes = min(140, max(10, int((qs.get("max_nodes") or ["75"])[0] or "75")))
+                    self._send_json(HTTPStatus.OK, {"ok": True, **get_visual_graph(app.store, office_id, max_nodes=max_nodes)})
                     return
 
                 if sub == "kg/search":
@@ -218,6 +231,20 @@ def _make_handler(app: CritterApp):
                     self._send_json(HTTPStatus.OK, {"ok": True, "kg": stats})
                     return
 
+                if action == "orchestrator":
+                    mode = str(body.get("mode") or "").strip()
+                    try:
+                        updated = app.store.set_orchestrator_mode(office_id, mode)
+                    except ValueError as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                        return
+                    self._send_json(HTTPStatus.OK, {"ok": True, "office": updated})
+                    return
+
+                if action == "demo":
+                    self._send_json(HTTPStatus.ACCEPTED, app.orchestrator.run_office_demo_async(office_id))
+                    return
+
                 if action == "milestones":
                     title = str(body.get("title") or "").strip()
                     if not title:
@@ -247,6 +274,7 @@ def _make_handler(app: CritterApp):
                             effort=str(body.get("effort") or "low"),
                             allow_high_cost=bool(body.get("allow_high_cost", False)),
                             timeout_s=int(body.get("timeout_s") or 180),
+                            spawn_as_subagents=bool(body.get("spawn_as_subagents", False)),
                         )
                     except ValueError as exc:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
@@ -264,7 +292,6 @@ def create_server(host: str, port: int, app: CritterApp) -> ThreadingHTTPServer:
 
 
 def seed_default_offices(app: CritterApp) -> None:
-    """Register CritterHQ itself and jarvis-freefall (if present) on first boot."""
     if app.store.list_offices():
         return
     default_projects = [

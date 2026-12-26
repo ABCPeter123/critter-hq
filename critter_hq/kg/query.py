@@ -110,6 +110,74 @@ def get_graph_overview(store: CritterStore, office_id: str, limit: int = 40) -> 
         }
 
 
+def get_visual_graph(store: CritterStore, office_id: str, max_nodes: int = 70) -> dict[str, Any]:
+    """Return file nodes, top symbols per file, and resolved import edges for the visual KG explorer."""
+    with store.lock:
+        file_rows = store.conn.execute(
+            """
+            SELECT f.rel_path, f.language, f.line_count, f.summary,
+                   (SELECT COUNT(*) FROM kg_symbols s WHERE s.office_id = f.office_id AND s.rel_path = f.rel_path) AS symbol_count,
+                   (SELECT COUNT(*) FROM kg_edges e WHERE e.office_id = f.office_id AND e.target_path = f.rel_path) AS inbound_refs,
+                   (SELECT COUNT(*) FROM kg_edges e WHERE e.office_id = f.office_id AND e.source_path = f.rel_path AND e.target_path != '') AS outbound_refs
+            FROM kg_files f
+            WHERE f.office_id = ?
+            ORDER BY (inbound_refs * 3 + outbound_refs + symbol_count) DESC, f.rel_path ASC
+            LIMIT ?
+            """,
+            (office_id, max_nodes),
+        ).fetchall()
+
+        node_ids = {r["rel_path"] for r in file_rows}
+        nodes: list[dict[str, Any]] = []
+        for r in file_rows:
+            rel = r["rel_path"]
+            parts = rel.split("/")
+            group = parts[0] if len(parts) > 1 else "root"
+            syms = store.conn.execute(
+                """
+                SELECT name, kind, start_line, signature
+                FROM kg_symbols
+                WHERE office_id = ? AND rel_path = ?
+                ORDER BY start_line ASC
+                LIMIT 10
+                """,
+                (office_id, rel),
+            ).fetchall()
+            nodes.append({
+                "id": rel,
+                "label": parts[-1],
+                "group": group,
+                "language": r["language"],
+                "line_count": r["line_count"],
+                "symbol_count": r["symbol_count"],
+                "inbound_refs": r["inbound_refs"],
+                "outbound_refs": r["outbound_refs"],
+                "summary": r["summary"],
+                "symbols": [dict(s) for s in syms],
+            })
+
+        edge_rows = store.conn.execute(
+            """
+            SELECT DISTINCT source_path, target_path, edge_kind
+            FROM kg_edges
+            WHERE office_id = ? AND edge_kind = 'imports' AND target_path != '' AND source_path != target_path
+            """,
+            (office_id,),
+        ).fetchall()
+        edges = [
+            {"source": e["source_path"], "target": e["target_path"], "kind": e["edge_kind"]}
+            for e in edge_rows
+            if e["source_path"] in node_ids and e["target_path"] in node_ids
+        ]
+
+        return {
+            "node_count": len(nodes),
+            "edge_count": len(edges),
+            "nodes": nodes,
+            "edges": edges,
+        }
+
+
 def build_context_packet(
     store: CritterStore, office_id: str, query: str, *, max_chars: int = 2400
 ) -> dict[str, Any]:

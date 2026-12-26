@@ -1,7 +1,7 @@
 """Deterministic cost guardrails, secret redaction, and activity-to-station mapping."""
 from __future__ import annotations
 
-from critter_hq.core.models import CREW_BY_ID
+from critter_hq.core.models import CREW_BY_ID, PROVIDER_DESK
 
 DEFAULT_QWEN_BASE_URL = "http://127.0.0.1:8081/v1"
 DEFAULT_QWEN_MODEL = "local-agent"
@@ -52,13 +52,18 @@ def redact_secrets(text: str, secrets_to_hide: list[str]) -> str:
     return redacted
 
 
-def station_for_state(agent_id: str, state: str) -> str:
-    """Map an agent's current backend activity to the exact visual Office station."""
-    norm = normalize_agent(agent_id)
-    profile = CREW_BY_ID.get(norm)
-    desk = profile.home_desk if profile else "desk_qwen"
+def station_for_state(agent_id: str, state: str, provider: str | None = None) -> str:
+    """Map an agent or dynamic sub-agent worker's activity to its visual Office station."""
+    if agent_id in CREW_BY_ID:
+        profile = CREW_BY_ID[agent_id]
+        desk = profile.home_desk
+        is_orch = profile.is_orchestrator
+    else:
+        desk = PROVIDER_DESK.get((provider or "qwen").lower(), "desk_qwen")
+        is_orch = False
+
     if state == "sleeping":
-        return "nap_zone" if not (profile and profile.is_orchestrator) else "boss_desk"
+        return "boss_desk" if is_orch else "nap_zone"
     if state == "reading_kg":
         return "cabinet"
     if state in ("chatting", "waiting"):
