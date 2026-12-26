@@ -295,6 +295,55 @@ class TestRunnerAndDiagnostics(unittest.TestCase):
         self.assertIn("compacted earlier tool output", msgs[0]["content"])
         self.assertNotIn("compacted earlier tool output", msgs[-1]["content"])
 
+    def test_auto_git_vcs_commits_and_pushes_only_safe_files_skipping_cache_and_memory(self) -> None:
+        import subprocess
+        from critter_hq.runners.git_vcs import auto_commit_and_push, create_pre_edit_checkpoint, is_safe_to_commit
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            remote = root / "remote.git"
+            repo = root / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
+            subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.name", "CritterTest"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.email", "test@critter.local"], cwd=str(repo), check=True)
+            subprocess.run(["git", "remote", "add", "origin", str(remote)], cwd=str(repo), check=True)
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.py"], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), check=True)
+
+            # Dirty safe file before edit -> pre-edit safety checkpoint commits it cleanly
+            (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+            chk = create_pre_edit_checkpoint(repo, "Update x")
+            self.assertTrue(chk["ok"])
+            self.assertTrue(chk["checkpoint_created"])
+            self.assertTrue(bool(chk["sha"]))
+
+            # Now simulate post-edit state with safe code + unsafe cache/memory/db/.env files
+            (repo / "app.py").write_text("x = 3\n", encoding="utf-8")
+            (repo / ".data").mkdir()
+            (repo / ".data" / "critter_hq.db").write_bytes(b"sqlite")
+            (repo / "cache").mkdir()
+            (repo / "cache" / "embeddings.bin").write_bytes(b"bin")
+            (repo / "memory").mkdir()
+            (repo / "memory" / "notes.log").write_text("mem", encoding="utf-8")
+            (repo / ".env").write_text("SECRET=123\n", encoding="utf-8")
+
+            self.assertTrue(is_safe_to_commit(repo, "app.py")[0])
+            self.assertFalse(is_safe_to_commit(repo, ".data/critter_hq.db")[0])
+            self.assertFalse(is_safe_to_commit(repo, "cache/embeddings.bin")[0])
+            self.assertFalse(is_safe_to_commit(repo, "memory/notes.log")[0])
+            self.assertFalse(is_safe_to_commit(repo, ".env")[0])
+
+            res = auto_commit_and_push(repo, "Set x to 3", "run_test123", push=True)
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(res["committed"])
+            self.assertTrue(res["pushed"], res)
+            self.assertEqual(res["files"], ["app.py"])
+            self.assertGreaterEqual(len(res["skipped"]), 4)
+            self.assertIn("git revert", res["rollback_cmd"])
+
 
 if __name__ == "__main__":
     unittest.main()

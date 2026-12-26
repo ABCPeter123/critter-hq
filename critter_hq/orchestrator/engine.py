@@ -35,6 +35,7 @@ from critter_hq.runners.cli_runner import (
     resolve_qwen_api_key,
     run_deterministic_test_stage,
 )
+from critter_hq.runners.git_vcs import auto_commit_and_push, create_pre_edit_checkpoint
 from critter_hq.store.db import CritterStore
 
 
@@ -813,9 +814,37 @@ class OfficeOrchestrator:
         self.store.update_run_status(run_id, office_id, final_status)
         if all_succeeded:
             done_tasks = self.store.list_tasks(office_id, run_id=run_id)
+            had_edit = any(t.get("mode") != "read-only" for t in done_tasks)
+            vcs_note = ""
+            if had_edit and isinstance(self.runner, HeadlessCLIRunner):
+                auto_push = bool(settings["tuning"].get("auto_git_push", True))
+                vcs = auto_commit_and_push(workspace, objective_text, run_id, push=auto_push)
+                if vcs.get("committed"):
+                    skip_cnt = len(vcs.get("skipped") or [])
+                    skip_txt = f", skipped {skip_cnt} cache/memory file(s)" if skip_cnt else ""
+                    if vcs.get("pushed"):
+                        vcs_msg = (
+                            f"📦 Auto-saved & pushed commit `{vcs['sha']}` to GitHub (`{vcs['branch']}`, "
+                            f"{len(vcs['files'])} file(s){skip_txt}). Rollback anytime: `{vcs['rollback_cmd']}`"
+                        )
+                    elif vcs.get("push_error"):
+                        vcs_msg = (
+                            f"📦 Saved local commit `{vcs['sha']}` ({len(vcs['files'])} file(s){skip_txt}), "
+                            f"but GitHub push failed: {vcs['push_error'][:160]}"
+                        )
+                    else:
+                        vcs_msg = (
+                            f"📦 Saved local git commit `{vcs['sha']}` ({len(vcs['files'])} file(s){skip_txt}). "
+                            f"Rollback: `{vcs['rollback_cmd']}`"
+                        )
+                    vcs_note = f" [commit {vcs['sha']}]"
+                    self.store.post_message(
+                        office_id=office_id, run_id=run_id, sender="Pip", recipient="Boss", msg_type="chat", body=vcs_msg
+                    )
+
             self.store.add_milestone(
                 office_id,
-                f"Completed: {objective_text[:80]}",
+                f"Completed: {objective_text[:80]}{vcs_note}",
                 kind="milestone",
                 status="done",
                 details=f"Run {run_id} finished {len(done_tasks)} task(s) for: {objective_text}",
@@ -1407,6 +1436,13 @@ class OfficeOrchestrator:
                     bubble=f"Working ({cur_mod} · ~{kg_est_tok} tok)", active_task_id=task_id,
                 )
                 prompt_text = _assemble_prompt_for(cur_prov, extra_failure_note=last_err if esc_idx > 0 else "")
+                if stage == "edit" and esc_idx == 0 and isinstance(self.runner, HeadlessCLIRunner):
+                    chk = create_pre_edit_checkpoint(workspace, ctx_bag.get("objective") or task["prompt"])
+                    if chk.get("checkpoint_created"):
+                        self.store.post_message(
+                            office_id=office_id, run_id=run_id, sender="Pip", recipient="Boss", msg_type="chat",
+                            body=f"🛡️ Saved pre-edit git checkpoint `{chk['sha']}` before editing (rollback: `{chk['rollback_cmd']}`).",
+                        )
                 before_diff = get_git_diff_summary(workspace, max_chars=200) if (stage == "edit" and isinstance(self.runner, HeadlessCLIRunner)) else None
                 result = self._dispatch_once(
                     office_id=office_id, run_id=run_id, task_id=task_id, workspace=workspace,

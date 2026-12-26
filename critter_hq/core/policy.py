@@ -55,6 +55,7 @@ DEFAULT_OFFICE_SETTINGS: dict[str, Any] = {
         "kg_packet_chars": 2200,
         "task_timeout_s": 180,
         "allow_high_cost": False,
+        "auto_git_push": True,
     },
 }
 
@@ -99,6 +100,8 @@ def merge_office_settings(saved: dict[str, Any] | None) -> dict[str, Any]:
             merged["tuning"]["task_timeout_s"] = max(20, min(600, int(tuning["task_timeout_s"])))
         if "allow_high_cost" in tuning:
             merged["tuning"]["allow_high_cost"] = bool(tuning["allow_high_cost"])
+        if "auto_git_push" in tuning:
+            merged["tuning"]["auto_git_push"] = bool(tuning["auto_git_push"])
     return merged
 
 

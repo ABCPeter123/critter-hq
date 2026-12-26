@@ -144,9 +144,11 @@ window.CritterMonitorView = (() => {
       const rngKg = document.getElementById("rngKgChars");
       const rngTo = document.getElementById("rngTimeout");
       const chkHi = document.getElementById("chkHighCost");
+      const chkGit = document.getElementById("chkAutoGitPush");
       if (document.activeElement !== rngKg) rngKg.value = t.kg_packet_chars;
       if (document.activeElement !== rngTo) rngTo.value = t.task_timeout_s;
       chkHi.checked = Boolean(t.allow_high_cost);
+      if (chkGit) chkGit.checked = t.auto_git_push !== false;
       document.getElementById("lblKgChars").textContent = t.kg_packet_chars;
       document.getElementById("lblTimeout").textContent = t.task_timeout_s;
     }
@@ -207,6 +209,7 @@ window.CritterMonitorView = (() => {
           kg_packet_chars: Number(document.getElementById("rngKgChars").value),
           task_timeout_s: Number(document.getElementById("rngTimeout").value),
           allow_high_cost: document.getElementById("chkHighCost").checked,
+          auto_git_push: document.getElementById("chkAutoGitPush").checked,
         },
       };
       await fetch(`/api/offices/${activeOfficeId}/settings`, {
@@ -242,9 +245,11 @@ window.CritterMonitorView = (() => {
     const rngKg = document.getElementById("rngKgChars");
     const rngTo = document.getElementById("rngTimeout");
     const chkHi = document.getElementById("chkHighCost");
+    const chkGit = document.getElementById("chkAutoGitPush");
     rngKg.addEventListener("input", () => { document.getElementById("lblKgChars").textContent = rngKg.value; scheduleSaveTuning(); });
     rngTo.addEventListener("input", () => { document.getElementById("lblTimeout").textContent = rngTo.value; scheduleSaveTuning(); });
     chkHi.addEventListener("change", scheduleSaveTuning);
+    if (chkGit) chkGit.addEventListener("change", scheduleSaveTuning);
     document.getElementById("btnRefreshMonitor").addEventListener("click", () => refresh(true));
     document.getElementById("btnQwenStart").addEventListener("click", () => controlQwenServer("start"));
     document.getElementById("btnQwenRestart").addEventListener("click", () => controlQwenServer("restart"));
