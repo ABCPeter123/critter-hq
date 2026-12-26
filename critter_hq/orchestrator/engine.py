@@ -973,9 +973,27 @@ class OfficeOrchestrator:
                 elif kind == "tool":
                     tname = str(ev.get("tool") or "").lower()
                     target = str(ev.get("target") or "")
-                    short_tgt = Path(target).name if ("\\" in target or "/" in target) else target[:32]
+                    short_tgt = Path(target).name if (("\\" in target or "/" in target) and not target.startswith("http")) else target[:56]
                     completed_steps.append(f"{tname}: {short_tgt}" if short_tgt else tname)
-                    if any(k in tname for k in ("read", "grep", "glob", "search", "list", "view", "find")):
+                    if any(k in tname for k in ("web_search", "search_web")):
+                        self.store.set_agent_presence(
+                            office_id, presence_id, state="reading_kg", station="cabinet",
+                            bubble=f"🌐 Web search: {short_tgt}",
+                            active_task_id=task_id, mirror_to_chat=True, run_id=run_id,
+                        )
+                    elif "github" in tname:
+                        self.store.set_agent_presence(
+                            office_id, presence_id, state="reading_kg", station="cabinet",
+                            bubble=f"🐙 GitHub search: {short_tgt}",
+                            active_task_id=task_id, mirror_to_chat=True, run_id=run_id,
+                        )
+                    elif any(k in tname for k in ("fetch_url", "read_url")):
+                        self.store.set_agent_presence(
+                            office_id, presence_id, state="reading_kg", station="cabinet",
+                            bubble=f"🔗 Fetching URL: {short_tgt}",
+                            active_task_id=task_id, mirror_to_chat=True, run_id=run_id,
+                        )
+                    elif any(k in tname for k in ("read", "grep", "glob", "search", "list", "view", "find")):
                         self.store.set_agent_presence(
                             office_id, presence_id, state="reading_kg", station="cabinet",
                             bubble=f"📖 Reading {short_tgt or tname}",
@@ -1270,7 +1288,12 @@ class OfficeOrchestrator:
                     has_blueprint = True
                     upstream_notes = "\n\n=== TEAMMATE HANDOFF ===\n" + "\n\n".join(parts)
 
-            # For solo Qwen runs without an upstream blueprint, pre-inject compact slices of top 2 matched files
+            if stage == "review":
+                # Also attach Wave-1 [plan] Checks acceptance criteria (if present in this run) so [review] verifies every single item!
+                for t_other in by_id.values():
+                    if "Checks:" in str(t_other.get("title") or "") and t_other.get("result_summary"):
+                        upstream_notes += f"\n\n=== ACCEPTANCE CHECKLIST ===\n{t_other['result_summary'][:2200]}"
+                        break
             snippet_block = ""
             if provider == "qwen" and not has_blueprint and stage != "review" and kg_matched_files:
                 chunks: list[str] = []
@@ -1384,6 +1407,7 @@ class OfficeOrchestrator:
                     bubble=f"Working ({cur_mod} · ~{kg_est_tok} tok)", active_task_id=task_id,
                 )
                 prompt_text = _assemble_prompt_for(cur_prov, extra_failure_note=last_err if esc_idx > 0 else "")
+                before_diff = get_git_diff_summary(workspace, max_chars=200) if (stage == "edit" and isinstance(self.runner, HeadlessCLIRunner)) else None
                 result = self._dispatch_once(
                     office_id=office_id, run_id=run_id, task_id=task_id, workspace=workspace,
                     provider=cur_prov, model_name=cur_mod, eff_name=cur_eff, mode=task["mode"],
@@ -1391,6 +1415,24 @@ class OfficeOrchestrator:
                     work_state=work_state, allow_high_cost=allow_high_cost, timeout_s=timeout_s,
                     original_task_prompt=task["prompt"],
                 )
+                # Guard: if [edit] claims success on a real repo without modifying ANY file (and didn't prove "already implemented"),
+                # treat it as an incomplete edit so the Escalation Ladder retries on the next tier!
+                if (
+                    result.ok
+                    and stage == "edit"
+                    and before_diff is not None
+                    and esc_idx + 1 < len(attempts_plan)
+                ):
+                    after_diff = get_git_diff_summary(workspace, max_chars=200)
+                    low_out = (result.output or "").lower()
+                    no_changes_claimed = ("no changes needed" in low_out) or ("already implemented" in low_out) or ("already displays" in low_out)
+                    if not after_diff["changed_files"] and not no_changes_claimed:
+                        last_err = "Previous editor finished without modifying any files on disk."
+                        result = RunResult(
+                            ok=False, agent=cur_prov, model=cur_mod, effort=cur_eff,
+                            exit_code=1, duration_s=result.duration_s, output=result.output,
+                            stderr_tail=last_err, log_path=result.log_path,
+                        )
                 if result.ok:
                     break
                 last_err = result.stderr_tail or f"Exited with code {result.exit_code}"

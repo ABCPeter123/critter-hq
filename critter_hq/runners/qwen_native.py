@@ -1,22 +1,28 @@
 """Ultra-light native HTTP tool-calling engine for local Qwen (Mochi).
 
-Replaces the 8,135-token Node.js qwen-code CLI wrapper with a ~400-token direct
+Replaces the 8,135-token Node.js qwen-code CLI wrapper with a ~450-token direct
 OpenAI-compatible tool loop against 127.0.0.1:8081/v1/chat/completions:
 - 0.02s startup (vs ~14s Node.js cold start)
-- ~400-token base prompt (vs 8,135 tokens in qwen-code — ~20x smaller!)
-- Bounded read_lines (max 120 lines/call) so a 38 KB file can never blow up GTX 1050 Ti context
-- Smart apply_edit with CRLF normalization + closest-line recovery hints on mismatch
-- Live progress callbacks + incremental SSD JSON diagnostic logs + cancellation + loop guard
+- JARVIS-proven stability: temperature=0, cache_prompt=True, enable_thinking=False on mechanical turns
+- Bounded local tools: list_files, read_lines (max 100 lines), grep_files, apply_edit, write_file
+- Transparent Web & GitHub tools: web_search, github_search, fetch_url (SSRF-safe, HTML-stripped, capped)
+- Anti-breakdown guards: rolling old-tool-result pruning, malformed-JSON auto-retry, text-only edit nudge,
+  CRLF/whitespace-tolerant apply_edit with closest-line recovery hints, and no-op edit detection
 """
 from __future__ import annotations
 
+import ast
 import datetime as dt
+import html
+import ipaddress
 import json
 import os
 import re
+import socket
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable
@@ -24,19 +30,33 @@ from typing import Any, Callable
 from critter_hq.core.policy import DEFAULT_QWEN_BASE_URL, DEFAULT_QWEN_MODEL, redact_secrets
 
 SKIP_DIRS = frozenset({".git", ".data", "node_modules", "__pycache__", ".venv", "venv", "dist", "build"})
+_USER_AGENT = "CritterHQ-Mochi/1.0 (+https://github.com/ABCPeter123/critter-hq)"
 
 _READ_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "list_files",
+            "description": "List files inside the workspace or a subdirectory (up to 80 paths).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "subdir": {"type": "string", "description": "Optional relative subdirectory (default workspace root)"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "read_lines",
-            "description": "Read a bounded line range (max 120 lines) from a workspace file.",
+            "description": "Read a bounded line range (max 100 lines) from a workspace file.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Relative path inside workspace"},
                     "start_line": {"type": "integer", "description": "1-based start line (default 1)"},
-                    "end_line": {"type": "integer", "description": "1-based inclusive end line (max start_line+119)"},
+                    "end_line": {"type": "integer", "description": "1-based inclusive end line (max start_line+99)"},
                 },
                 "required": ["path"],
             },
@@ -46,7 +66,7 @@ _READ_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "grep_files",
-            "description": "Search workspace files for a regex or literal pattern (returns up to 25 file:line matches).",
+            "description": "Search workspace files for a regex or literal pattern (returns up to 20 file:line matches).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -54,6 +74,48 @@ _READ_TOOLS: list[dict[str, Any]] = [
                     "subdir": {"type": "string", "description": "Optional relative subdirectory (e.g. 'ui' or 'critter_hq')"},
                 },
                 "required": ["pattern"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Search the live web for documentation, APIs, error fixes, or libraries.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Concise search query"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "github_search",
+            "description": "Search public GitHub repositories for open-source tools, libraries, or reference implementations.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "GitHub search query (e.g. 'python sqlite fts5 knowledge graph')"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch_url",
+            "description": "Fetch a public https:// web page, docs URL, or raw GitHub file and return clean readable text.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Public https:// URL to fetch"},
+                },
+                "required": ["url"],
             },
         },
     },
@@ -105,6 +167,49 @@ def _safe_resolve(cwd: Path, rel: str) -> Path | None:
         return None
 
 
+def _is_public_url(url: str) -> tuple[bool, str]:
+    """Validate URL is public http(s) and does not point to localhost or private LAN ranges."""
+    parsed = urllib.parse.urlparse(url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False, "Only public http:// or https:// URLs are allowed."
+    host = parsed.hostname.lower()
+    if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0") or host.endswith(".local"):
+        return False, "Localhost URLs are blocked for safety."
+    try:
+        infos = socket.getaddrinfo(host, None)
+        for info in infos:
+            ip = ipaddress.ip_address(info[4][0])
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+                return False, f"Private/internal IP {ip} is blocked."
+    except OSError:
+        pass
+    return True, ""
+
+
+def _strip_html(raw: str) -> str:
+    txt = re.sub(r"(?is)<(script|style|noscript|svg).*?>.*?</\1>", " ", raw)
+    txt = re.sub(r"(?is)<[^>]+>", " ", txt)
+    txt = html.unescape(txt)
+    txt = re.sub(r"[ \t]+", " ", txt)
+    txt = re.sub(r"\n{3,}", "\n\n", txt)
+    return txt.strip()
+
+
+def _tool_list_files(cwd: Path, args: dict[str, Any]) -> str:
+    sub = str(args.get("subdir") or "").strip()
+    base = _safe_resolve(cwd, sub) if sub else cwd.resolve()
+    if not base or not base.exists():
+        return f"ERROR: Directory not found: {sub}"
+    root = cwd.resolve()
+    found: list[str] = []
+    for p in sorted(base.rglob("*")):
+        if len(found) >= 80:
+            break
+        if p.is_file() and not any(part in SKIP_DIRS for part in p.parts):
+            found.append(str(p.relative_to(root)).replace("\\", "/"))
+    return "\n".join(found) if found else "(empty directory)"
+
+
 def _tool_read_lines(cwd: Path, args: dict[str, Any]) -> str:
     rel = str(args.get("path") or "").strip()
     fp = _safe_resolve(cwd, rel)
@@ -116,7 +221,7 @@ def _tool_read_lines(cwd: Path, args: dict[str, Any]) -> str:
         return f"ERROR: Could not read {rel}: {exc}"
     total = len(lines)
     start = max(1, int(args.get("start_line") or 1))
-    end = min(total, int(args.get("end_line") or (start + 99)), start + 119)
+    end = min(total, int(args.get("end_line") or (start + 99)), start + 99)
     body = "\n".join(f"{i}: {lines[i - 1]}" for i in range(start, end + 1))
     return f"=== {rel} (lines {start}-{end} of {total}) ===\n{body}"
 
@@ -137,7 +242,7 @@ def _tool_grep_files(cwd: Path, args: dict[str, Any]) -> str:
     matches: list[str] = []
     root = cwd.resolve()
     for p in sorted(base.rglob("*")):
-        if len(matches) >= 25:
+        if len(matches) >= 20:
             break
         if not p.is_file() or any(part in SKIP_DIRS for part in p.parts):
             continue
@@ -150,11 +255,85 @@ def _tool_grep_files(cwd: Path, args: dict[str, Any]) -> str:
             for idx, ln in enumerate(p.read_text(encoding="utf-8", errors="ignore").splitlines(), start=1):
                 if rx.search(ln):
                     matches.append(f"{rel}:{idx}: {ln.strip()[:120]}")
-                    if len(matches) >= 25:
+                    if len(matches) >= 20:
                         break
         except OSError:
             continue
     return "\n".join(matches) if matches else f"(no matches for {pat!r})"
+
+
+def _tool_web_search(args: dict[str, Any]) -> str:
+    q = str(args.get("query") or "").strip()
+    if not q:
+        return "ERROR: query is required."
+    url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote_plus(q)
+    req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=10.0) as r:
+            body = r.read(160_000).decode("utf-8", errors="replace")
+        links = re.findall(r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', body, re.I | re.S)
+        snips = re.findall(r'class="result__snippet"[^>]*>(.*?)</(?:a|div)>', body, re.I | re.S)
+        out: list[str] = []
+        for idx, (href, title_html) in enumerate(links[:5]):
+            clean_url = html.unescape(href)
+            if "uddg=" in clean_url:
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(clean_url).query)
+                if qs.get("uddg"):
+                    clean_url = qs["uddg"][0]
+            title = _strip_html(title_html)[:110]
+            snip = _strip_html(snips[idx])[:180] if idx < len(snips) else ""
+            out.append(f"{idx + 1}. {title}\n   URL: {clean_url}\n   {snip}")
+        if out:
+            return "\n".join(out)
+        return _tool_github_search({"query": q})
+    except Exception as exc:
+        return f"ERROR: web_search failed ({exc})"
+
+
+def _tool_github_search(args: dict[str, Any]) -> str:
+    q = str(args.get("query") or "").strip()
+    if not q:
+        return "ERROR: query is required."
+    url = "https://api.github.com/search/repositories?per_page=5&sort=stars&q=" + urllib.parse.quote_plus(q)
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": _USER_AGENT, "Accept": "application/vnd.github+json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10.0) as r:
+            data = json.loads(r.read(160_000).decode("utf-8", errors="replace"))
+        items = data.get("items") or []
+        if not items:
+            return f"(no GitHub repositories found for {q!r})"
+        out: list[str] = []
+        for idx, it in enumerate(items[:5], start=1):
+            name = it.get("full_name") or ""
+            stars = it.get("stargazers_count") or 0
+            lang = it.get("language") or ""
+            desc = str(it.get("description") or "").strip()[:160]
+            hurl = it.get("html_url") or ""
+            out.append(f"{idx}. {name} ({stars}★, {lang})\n   URL: {hurl}\n   {desc}")
+        return "\n".join(out)
+    except Exception as exc:
+        return f"ERROR: github_search failed ({exc})"
+
+
+def _tool_fetch_url(args: dict[str, Any]) -> str:
+    url = str(args.get("url") or "").strip()
+    ok, err = _is_public_url(url)
+    if not ok:
+        return f"ERROR: {err}"
+    req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=10.0) as r:
+            ctype = (r.headers.get("Content-Type") or "").lower()
+            raw = r.read(120_000).decode("utf-8", errors="replace")
+        text = _strip_html(raw) if ("html" in ctype or "<html" in raw[:300].lower()) else raw.strip()
+        if len(text) > 3200:
+            text = text[:3200] + "\n... [truncated]"
+        return f"=== FETCHED {url} ===\n{text}"
+    except Exception as exc:
+        return f"ERROR: fetch_url failed for {url} ({exc})"
 
 
 def _tool_apply_edit(cwd: Path, args: dict[str, Any], edited_files: set[str]) -> str:
@@ -166,6 +345,8 @@ def _tool_apply_edit(cwd: Path, args: dict[str, Any], edited_files: set[str]) ->
         return f"ERROR: File not found: {rel}"
     if not target:
         return "ERROR: target must be non-empty."
+    if target == replacement:
+        return f"ERROR: No-op edit rejected in {rel} (target and replacement are identical)."
     try:
         raw = fp.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
@@ -179,20 +360,41 @@ def _tool_apply_edit(cwd: Path, args: dict[str, Any], edited_files: set[str]) ->
     if norm_tgt in norm_raw:
         new_text = norm_raw.replace(norm_tgt, norm_rep, 1)
     else:
-        # Fallback: match ignoring trailing spaces on each line
         raw_lines = norm_raw.splitlines()
-        tgt_lines = [ln.rstrip() for ln in norm_tgt.splitlines()]
+        tgt_lines = norm_tgt.splitlines()
         matched_at = -1
+        # Pass 1: ignore trailing whitespace per line
         for i in range(len(raw_lines) - len(tgt_lines) + 1):
-            if all(raw_lines[i + j].rstrip() == tgt_lines[j] for j in range(len(tgt_lines))):
+            if all(raw_lines[i + j].rstrip() == tgt_lines[j].rstrip() for j in range(len(tgt_lines))):
                 matched_at = i
                 break
+        # Pass 2: ignore leading & trailing whitespace if unique match, AND preserve original indentation!
+        preserve_indent = ""
+        if matched_at < 0 and len(tgt_lines) >= 1:
+            stripped_tgt = [ln.strip() for ln in tgt_lines]
+            hits = [
+                i
+                for i in range(len(raw_lines) - len(tgt_lines) + 1)
+                if all(raw_lines[i + j].strip() == stripped_tgt[j] for j in range(len(tgt_lines)))
+            ]
+            if len(hits) == 1:
+                matched_at = hits[0]
+                orig_first = raw_lines[matched_at]
+                orig_indent = orig_first[: len(orig_first) - len(orig_first.lstrip())]
+                tgt_first = tgt_lines[0]
+                tgt_indent = tgt_first[: len(tgt_first) - len(tgt_first.lstrip())]
+                if orig_indent and not tgt_indent:
+                    preserve_indent = orig_indent
         if matched_at >= 0:
             rep_lines = norm_rep.splitlines()
+            if preserve_indent:
+                rep_lines = [
+                    (preserve_indent + ln if (ln.strip() and not ln.startswith(preserve_indent)) else ln)
+                    for ln in rep_lines
+                ]
             new_lines = raw_lines[:matched_at] + rep_lines + raw_lines[matched_at + len(tgt_lines) :]
             new_text = "\n".join(new_lines) + ("\n" if norm_raw.endswith("\n") else "")
         else:
-            # Helpful recovery hint: locate the first distinctive line or identifier of target in the file!
             first_key = next((ln.strip() for ln in tgt_lines if len(ln.strip()) >= 6), "")
             search_keys = [k for k in (first_key, (first_key.split()[0] if first_key else "")) if len(k) >= 4]
             hint = ""
@@ -207,6 +409,13 @@ def _tool_apply_edit(cwd: Path, args: dict[str, Any], edited_files: set[str]) ->
                 if hint:
                     break
             return f"ERROR: target text not found in {rel}. Copy exact text from file.{hint}"
+
+    # Instant Python AST syntax guard: never write broken Python syntax/indentation to disk!
+    if fp.suffix.lower() == ".py":
+        try:
+            ast.parse(new_text, filename=rel)
+        except SyntaxError as exc:
+            return f"ERROR: Edit rejected — would cause Python {exc.__class__.__name__} at line {exc.lineno}: {exc.msg}. Fix indentation/syntax and retry."
 
     out_text = new_text.replace("\n", "\r\n") if had_crlf else new_text
     try:
@@ -236,6 +445,18 @@ def _tool_write_file(cwd: Path, args: dict[str, Any], edited_files: set[str]) ->
     return f"OK: wrote {rel_norm} ({len(content)} chars)."
 
 
+def _prune_old_tool_messages(messages: list[dict[str, Any]], keep_recent: int = 6) -> None:
+    """Compact older verbose tool outputs in-place so multi-turn runs stay fast & never overflow VRAM."""
+    tool_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+    if len(tool_indices) <= keep_recent:
+        return
+    for idx in tool_indices[:-keep_recent]:
+        txt = str(messages[idx].get("content") or "")
+        if len(txt) > 350:
+            first_line = txt.splitlines()[0][:180]
+            messages[idx]["content"] = f"{first_line}\n... [compacted earlier tool output ({len(txt)} chars)]"
+
+
 def execute_native_qwen(
     *,
     prompt: str,
@@ -262,9 +483,9 @@ def execute_native_qwen(
     tools = list(_READ_TOOLS) + (list(_EDIT_TOOLS) if mode in ("edit", "full") else [])
     if mode == "read-only":
         sys_prompt = (
-            "You are Mochi, a fast, surgical local codebase scout. "
-            "Use `grep_files` and `read_lines` (never guess paths) to inspect ONLY the relevant lines, "
-            "then reply concisely with exact file paths and verbatim code slices."
+            "You are Mochi, a fast, surgical local codebase scout & researcher. "
+            "Use `list_files`, `grep_files`, `read_lines` for local code, and `web_search`, `github_search`, `fetch_url` "
+            "when external docs or GitHub tools are needed. Reply concisely with verified facts and exact paths/URLs."
         )
     else:
         sys_prompt = (
@@ -272,14 +493,14 @@ def execute_native_qwen(
             "If the prompt already contains exact TARGET -> REPLACEMENT edits in TEAMMATE HANDOFF, "
             "call `apply_edit` directly without re-reading whole files! "
             "Issue at most 2 `apply_edit` calls per turn so JSON arguments never truncate. "
+            "If you need external docs or GitHub examples, you may use `web_search`, `github_search`, or `fetch_url`. "
             "Only use `read_lines`/`grep_files` if an edit fails or lines are missing. "
             "Once all edits succeed, reply concisely with the exact files modified."
         )
 
-    # Borrow JARVIS's Qwen3.5-4B stability settings: disable hidden <think> burn on mechanical edit turns
-    # (prevents max_tokens truncation mid-JSON and speeds up edit execution ~3-4x!)
+    # JARVIS stability setting: disable hidden <think> burn on mechanical blueprint edits (3-4x faster, zero JSON truncation!)
     has_blueprint = "TARGET:" in prompt and "REPLACEMENT:" in prompt
-    disable_thinking = (mode in ("edit", "full") and has_blueprint)
+    disable_thinking = mode in ("edit", "full") and has_blueprint
 
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": sys_prompt},
@@ -296,6 +517,8 @@ def execute_native_qwen(
     final_output = ""
     last_tool_sig = ""
     repeat_cnt = 0
+    json_retries = 0
+    nudged_no_edit = False
 
     live_log_path: Path | None = None
     if log_dir is not None:
@@ -351,7 +574,6 @@ def execute_native_qwen(
     _flush_log(finished=False)
 
     deadline = t0 + timeout_s
-    json_retries = 0
     for turn in range(1, max_turns + 1):
         if cancel_event and cancel_event.is_set():
             cancelled = True
@@ -363,6 +585,7 @@ def execute_native_qwen(
             err_lines.append(f"Timed out after {timeout_s}s.")
             break
 
+        _prune_old_tool_messages(messages, keep_recent=6)
         payload: dict[str, Any] = {
             "model": eff_model,
             "temperature": 0.0,
@@ -372,8 +595,9 @@ def execute_native_qwen(
             "tools": tools,
             "tool_choice": "auto",
         }
-        if disable_thinking:
+        if disable_thinking or turn >= 3:
             payload["chat_template_kwargs"] = {"enable_thinking": False}
+
         req = urllib.request.Request(
             url,
             data=json.dumps(payload).encode("utf-8"),
@@ -385,15 +609,14 @@ def execute_native_qwen(
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
         except urllib.error.HTTPError as exc:
             body_err = exc.read().decode("utf-8", errors="replace")[:500]
-            # Auto-recover from llama-server tool-call JSON truncation by asking Mochi to issue 1 edit at a time!
             if exc.code == 500 and "parse tool call arguments as JSON" in body_err and json_retries < 2:
                 json_retries += 1
                 disable_thinking = True
                 messages.append({
                     "role": "user",
-                    "content": "Your previous tool call JSON was truncated/malformed. Issue ONLY ONE `apply_edit` tool call in this turn with valid JSON.",
+                    "content": "Your previous tool call JSON was malformed/truncated. Issue ONLY ONE tool call in this turn with valid JSON.",
                 })
-                _emit({"kind": "thinking", "summary": f"Retrying malformed tool JSON (1 edit at a time, retry #{json_retries})"})
+                _emit({"kind": "thinking", "summary": f"Retrying malformed tool JSON (1 call at a time, retry #{json_retries})"})
                 continue
             err_lines.append(f"HTTP {exc.code}: {body_err}")
             break
@@ -413,16 +636,35 @@ def execute_native_qwen(
         if not choices:
             err_lines.append("Empty response from local Qwen server.")
             break
-        msg = choices[0].get("message") or {}
+        choice = choices[0]
+        finish_reason = str(choice.get("finish_reason") or "")
+        msg = choice.get("message") or {}
         content = str(msg.get("content") or "").strip()
         tool_calls = msg.get("tool_calls") or []
 
         if not tool_calls:
+            # Guard: in edit mode, if Mochi wrote code in prose instead of actually calling apply_edit, nudge once!
+            if (
+                mode in ("edit", "full")
+                and not edited_files
+                and not nudged_no_edit
+                and "no changes needed" not in content.lower()
+                and "already" not in content.lower()
+                and ("```" in content or "apply_edit" in content or finish_reason == "length")
+            ):
+                nudged_no_edit = True
+                disable_thinking = True
+                messages.append({"role": "assistant", "content": content[:1200]})
+                messages.append({
+                    "role": "user",
+                    "content": "You have not edited any files on disk yet. Call `apply_edit` or `write_file` now to make the actual changes.",
+                })
+                _emit({"kind": "thinking", "summary": "Nudging Mochi to invoke apply_edit tool on disk"})
+                continue
             final_output = content
             _emit({"kind": "result", "summary": "Finished response!"})
             break
 
-        # Record assistant message with tool_calls
         messages.append({"role": "assistant", "content": content or None, "tool_calls": tool_calls})
 
         loop_aborted = False
@@ -435,7 +677,7 @@ def execute_native_qwen(
             except json.JSONDecodeError:
                 args = {}
 
-            target_lbl = str(args.get("path") or args.get("pattern") or "")[:48]
+            target_lbl = str(args.get("path") or args.get("url") or args.get("query") or args.get("pattern") or args.get("subdir") or "")[:64]
             sig = f"{tname}|{target_lbl}|{str(args.get('target') or '')[:40]}"
             if sig == last_tool_sig:
                 repeat_cnt += 1
@@ -448,10 +690,18 @@ def execute_native_qwen(
                 repeat_cnt = 1
 
             _emit({"kind": "tool", "tool": tname, "target": target_lbl, "summary": f"Using {tname}: {target_lbl}"})
-            if tname == "read_lines":
+            if tname == "list_files":
+                tool_out = _tool_list_files(cwd, args)
+            elif tname == "read_lines":
                 tool_out = _tool_read_lines(cwd, args)
             elif tname == "grep_files":
                 tool_out = _tool_grep_files(cwd, args)
+            elif tname == "web_search":
+                tool_out = _tool_web_search(args)
+            elif tname == "github_search":
+                tool_out = _tool_github_search(args)
+            elif tname == "fetch_url":
+                tool_out = _tool_fetch_url(args)
             elif tname == "apply_edit" and mode in ("edit", "full"):
                 tool_out = _tool_apply_edit(cwd, args, edited_files)
             elif tname == "write_file" and mode in ("edit", "full"):

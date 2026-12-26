@@ -208,8 +208,8 @@ def build_headless_invocation(
         # omit `--mode` in read-only and instruct read-only file tools explicitly so agy never trips command permission denials.
         if mode == "read-only":
             guarded_prompt = (
-                "[READ-ONLY MODE: Use ONLY built-in file tools (view_file, grep_search, find_by_name, list_dir). "
-                "NEVER call run_command or any write/edit tool.]\n\n" + prompt
+                "[READ-ONLY MODE: Use built-in file tools (view_file, grep_search, find_by_name, list_dir) and web tools "
+                "(search_web, read_url_content) when external docs/GitHub research helps. NEVER call run_command or write/edit tools.]\n\n" + prompt
             )
             argv = [
                 *prefix,
@@ -222,7 +222,7 @@ def build_headless_invocation(
         else:
             agy_mode = "accept-edits" if mode == "edit" else "auto"
             guarded_prompt = (
-                "[EDIT MODE: Use view_file, grep_search, replace_file_content, multi_replace_file_content, write_to_file. "
+                "[EDIT MODE: Use view_file, grep_search, search_web, read_url_content, replace_file_content, multi_replace_file_content, write_to_file. "
                 "Do NOT call run_command; verification tests run in the dedicated Test stage.]\n\n" + prompt
                 if mode == "edit"
                 else prompt

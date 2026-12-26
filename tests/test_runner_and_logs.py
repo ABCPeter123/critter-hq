@@ -244,28 +244,56 @@ class TestRunnerAndDiagnostics(unittest.TestCase):
         self.assertIn("NEVER call run_command", argv[-1])
 
     def test_native_qwen_tools_bounded_read_and_smart_apply_edit(self) -> None:
-        from critter_hq.runners.qwen_native import _tool_apply_edit, _tool_grep_files, _tool_read_lines
+        from critter_hq.runners.qwen_native import (
+            _is_public_url,
+            _prune_old_tool_messages,
+            _tool_apply_edit,
+            _tool_grep_files,
+            _tool_list_files,
+            _tool_read_lines,
+        )
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             f = root / "sample.py"
-            f.write_text("\n".join(f"line_{i} = {i}" for i in range(1, 201)) + "\n", encoding="utf-8")
-            # Bounded read caps at 120 lines max
+            f.write_text("def run():\n" + "\n".join(f"    line_{i} = {i}" for i in range(1, 200)) + "\n", encoding="utf-8")
+            # list_files sees sample.py
+            self.assertIn("sample.py", _tool_list_files(root, {}))
+            # Bounded read caps at 100 lines max
             out = _tool_read_lines(root, {"path": "sample.py", "start_line": 1, "end_line": 200})
-            self.assertIn("lines 1-120 of 200", out)
+            self.assertIn("lines 1-100 of 200", out)
             # Grep finds exact match
             g = _tool_grep_files(root, {"pattern": "line_42"})
-            self.assertIn("sample.py:42:", g)
-            # Exact edit succeeds
+            self.assertIn("sample.py:43:", g)
+            # Indentation-tolerant unique match auto-preserves 4-space indent + passes AST check!
             edited: set[str] = set()
             res = _tool_apply_edit(root, {"path": "sample.py", "target": "line_42 = 42", "replacement": "line_42 = 999"}, edited)
-            self.assertTrue(res.startswith("OK:"))
+            self.assertTrue(res.startswith("OK:"), res)
             self.assertIn("sample.py", edited)
-            self.assertIn("line_42 = 999", f.read_text(encoding="utf-8"))
+            self.assertIn("    line_42 = 999", f.read_text(encoding="utf-8"))
+            # AST syntax guard rejects broken Python syntax without corrupting disk
+            syn = _tool_apply_edit(root, {"path": "sample.py", "target": "line_42 = 999", "replacement": "def bad(:"}, edited)
+            self.assertIn("SyntaxError", syn)
+            self.assertIn("    line_42 = 999", f.read_text(encoding="utf-8"))
+            # No-op edit rejected
+            noop = _tool_apply_edit(root, {"path": "sample.py", "target": "    line_42 = 999", "replacement": "    line_42 = 999"}, edited)
+            self.assertIn("No-op", noop)
             # Mismatch returns nearby actual lines so Mochi self-corrects immediately
             bad = _tool_apply_edit(root, {"path": "sample.py", "target": "line_42 = WRONG", "replacement": "x"}, edited)
             self.assertTrue(bad.startswith("ERROR:"))
             self.assertIn("Nearby actual lines", bad)
+
+        # SSRF guard blocks localhost & private IPs, allows public https
+        self.assertFalse(_is_public_url("http://127.0.0.1:8081/slots")[0])
+        self.assertFalse(_is_public_url("http://localhost:7860")[0])
+        self.assertFalse(_is_public_url("file:///etc/passwd")[0])
+        self.assertTrue(_is_public_url("https://github.com/ABCPeter123/critter-hq")[0])
+
+        # Rolling tool-message pruning keeps recent tool results intact and compacts older verbose ones
+        msgs = [{"role": "tool", "content": f"line {i}\n" + ("x" * 500)} for i in range(9)]
+        _prune_old_tool_messages(msgs, keep_recent=4)
+        self.assertIn("compacted earlier tool output", msgs[0]["content"])
+        self.assertNotIn("compacted earlier tool output", msgs[-1]["content"])
 
 
 if __name__ == "__main__":
