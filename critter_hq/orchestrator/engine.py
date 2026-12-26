@@ -21,6 +21,7 @@ from critter_hq.core.policy import (
     DEFAULT_QWEN_BASE_URL,
     build_stage_escalation_ladder,
     classify_task_type,
+    is_read_only_question,
     normalize_agent,
     resolve_route,
 )
@@ -496,8 +497,12 @@ class OfficeOrchestrator:
                 effort_override=effort,
                 allow_high_cost=allow_high_cost,
             )
-            # Full 5-Stage Escalating Multi-Agent Pipeline for EDIT tasks!
-            if mode != "read-only":
+            # Smart Q&A shortcut: if Boss asks a pure question ("tell me the command to run jarvis"),
+            # answer quickly in read-only mode on the cheapest agent even if the UI dropdown was left on Edit!
+            if mode != "read-only" and is_read_only_question(objective):
+                tasks.append(make_task(objective[:72], objective, primary, "read-only"))
+            # Full 5-Stage Escalating Multi-Agent Pipeline for real EDIT tasks!
+            elif mode != "read-only":
                 tasks.extend(_build_5stage_dag(objective, mode))
             elif inferred_type == "review":
                 # Do a free local pass if qwen is enabled and different from reviewer, then review!

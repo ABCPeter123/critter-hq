@@ -69,6 +69,15 @@ class TestPolicy(unittest.TestCase):
         self.assertEqual(classify_task_type("i want luna and terra for codex and move subagent option"), "coding")
         self.assertEqual(classify_task_type("Explain how KG works"), "analysis")
 
+    def test_pure_questions_detected_as_readonly_even_in_edit_mode(self) -> None:
+        from critter_hq.core.policy import is_read_only_question
+
+        self.assertTrue(is_read_only_question("tell me the commands to run jarvis"))
+        self.assertTrue(is_read_only_question("hey there how do i run the current jarvis system"))
+        self.assertTrue(is_read_only_question("what does engine.py do?"))
+        self.assertFalse(is_read_only_question("fix the bug in engine.py"))
+        self.assertFalse(is_read_only_question("add luna and terra to codex models"))
+
     def test_stage_escalation_ladder_starts_lowest_functional_and_respects_disabled(self) -> None:
         from critter_hq.core.policy import build_stage_escalation_ladder
 

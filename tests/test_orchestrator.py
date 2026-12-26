@@ -143,6 +143,17 @@ class TestOrchestrator(unittest.TestCase):
         self.assertIn("TEAMMATE HANDOFF", str(edit_calls[0]["prompt"]))
         self.assertIn("Apply the exact TARGET -> REPLACEMENT edits", str(edit_calls[0]["prompt"]))
 
+        # Pure questions auto-downgrade to a single fast read-only answer even when UI mode is 'edit'!
+        run_q, tasks_q = orch.plan_tasks(
+            office_id=oid,
+            objective="tell me the commands to run jarvis",
+            strategy="auto",
+            mode="edit",
+        )
+        self.assertEqual(len(tasks_q), 1)
+        self.assertEqual(tasks_q[0]["mode"], "read-only")
+        self.assertTrue(tasks_q[0]["assigned_agent"].startswith("qwen|"))
+
     def test_5stage_edit_escalates_automatically_when_mochi_fails(self) -> None:
         # Simulate Mochi (qwen) failing — Pip must automatically escalate [search] and [edit] to Tier 2 paid agent!
         runner = FakeRunner(fail_agents={"qwen"})

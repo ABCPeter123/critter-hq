@@ -115,6 +115,24 @@ def validate_cost_policy(agent: str, effort: str, allow_high_cost: bool = False)
         )
 
 
+_MUTATION_KEYWORDS = (
+    "fix", "implement", "build", "write", "add ", "create ", "patch", "edit", "bug",
+    "move ", "configure", "change ", "replace ", "update ", "remove ", "delete ",
+    "rename", "migrate", "install", "commit", "push", "enable ", "disable ",
+    "display", "support ", "switch ", "i want ", "incorporate", "refactor", "redesign",
+)
+
+
+def is_read_only_question(objective: str) -> bool:
+    """Return True if the Boss prompt is a pure question/lookup/chat rather than a file-edit request."""
+    lower = " ".join(objective.lower().split())
+    if not lower:
+        return True
+    if any(k in lower for k in _MUTATION_KEYWORDS):
+        return False
+    return classify_task_type(lower) == "analysis"
+
+
 def classify_task_type(objective: str) -> str:
     """Fast 0-token deterministic task classifier: coding | analysis | review | architecture."""
     lower = objective.lower()
@@ -122,14 +140,7 @@ def classify_task_type(objective: str) -> str:
         return "review"
     if any(k in lower for k in ("architect", "design", "refactor", "system plan", "migration", "multi-file")):
         return "architecture"
-    if any(
-        k in lower
-        for k in (
-            "fix", "implement", "build", "write", "add ", "create ", "patch", "edit", "bug",
-            "move ", "configure", "change ", "replace ", "update ", "remove ", "delete ",
-            "enable ", "disable ", "display", "show ", "support ", "switch ", "i want ",
-        )
-    ):
+    if any(k in lower for k in _MUTATION_KEYWORDS):
         return "coding"
     return "analysis"
 
