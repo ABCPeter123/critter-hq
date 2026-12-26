@@ -16,6 +16,8 @@
   - Run → Task DAG → Dispatch lifecycle, conflict-preventing path leases, 3-attempt circuit breaker, structured Groupchat mailbox, and 100% hands-free headless CLI runners (`qwen`, `codex exec`, `agy --print`).
 - **Built for Future Expansion:**
   - City → Districts → Offices model ready for non-coding districts and 24/7 boss control (e.g., JARVIS via REST + SSE).
+- **Safe Automatic Git & GitHub Version Control:**
+  - CritterHQ checkpoints safe changes before editing or records the current Git HEAD. On headless CLI runs, it automatically commits edits after tests and review pass. Pushes to a configured GitHub remote are optional. Automatic staging skips cache, memory, and database files. Previously staged files can still enter the commit.
 - **Lauren Tan "Inverse Trust Pyramid" CI/CD:**
   - Hard AST layer boundary enforcement (`scripts/check_boundaries.py`), UI weight budget check, unit/integration tests, and real HTTP+SSE runtime E2E verification on every push and PR.
 
