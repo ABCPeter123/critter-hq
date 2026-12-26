@@ -51,6 +51,10 @@ class TestOrchestrator(unittest.TestCase):
         self.assertNotIn("gemini", woken_agents)
         # KG packet was injected automatically
         self.assertIn("Knowledge Graph Context Packet", str(runner.calls[0]["prompt"]))
+        # Pip's spoken delegation line ("Hey Mochi..., can you grab this one?") appears verbatim in Lounge Chat
+        pip_msgs = [m["body"] for m in self.store.list_messages(oid, limit=20) if m["sender"] == "Pip"]
+        self.assertTrue(any("Hey Mochi" in b and "can you grab this one?" in b for b in pip_msgs))
+        self.assertTrue(any("All wrapped up!" in b for b in pip_msgs))
 
     def test_chain_hands_upstream_output_to_reviewer(self) -> None:
         runner = FakeRunner()

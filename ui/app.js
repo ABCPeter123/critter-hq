@@ -29,9 +29,28 @@
 
   let currentOfficeId = null;
   let currentSettings = null;
+  let lastOfficeState = null;
   let modelCatalog = null;
   let sse = null;
   let hoveredZone = null;
+  const expandedNotes = new Set();
+
+  function smartPreview(str, max = 120) {
+    const s = String(str || "").trim();
+    if (s.length <= max) return s;
+    const cut = s.slice(0, max - 1);
+    const sp = cut.lastIndexOf(" ");
+    return (sp > max * 0.6 ? cut.slice(0, sp) : cut) + "…";
+  }
+
+  function formatAssignee(raw) {
+    const parts = String(raw || "").split("|");
+    const names = { qwen: "🐹 Mochi", codex: "🦊 Bolt", gemini: "🐰 Nova" };
+    const who = names[parts[0]] || parts[0] || "Agent";
+    const mod = parts[1] ? ` · ${parts[1]}` : "";
+    const eff = parts[2] && parts[2] !== "local" ? ` (${parts[2]})` : "";
+    return `${who}${mod}${eff}`;
+  }
 
   // Furniture coordinates mapped to office-bg.jpg
   const ZONES = {
@@ -448,27 +467,70 @@
       ? data.leases.map((l) => `<span class="soft-chip">🔒 ${escHtml(l.path_key)} (${escHtml(l.holder_agent)})</span>`).join("")
       : `<span class="soft-chip">All files unlocked — ready for edits</span>`;
 
-    // Sticky-Note Tasks
+    lastOfficeState = data;
+    // Sticky-Note Tasks (Click to expand full prompt, output, error & diagnostic log)
+    const dispByTask = {};
+    (data.dispatches || []).forEach((d) => { if (!dispByTask[d.task_id]) dispByTask[d.task_id] = d; });
+
     taskList.innerHTML = (data.tasks || []).length
-      ? data.tasks.map((t) => `
-        <div class="sticky-note ${escHtml(t.status)}">
-          <div class="sticky-head">
-            <strong>📌 ${escHtml(t.title)}</strong>
-            <span class="status-pill">${escHtml(t.status)}</span>
-          </div>
-          ${t.result_summary ? `<div class="helper-text" style="color:#3c5c46">${escHtml(t.result_summary.slice(0, 140))}</div>` : ""}
-        </div>`).join("")
+      ? data.tasks.map((t) => {
+          const open = expandedNotes.has(t.task_id);
+          const disp = dispByTask[t.task_id];
+          const dur = disp && disp.duration_s != null ? ` · ${disp.duration_s}s` : "";
+          const logFile = disp && disp.log_path ? disp.log_path.split(/[\\/]/).pop() : "";
+          const preview = !open
+            ? (t.result_summary
+                ? `<div class="sticky-preview ok">${escHtml(smartPreview(t.result_summary, 130))}</div>`
+                : t.error_message
+                ? `<div class="sticky-preview err">⚠️ ${escHtml(smartPreview(t.error_message.split("\n").pop(), 130))}</div>`
+                : t.prompt && t.prompt !== t.title
+                ? `<div class="sticky-preview">${escHtml(smartPreview(t.prompt, 110))}</div>`
+                : "")
+            : "";
+          const details = open ? `
+            <div class="sticky-details">
+              <div class="sticky-sec-lbl">Full Prompt</div>
+              <div class="sticky-box">${escHtml(t.prompt || t.title)}</div>
+              ${t.result_summary ? `<div class="sticky-sec-lbl">Result Output</div><div class="sticky-box">${escHtml(t.result_summary)}</div>` : ""}
+              ${t.error_message ? `<div class="sticky-sec-lbl">Error Details</div><div class="sticky-box err">${escHtml(t.error_message)}</div>` : ""}
+              <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px">
+                <span class="helper-text">Mode: <b>${escHtml(t.mode)}</b> · Attempts: ${t.attempts} · ${formatTime(t.updated_at || t.created_at)}</span>
+                ${logFile ? `<button type="button" class="btn btn-soft btn-xs" data-open-log="${escHtml(logFile)}">📜 View Log</button>` : ""}
+              </div>
+            </div>` : "";
+          return `
+            <div class="sticky-note expandable ${escHtml(t.status)}" data-note-id="${escHtml(t.task_id)}">
+              <div class="sticky-head">
+                <strong>📌 ${escHtml(open ? (t.prompt && t.prompt.length <= 160 ? t.prompt : t.title) : smartPreview(t.title, 78))}</strong>
+                <span class="sticky-badges">
+                  <span class="status-pill">${escHtml(t.status)}</span>
+                  <span class="status-pill">${open ? "▴ Hide" : "▾ Details"}</span>
+                </span>
+              </div>
+              <div class="sticky-sub">${escHtml(formatAssignee(t.assigned_agent))} · ${escHtml(t.mode)}${escHtml(dur)}</div>
+              ${preview}
+              ${details}
+            </div>`;
+        }).join("")
       : `<div class="helper-text">No sticky notes yet — send a task to Pip!</div>`;
 
-    // Milestones
-    milestoneList.innerHTML = (data.milestones || []).map((m) => `
-      <div class="sticky-note ${m.status === "done" ? "completed" : ""}">
-        <div class="sticky-head">
-          <strong>${m.status === "done" ? "🏆" : "🧭"} ${escHtml(m.title)}</strong>
-          <span class="status-pill">${escHtml(m.kind)}</span>
-        </div>
-        ${m.details ? `<div class="helper-text">${escHtml(m.details)}</div>` : ""}
-      </div>`).join("");
+    // Milestones (Expandable for full details)
+    milestoneList.innerHTML = (data.milestones || []).map((m) => {
+      const mKey = `ms_${m.milestone_id}`;
+      const open = expandedNotes.has(mKey);
+      const hasMore = (m.details && m.details.length > 90) || (m.title && m.title.length > 70);
+      return `
+        <div class="sticky-note ${hasMore ? "expandable" : ""} ${m.status === "done" ? "completed" : ""}" ${hasMore ? `data-note-id="${escHtml(mKey)}"` : ""}>
+          <div class="sticky-head">
+            <strong>${m.status === "done" ? "🏆" : "🧭"} ${escHtml(open ? m.title : smartPreview(m.title, 72))}</strong>
+            <span class="sticky-badges">
+              <span class="status-pill">${escHtml(m.kind)}</span>
+              ${hasMore ? `<span class="status-pill">${open ? "▴" : "▾"}</span>` : ""}
+            </span>
+          </div>
+          ${m.details ? (open ? `<div class="sticky-details"><div class="sticky-box">${escHtml(m.details)}</div><span class="helper-text">${formatTime(m.created_at)}</span></div>` : `<div class="sticky-preview">${escHtml(smartPreview(m.details, 95))}</div>`) : ""}
+        </div>`;
+    }).join("");
   }
 
   async function loadCity(selectId) {
@@ -505,6 +567,24 @@
       sse.addEventListener(ev, refresh);
     });
   }
+
+  [taskList, milestoneList].forEach((container) => {
+    container.addEventListener("click", (e) => {
+      const logBtn = e.target.closest("[data-open-log]");
+      if (logBtn) {
+        e.stopPropagation();
+        window.CritterMonitorView.openLog(currentOfficeId, logBtn.dataset.openLog);
+        return;
+      }
+      if (e.target.closest(".sticky-details")) return;
+      const card = e.target.closest("[data-note-id]");
+      if (!card) return;
+      const id = card.dataset.noteId;
+      if (expandedNotes.has(id)) expandedNotes.delete(id);
+      else expandedNotes.add(id);
+      if (lastOfficeState) renderPanels(lastOfficeState);
+    });
+  });
 
   document.getElementById("btnClearChat").addEventListener("click", async () => {
     if (!currentOfficeId) return;

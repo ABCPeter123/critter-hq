@@ -360,11 +360,30 @@ body {
 .sticky-note {
   position: relative; background: #fffbf0; border: 1px solid #ead8b3;
   border-left: 4px solid var(--warm); border-radius: 10px; padding: 8px 10px; font-size: 12px;
-  box-shadow: 0 2px 6px rgba(90, 68, 36, 0.05);
+  box-shadow: 0 2px 6px rgba(90, 68, 36, 0.05); transition: background 0.15s ease;
 }
+.sticky-note.expandable { cursor: pointer; }
+.sticky-note.expandable:hover { filter: brightness(0.985); }
 .sticky-note.completed { background: #f2faf5; border-color: #c5e2ce; border-left-color: var(--sage); }
-.sticky-note.failed { background: #fef2f4; border-color: #ecc5ce; border-left-color: var(--rose); }
-.sticky-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 3px; }
+.sticky-note.failed, .sticky-note.circuit_broken { background: #fef2f4; border-color: #ecc5ce; border-left-color: var(--rose); }
+.sticky-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 6px; margin-bottom: 3px; }
+.sticky-head strong { line-height: 1.35; word-break: break-word; }
+.sticky-badges { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.sticky-sub { font-size: 10.5px; color: var(--muted); margin-bottom: 3px; }
+.sticky-preview { font-size: 11.5px; line-height: 1.4; color: var(--muted); word-break: break-word; }
+.sticky-preview.ok { color: #3c5c46; }
+.sticky-preview.err { color: #9c3b4e; }
+.sticky-details {
+  margin-top: 7px; padding-top: 7px; border-top: 1px dashed rgba(120, 92, 60, 0.25);
+  display: flex; flex-direction: column; gap: 6px; cursor: default;
+}
+.sticky-sec-lbl { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.4px; color: var(--muted); }
+.sticky-box {
+  background: rgba(255, 253, 249, 0.88); border: 1px solid var(--border); border-radius: 8px;
+  padding: 6px 8px; font-size: 11.5px; line-height: 1.45; white-space: pre-wrap; word-break: break-word;
+  max-height: 180px; overflow-y: auto;
+}
+.sticky-box.err { background: #fff7f8; border-color: #ecc5ce; color: #7f293a; }
 .status-pill {
   font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 999px;
   background: var(--paper-soft); color: var(--muted);

@@ -265,5 +265,18 @@ window.CritterMonitorView = (() => {
     pollTimer = null;
   }
 
-  return { init, open, close, refresh };
+  async function openLog(officeId, logFile) {
+    open(officeId);
+    if (!logFile) return;
+    const viewer = document.getElementById("diagLogViewer");
+    const res = await fetch(`/api/logs/${encodeURIComponent(logFile)}`);
+    const data = await res.json();
+    if (viewer) {
+      viewer.classList.remove("hidden");
+      viewer.textContent = data.ok ? JSON.stringify(data.log, null, 2) : (data.error || "Log unavailable");
+      viewer.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }
+
+  return { init, open, close, refresh, openLog };
 })();

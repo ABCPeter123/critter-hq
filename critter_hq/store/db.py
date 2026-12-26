@@ -965,6 +965,15 @@ class CritterStore:
         now = utc_now()
         with self._lock:
             cur = self._conn.execute("DELETE FROM messages WHERE office_id = ?", (office_id,))
+            self._conn.execute(
+                """
+                UPDATE agent_presence
+                SET bubble = CASE WHEN agent_id = 'orchestrator' THEN 'Ready for orders!' ELSE 'Zzz...' END,
+                    updated_at = ?
+                WHERE office_id = ? AND state = 'sleeping'
+                """,
+                (now, office_id),
+            )
             self._append_event_unlocked(office_id, "messages_cleared", "boss", {"cleared": int(cur.rowcount or 0)}, now)
             self._conn.commit()
             return int(cur.rowcount or 0)

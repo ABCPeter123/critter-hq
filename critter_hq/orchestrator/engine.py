@@ -206,7 +206,8 @@ class OfficeOrchestrator:
             f"{kg_pkt['packet']}\n\nGOAL: {objective}"
         )
         self.store.set_agent_presence(
-            oid, "orchestrator", state="coding", station="boss_desk", bubble=f"Sketching a team plan with {planner_agent}..."
+            oid, "orchestrator", state="coding", station="boss_desk",
+            bubble=f"Sketching a team plan with {planner_agent}...", mirror_to_chat=True,
         )
         res = self.runner.execute(
             agent=route["provider"],
@@ -274,14 +275,20 @@ class OfficeOrchestrator:
         run_id = run["run_id"]
         leases = list(lease_paths or [])
 
-        # Helper storing exact resolved model/effort inside task prompt metadata prefix? Better: attach to task + store route!
+        def _clean_title(raw: str, limit: int = 96) -> str:
+            one_line = " ".join(raw.split())
+            if len(one_line) <= limit:
+                return one_line
+            cut = one_line[: limit - 1].rsplit(" ", 1)[0]
+            return f"{cut or one_line[: limit - 1]}…"
+
         def make_task(title: str, prompt: str, route: dict[str, str], t_mode: str, deps: list[str] | None = None) -> dict[str, Any]:
-            # Encode model/effort cleanly in lease metadata? No, keep task clean and resolve via settings/overrides or embed header
-            tagged_title = f"{title} [{route['model']}/{route['effort']}]" if route["effort"] != "local" else title
+            base = _clean_title(title, 88)
+            tagged_title = f"{base} [{route['model']}/{route['effort']}]" if route["effort"] != "local" else base
             return self.store.create_task(
                 run_id=run_id,
                 office_id=office_id,
-                title=tagged_title[:100],
+                title=tagged_title[:115],
                 prompt=prompt,
                 assigned_agent=f"{route['provider']}|{route['model']}|{route['effort']}",
                 mode=t_mode,
@@ -510,6 +517,7 @@ class OfficeOrchestrator:
                 claimed_permanent: set[str] = set()
                 wave_assignments: list[tuple[dict[str, Any], str, bool]] = []
                 woken_labels: list[str] = []
+                woken_names: list[str] = []
 
                 for task in ready_batch:
                     provider, model_name, eff_name = self._unpack_assignment(task["assigned_agent"], settings)
@@ -524,26 +532,39 @@ class OfficeOrchestrator:
                             bubble="Just walked in! Grabbing a laptop!",
                         )
                         wave_assignments.append((task, sub_prof.agent_id, True))
+                        woken_names.append(sub_prof.creature_name)
                         woken_labels.append(f"{sub_prof.creature_name} ({model_name})")
                     else:
                         claimed_permanent.add(provider)
+                        cname = CREW_BY_ID[provider].creature_name
                         wave_assignments.append((task, provider, False))
-                        woken_labels.append(f"{CREW_BY_ID[provider].creature_name} ({model_name})")
+                        woken_names.append(cname)
+                        woken_labels.append(f"{cname} ({model_name})")
+
+                if len(wave_assignments) == 1:
+                    lead_speech = f"Hey {woken_labels[0]}, can you grab this one?"
+                    recipient = woken_names[0]
+                    chat_body = f"{lead_speech} — “{ready_batch[0]['title']}” (Everyone else can keep napping 🌙)"
+                else:
+                    lead_speech = f"Hey {', '.join(woken_labels)}, can you grab these?"
+                    recipient = "all"
+                    breakdown = "; ".join(f"{nm}: “{t['title']}”" for (t, _, _), nm in zip(wave_assignments, woken_names))
+                    chat_body = f"{lead_speech} — {breakdown}"
 
                 self.store.set_agent_presence(
                     office_id,
                     "orchestrator",
                     state="chatting",
                     station="lounge",
-                    bubble=f"Hey {', '.join(woken_labels)}, can you grab this one?",
+                    bubble=lead_speech,
                 )
                 self.store.post_message(
                     office_id=office_id,
                     run_id=run_id,
                     sender="Pip",
-                    recipient="all",
+                    recipient=recipient,
                     msg_type="chat",
-                    body=f"Hey team! Boss has a job for us — waking {', '.join(woken_labels)}. Everyone else can keep napping 🌙",
+                    body=chat_body,
                 )
 
                 futures = [
@@ -569,17 +590,27 @@ class OfficeOrchestrator:
         final_status = "completed" if all_succeeded else "failed"
         self.store.update_run_status(run_id, office_id, final_status)
         if all_succeeded:
+            done_tasks = self.store.list_tasks(office_id, run_id=run_id)
             self.store.add_milestone(
                 office_id,
-                f"Completed: {objective_text[:54]}",
+                f"Completed: {objective_text[:80]}",
                 kind="milestone",
                 status="done",
-                details=f"Run {run_id} finished {len(self.store.list_tasks(office_id, run_id=run_id))} task(s).",
+                details=f"Run {run_id} finished {len(done_tasks)} task(s) for: {objective_text}",
             )
+            wrap_msg = "All wrapped up! Pinned it on the milestone board 📌"
             self.store.set_agent_presence(
-                office_id, "orchestrator", state="celebrating", station="whiteboard", bubble="Pinned it on the milestone board!"
+                office_id, "orchestrator", state="celebrating", station="whiteboard", bubble=wrap_msg
+            )
+            self.store.post_message(
+                office_id=office_id, run_id=run_id, sender="Pip", recipient="Boss", msg_type="worker_done", body=wrap_msg
             )
             time.sleep(0.15)
+        else:
+            snag_msg = "Hit a snag on that run — expand the Corkboard card or check Monitor logs for details."
+            self.store.post_message(
+                office_id=office_id, run_id=run_id, sender="Pip", recipient="Boss", msg_type="escalation", body=snag_msg
+            )
         self.store.set_agent_presence(
             office_id,
             "orchestrator",
