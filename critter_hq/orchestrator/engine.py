@@ -19,18 +19,21 @@ from critter_hq.core.models import CREW_BY_ID
 from critter_hq.core.policy import (
     CIRCUIT_BREAKER_LIMIT,
     DEFAULT_QWEN_BASE_URL,
+    build_stage_escalation_ladder,
     classify_task_type,
     normalize_agent,
     resolve_route,
 )
 from critter_hq.kg.indexer import index_office_workspace
-from critter_hq.kg.query import build_context_packet
+from critter_hq.kg.query import build_context_packet, build_tier0_search_dossier
 from critter_hq.runners.cli_runner import (
     AgentRunner,
     HeadlessCLIRunner,
     RunResult,
+    get_git_diff_summary,
     get_live_qwen_ctx,
     resolve_qwen_api_key,
+    run_deterministic_test_stage,
 )
 from critter_hq.store.db import CritterStore
 
@@ -317,17 +320,137 @@ class OfficeOrchestrator:
                     prev_id = t["task_id"]
                 return run, tasks
 
+        def _search_prompt(obj: str) -> str:
+            return (
+                "STAGE 1 [search] — High-token codebase scouting on free local GPU. Do NOT edit any files.\n"
+                "Using the Tier-0 SSD grep hits above, read ONLY the exact relevant files/line ranges needed for the task "
+                "and return a compact VERBATIM CONTEXT DOSSIER:\n"
+                "1. Exact relative file paths to modify\n"
+                "2. Exact verbatim code snippets (with line numbers) around each edit site\n"
+                "3. Any related UI/test/schema references that must stay in sync.\n\n"
+                f"TASK: {obj}"
+            )
+
         def _blueprint_prompt(obj: str) -> str:
             return (
-                "Write a precise, copy-paste-ready IMPLEMENTATION BLUEPRINT for a small local coding agent (Mochi) "
+                "STAGE 2 [plan] — Write a precise, copy-paste-ready IMPLEMENTATION BLUEPRINT for our local coding agent (Mochi) "
                 "to execute with exact `edit`/`write_file` tool calls. Do NOT modify any files yourself.\n"
-                "Inspect the exact relevant files first, then output ONLY:\n"
+                "Inspect the exact relevant files using ONLY read-only file tools, then output ONLY:\n"
                 "1. Exact relative file path(s) to edit\n"
                 "2. For each edit: exact TARGET snippet (copied verbatim from the file) and exact REPLACEMENT snippet\n"
-                "3. Exact single verification command to run (e.g. pytest / unittest / python -B scripts/ci.py)\n"
+                "3. Exact single verification command to run (e.g. python -B scripts/ci.py or python -B -m unittest)\n"
                 "Keep it concise and 100% grounded in the real files — no vague advice.\n\n"
                 f"TASK: {obj}"
             )
+
+        def _acceptance_prompt(obj: str) -> str:
+            return (
+                "STAGE 2 [plan:checks] — Parallel acceptance & risk checklist (read-only, keep under 250 words). Do NOT edit files.\n"
+                "Check architectural boundaries, UI size budget, and edge cases for this task, and output:\n"
+                "1. Concrete acceptance criteria checklist (3–5 bullet points)\n"
+                "2. Key edge cases / regression risks to avoid\n"
+                "3. Any unit test assertion(s) that should be added or verified.\n\n"
+                f"TASK: {obj}"
+            )
+
+        def _review_prompt(obj: str) -> str:
+            return (
+                "STAGE 5 [review] — Independent diff-only verification. Do NOT edit files.\n"
+                "Inspect the GIT DIFF and AUTOMATED TEST RESULT below against the Boss objective & acceptance criteria.\n"
+                "Only flag `CHANGES_REQUIRED:` for real functional bugs, missing requirements, security issues, or failing tests — NOT style/docstring nitpicks.\n"
+                "Start your very first line with EITHER:\n"
+                "- `APPROVED` — if all requirements are met cleanly with no regressions, followed by 2–3 concise bullets; OR\n"
+                "- `CHANGES_REQUIRED:` — followed by exact concrete blocking defects and exact file/line fixes needed.\n\n"
+                f"BOSS OBJECTIVE: {obj}"
+            )
+
+        def _build_5stage_dag(obj: str, edit_mode: str) -> list[dict[str, Any]]:
+            """Build the optimal 5-Stage Escalating Multi-Agent DAG:
+            Wave 1 (Parallel!): [search] (Mochi local) + [plan] (Nova/Bolt low) + [plan:checks] (Bolt/Nova low when all 3 enabled)
+            Wave 2: [edit] (Tier 1 Mochi -> automatic escalation ladder on failure!)
+            Wave 3: [test] (Tier 0 Pip deterministic test runner, 0 LLM tokens -> auto fail/escalate/fix/retest!)
+            Wave 4: [review] (Independent diff-only verifier -> auto fix loop if CHANGES_REQUIRED!)
+            """
+            search_ladder = build_stage_escalation_ladder("search", settings, mode="read-only", allow_high_cost=allow_high_cost)
+            plan_ladder = build_stage_escalation_ladder("plan", settings, mode=edit_mode, allow_high_cost=allow_high_cost)
+            edit_ladder = build_stage_escalation_ladder("edit", settings, mode=edit_mode, allow_high_cost=allow_high_cost)
+            if not edit_ladder:
+                raise ValueError("All agents are disabled in this office. Enable at least one in the Pip tab.")
+
+            dag: list[dict[str, Any]] = []
+            wave1_ids: list[str] = []
+            used_wave1_provs: set[str] = set()
+
+            # 1a. High-token Search Scout on free local GPU (Mochi) when qwen is enabled
+            if search_ladder and search_ladder[0]["provider"] == "qwen":
+                s_route = search_ladder[0]
+                t_search = make_task(f"[search] {obj[:56]}", _search_prompt(obj), s_route, "read-only")
+                dag.append(t_search)
+                wave1_ids.append(t_search["task_id"])
+                used_wave1_provs.add("qwen")
+
+            # 1b. Implementation Blueprint Planner (lowest enabled paid tier, runs IN PARALLEL with Mochi search!)
+            plan_paid = [c for c in plan_ladder if c["provider"] != "qwen"]
+            if plan_paid:
+                p1 = plan_paid[0]
+                t_plan = make_task(f"[plan] {obj[:56]}", _blueprint_prompt(obj), p1, "read-only")
+                dag.append(t_plan)
+                wave1_ids.append(t_plan["task_id"])
+                used_wave1_provs.add(p1["provider"])
+
+                # 1c. When ALL 3 agents are enabled, wake the 3rd critter IN PARALLEL for Acceptance & Risk Checks!
+                p2_list = [c for c in plan_paid if c["provider"] not in used_wave1_provs]
+                if p2_list:
+                    p2 = p2_list[0]
+                    t_chk = make_task(f"[plan] Checks: {obj[:48]}", _acceptance_prompt(obj), p2, "read-only")
+                    dag.append(t_chk)
+                    wave1_ids.append(t_chk["task_id"])
+                    used_wave1_provs.add(p2["provider"])
+            elif not wave1_ids:
+                # Fallback if only one non-qwen provider is enabled
+                p_only = plan_ladder[0]
+                t_plan = make_task(f"[plan] {obj[:56]}", _blueprint_prompt(obj), p_only, "read-only")
+                dag.append(t_plan)
+                wave1_ids.append(t_plan["task_id"])
+
+            # 2. Edit Stage: starts at lowest functional tier (Tier 1 Mochi if enabled), escalates automatically on failure!
+            e_route = edit_ladder[0]
+            t_edit = make_task(
+                f"[edit] {obj[:56]}",
+                f"STAGE 3 [edit] — Execute the exact Implementation Blueprint & Verbatim Context from your teammates to complete: {obj}",
+                e_route,
+                edit_mode,
+                deps=wave1_ids,
+            )
+            dag.append(t_edit)
+
+            # 3. Test Stage: Tier 0 deterministic zero-LLM-token automated test runner (with auto-escalating fix loop!)
+            t_test = self.store.create_task(
+                run_id=run_id,
+                office_id=office_id,
+                title=f"[test] Automated verification [0-tok CI]",
+                prompt=f"STAGE 4 [test] — Run automated test suite & verify zero regressions for: {obj}",
+                assigned_agent="orchestrator|deterministic-ci|zero-token",
+                mode="read-only",
+                deps=[t_edit["task_id"]],
+                lease_paths=[],
+            )
+            dag.append(t_test)
+
+            # 4. Review Stage: Independent diff-only verification (picks a different provider family from editor!)
+            rev_ladder = build_stage_escalation_ladder(
+                "review", settings, mode="read-only", exclude_provider=e_route["provider"], allow_high_cost=allow_high_cost
+            )
+            r_route = rev_ladder[0]
+            t_rev = make_task(
+                f"[review] {obj[:56]}",
+                _review_prompt(obj),
+                r_route,
+                "read-only",
+                deps=[t_test["task_id"]],
+            )
+            dag.append(t_rev)
+            return dag
 
         def _pick_planner(preferred: str | None = None) -> dict[str, str] | None:
             order = [preferred] if preferred else ["gemini", "codex"]
@@ -344,7 +467,10 @@ class OfficeOrchestrator:
             return None
 
         tasks = []
-        if strategy_key == "auto":
+        if strategy_key == "5-stage":
+            tasks.extend(_build_5stage_dag(objective, "edit" if mode == "read-only" else mode))
+
+        elif strategy_key == "auto":
             primary = resolve_route(
                 settings,
                 task_type=inferred_type,
@@ -352,27 +478,9 @@ class OfficeOrchestrator:
                 effort_override=effort,
                 allow_high_cost=allow_high_cost,
             )
-            # Planner -> Mochi pipeline for EDIT tasks: paid agent writes exact blueprint, free local Mochi implements!
-            if mode != "read-only" and settings["providers"]["qwen"]["enabled"] and primary["provider"] == "qwen":
-                planner_route = _pick_planner()
-                if planner_route is not None:
-                    coder_route = resolve_route(settings, task_type="coding", explicit_provider="qwen")
-                    t1 = make_task(
-                        f"Blueprint: {objective[:52]}",
-                        _blueprint_prompt(objective),
-                        planner_route,
-                        "read-only",
-                    )
-                    t2 = make_task(
-                        f"Implement: {objective[:52]}",
-                        f"Execute the exact Implementation Blueprint from your teammate handoff to complete: {objective}",
-                        coder_route,
-                        mode,
-                        deps=[t1["task_id"]],
-                    )
-                    tasks.extend([t1, t2])
-                else:
-                    tasks.append(make_task(objective[:72], objective, primary, mode))
+            # Full 5-Stage Escalating Multi-Agent Pipeline for EDIT tasks!
+            if mode != "read-only":
+                tasks.extend(_build_5stage_dag(objective, mode))
             elif inferred_type == "review":
                 # Do a free local pass if qwen is enabled and different from reviewer, then review!
                 if settings["providers"]["qwen"]["enabled"] and primary["provider"] != "qwen":
@@ -552,6 +660,7 @@ class OfficeOrchestrator:
         )
 
         index_office_workspace(self.store, office_id, workspace)
+        run_context: dict[str, Any] = {"objective": objective_text, "last_editor_provider": None}
 
         all_succeeded = True
         with concurrent.futures.ThreadPoolExecutor(max_workers=5, thread_name_prefix="critter-worker") as pool:
@@ -562,8 +671,23 @@ class OfficeOrchestrator:
                 ready_batch: list[dict[str, Any]] = []
                 for task in tasks:
                     if task["status"] == "pending":
-                        dep_statuses = [by_id[d]["status"] for d in task["deps"] if d in by_id]
-                        if any(s in ("failed", "circuit_broken") for s in dep_statuses):
+                        dep_objs = [by_id[d] for d in task["deps"] if d in by_id]
+                        dep_statuses = [d["status"] for d in dep_objs]
+                        # For multi-dep Wave 1 -> [edit]: allow [edit] to proceed as long as at least ONE upstream
+                        # discovery/plan task succeeded and none are still pending/running!
+                        is_multi_wave1 = len(dep_objs) > 1 and str(task["title"]).startswith("[edit]")
+                        if is_multi_wave1:
+                            if any(s in ("pending", "ready", "dispatched") for s in dep_statuses):
+                                continue
+                            if any(s == "completed" for s in dep_statuses):
+                                task = self.store.update_task(task["task_id"], status="ready")
+                                ready_batch.append(task)
+                            else:
+                                self.store.update_task(
+                                    task["task_id"], status="failed", error_message="All upstream search/plan tasks failed."
+                                )
+                                all_succeeded = False
+                        elif any(s in ("failed", "circuit_broken") for s in dep_statuses):
                             self.store.update_task(
                                 task["task_id"], status="failed", error_message="Blocked because upstream dependency failed."
                             )
@@ -585,6 +709,11 @@ class OfficeOrchestrator:
 
                 for task in ready_batch:
                     provider, model_name, eff_name = self._unpack_assignment(task["assigned_agent"], settings)
+                    if provider == "orchestrator":
+                        wave_assignments.append((task, "orchestrator", False))
+                        woken_names.append("Pip")
+                        woken_labels.append("Pip (0-tok CI)")
+                        continue
                     perm = presence_by_id.get(provider)
                     perm_busy = (perm is not None and perm["state"] != "sleeping") or (provider in claimed_permanent)
                     if spawn_as_subagents or perm_busy:
@@ -605,31 +734,35 @@ class OfficeOrchestrator:
                         woken_names.append(cname)
                         woken_labels.append(f"{cname} ({model_name})")
 
-                if len(wave_assignments) == 1:
-                    lead_speech = f"Hey {woken_labels[0]}, can you grab this one?"
-                    recipient = woken_names[0]
-                    chat_body = f"{lead_speech} — “{ready_batch[0]['title']}” (Everyone else can keep napping 🌙)"
+                if len(wave_assignments) == 1 and woken_names[0] == "Pip":
+                    lead_speech = "Running automated test suite (0 LLM tokens) 🧪"
+                    self.store.set_agent_presence(office_id, "orchestrator", state="coding", station="whiteboard", bubble=lead_speech)
                 else:
-                    lead_speech = f"Hey {', '.join(woken_labels)}, can you grab these?"
-                    recipient = "all"
-                    breakdown = "; ".join(f"{nm}: “{t['title']}”" for (t, _, _), nm in zip(wave_assignments, woken_names))
-                    chat_body = f"{lead_speech} — {breakdown}"
+                    if len(wave_assignments) == 1:
+                        lead_speech = f"Hey {woken_labels[0]}, can you grab this one?"
+                        recipient = woken_names[0]
+                        chat_body = f"{lead_speech} — “{ready_batch[0]['title']}” (Everyone else can keep napping 🌙)"
+                    else:
+                        lead_speech = f"Hey {', '.join(woken_labels)}, can you grab these?"
+                        recipient = "all"
+                        breakdown = "; ".join(f"{nm}: “{t['title']}”" for (t, _, _), nm in zip(wave_assignments, woken_names))
+                        chat_body = f"{lead_speech} — {breakdown}"
 
-                self.store.set_agent_presence(
-                    office_id,
-                    "orchestrator",
-                    state="chatting",
-                    station="lounge",
-                    bubble=lead_speech,
-                )
-                self.store.post_message(
-                    office_id=office_id,
-                    run_id=run_id,
-                    sender="Pip",
-                    recipient=recipient,
-                    msg_type="chat",
-                    body=chat_body,
-                )
+                    self.store.set_agent_presence(
+                        office_id,
+                        "orchestrator",
+                        state="chatting",
+                        station="lounge",
+                        bubble=lead_speech,
+                    )
+                    self.store.post_message(
+                        office_id=office_id,
+                        run_id=run_id,
+                        sender="Pip",
+                        recipient=recipient,
+                        msg_type="chat",
+                        body=chat_body,
+                    )
 
                 futures = [
                     pool.submit(
@@ -644,6 +777,7 @@ class OfficeOrchestrator:
                         effort_override=effort,
                         allow_high_cost=high_ok,
                         timeout_s=eff_timeout,
+                        run_context=run_context,
                     )
                     for task, presence_id, is_ephemeral in wave_assignments
                 ]
@@ -748,6 +882,257 @@ class OfficeOrchestrator:
         self._bg_threads.append(t)
         return {"ok": True, "demo_started": True}
 
+    @staticmethod
+    def _detect_stage(title: str, mode: str) -> str:
+        low = (title or "").strip().lower()
+        if low.startswith("[search]"):
+            return "search"
+        if low.startswith("[plan]"):
+            return "plan"
+        if low.startswith("[edit]"):
+            return "edit"
+        if low.startswith("[test]"):
+            return "test"
+        if low.startswith("[review]"):
+            return "review"
+        return "edit" if mode != "read-only" else "analysis"
+
+    def _dispatch_once(
+        self,
+        *,
+        office_id: str,
+        run_id: str,
+        task_id: str,
+        workspace: Path,
+        provider: str,
+        model_name: str,
+        eff_name: str,
+        mode: str,
+        prompt: str,
+        presence_id: str,
+        creature: str,
+        work_state: str,
+        allow_high_cost: bool,
+        timeout_s: int,
+        original_task_prompt: str,
+    ) -> RunResult:
+        """Execute one agent dispatch with live progress bubbles, SSD logs, and Qwen overflow continuations."""
+        max_continuations = 2 if provider == "qwen" else 0
+        attempt_prompt = prompt
+        completed_steps: list[str] = []
+        result: RunResult | None = None
+        live_n_ctx = (get_live_qwen_ctx() if isinstance(self.runner, HeadlessCLIRunner) else 32768) if provider == "qwen" else None
+
+        for cont_idx in range(max_continuations + 1):
+            dispatch_id = self.store.record_dispatch_start(
+                task_id=task_id, run_id=run_id, office_id=office_id, agent_id=provider, model=model_name, effort=eff_name
+            )
+            cancel_ev = threading.Event()
+            with self._cancel_lock:
+                self._cancel_events.setdefault(office_id, []).append(cancel_ev)
+
+            def on_progress(ev: dict[str, Any]) -> None:
+                kind = ev.get("kind", "")
+                summary = str(ev.get("summary") or "")
+                elapsed = ev.get("elapsed_s", 0.0)
+                if kind == "started":
+                    self.store.set_agent_presence(
+                        office_id, presence_id, state=work_state,
+                        bubble=f"Working (PID {ev.get('pid')})...",
+                        active_task_id=task_id, mirror_to_chat=False, run_id=run_id,
+                    )
+                elif kind == "tool":
+                    tname = str(ev.get("tool") or "").lower()
+                    target = str(ev.get("target") or "")
+                    short_tgt = Path(target).name if ("\\" in target or "/" in target) else target[:32]
+                    completed_steps.append(f"{tname}: {short_tgt}" if short_tgt else tname)
+                    if any(k in tname for k in ("read", "grep", "glob", "search", "list", "view", "find")):
+                        self.store.set_agent_presence(
+                            office_id, presence_id, state="reading_kg", station="cabinet",
+                            bubble=f"📖 Reading {short_tgt or tname} ({int(elapsed)}s)",
+                            active_task_id=task_id, mirror_to_chat=False, run_id=run_id,
+                        )
+                    else:
+                        is_big = any(k in tname for k in ("edit", "write", "patch", "replace", "shell", "bash"))
+                        self.store.set_agent_presence(
+                            office_id, presence_id, state=work_state,
+                            bubble=f"🛠️ {tname} {short_tgt} ({int(elapsed)}s)".strip(),
+                            active_task_id=task_id, mirror_to_chat=is_big, run_id=run_id,
+                        )
+                elif kind == "thinking":
+                    self.store.set_agent_presence(
+                        office_id, presence_id, state=work_state,
+                        bubble=f"💭 {summary[:72]}",
+                        active_task_id=task_id, mirror_to_chat=False, run_id=run_id,
+                    )
+                elif kind == "heartbeat":
+                    self.store.set_agent_presence(
+                        office_id, presence_id, state=work_state,
+                        bubble=f"⏳ Working ({int(elapsed)}s · PID {ev.get('pid')})",
+                        active_task_id=task_id, mirror_to_chat=False, run_id=run_id,
+                    )
+
+            try:
+                exec_kwargs: dict[str, Any] = {
+                    "agent": provider,
+                    "prompt": attempt_prompt,
+                    "cwd": workspace,
+                    "mode": mode,
+                    "model": model_name,
+                    "effort": eff_name,
+                    "timeout_s": timeout_s,
+                    "allow_high_cost": allow_high_cost,
+                }
+                if isinstance(self.runner, HeadlessCLIRunner):
+                    exec_kwargs.update({
+                        "on_progress": on_progress,
+                        "log_dir": self.log_dir,
+                        "dispatch_id": dispatch_id,
+                        "cancel_event": cancel_ev,
+                    })
+                result = self.runner.execute(**exec_kwargs)
+            finally:
+                with self._cancel_lock:
+                    arr = self._cancel_events.get(office_id, [])
+                    if cancel_ev in arr:
+                        arr.remove(cancel_ev)
+
+            self.store.record_dispatch_end(
+                dispatch_id=dispatch_id,
+                status="succeeded" if result.ok else "failed",
+                duration_s=result.duration_s,
+                output_text=result.output,
+                error_text=result.stderr_tail,
+                log_path=result.log_path,
+            )
+
+            if not result.ok and provider == "qwen" and is_context_overflow(result.output, result.stderr_tail) and cont_idx < max_continuations:
+                self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+                stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+                chk_file = self.checkpoint_dir / f"{stamp}-{task_id}-cont{cont_idx + 1}.json"
+                chk_payload = {
+                    "task_id": task_id,
+                    "run_id": run_id,
+                    "continuation": cont_idx + 1,
+                    "live_n_ctx": live_n_ctx or 0,
+                    "completed_steps": completed_steps,
+                    "partial_output": result.output,
+                    "stderr": result.stderr_tail,
+                    "log_path": result.log_path,
+                }
+                chk_file.write_text(json.dumps(chk_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+                self.store.save_checkpoint(
+                    office_id=office_id,
+                    run_id=run_id,
+                    task_id=task_id,
+                    agent_id=provider,
+                    reason="runtime_overflow_continuation",
+                    live_n_ctx=live_n_ctx or 0,
+                    estimated_tokens=result.input_tokens or 0,
+                    file_path=str(chk_file),
+                    summary=f"Saved checkpoint after {len(completed_steps)} step(s); resuming cleanly (#{cont_idx + 1}).",
+                )
+                self.store.post_message(
+                    office_id=office_id,
+                    run_id=run_id,
+                    sender=creature,
+                    recipient="all",
+                    msg_type="chat",
+                    body=f"💾 Context limit approached — saved full progress checkpoint to SSD and resuming seamlessly in a fresh context (#{cont_idx + 1})!",
+                )
+                attempt_prompt = build_continuation_prompt(
+                    original_task=original_task_prompt,
+                    checkpoint_path=str(chk_file),
+                    partial_output=result.output,
+                    completed_steps=completed_steps,
+                    continuation_index=cont_idx + 1,
+                )
+                continue
+            break
+
+        assert result is not None
+        return result
+
+    def _run_test_stage(
+        self,
+        *,
+        office_id: str,
+        workspace: Path,
+        task: dict[str, Any],
+        settings: dict[str, Any],
+        allow_high_cost: bool,
+        timeout_s: int,
+        run_context: dict[str, Any],
+    ) -> bool:
+        """Tier-0 zero-LLM-token deterministic test runner with automatic fail -> escalate -> fix -> retest loop."""
+        task_id = task["task_id"]
+        run_id = task["run_id"]
+        self.store.update_task(task_id, status="dispatched", increment_attempts=True)
+        self.store.set_agent_presence(
+            office_id, "orchestrator", state="coding", station="whiteboard",
+            bubble="🧪 Running automated tests (0 LLM tokens)...", active_task_id=task_id,
+        )
+
+        test_res = run_deterministic_test_stage(workspace, timeout_s=min(120, timeout_s))
+        if test_res["ok"]:
+            summary = f"PASSED ({test_res['command']}, {test_res['duration_s']}s, 0 LLM tokens)\n{test_res['output'][-800:]}"
+            self.store.update_task(task_id, status="completed", result_summary=summary)
+            self.store.post_message(
+                office_id=office_id, run_id=run_id, sender="Pip", recipient="all", msg_type="worker_done",
+                body=f"🧪 [test] PASSED in {test_res['duration_s']}s (0 LLM tokens): `{test_res['command']}`",
+            )
+            return True
+
+        # Tests FAILED — automatically escalate to the next higher coding tier to fix, then re-test!
+        last_editor = run_context.get("last_editor_provider")
+        ladder = build_stage_escalation_ladder("edit", settings, mode="edit", allow_high_cost=allow_high_cost)
+        # Prefer escalating ABOVE whoever wrote the failing edit
+        fix_candidates = [c for c in ladder if c["provider"] != last_editor] or ladder
+        for cand in fix_candidates[:2]:
+            p = cand["provider"]
+            cname = CREW_BY_ID[p].creature_name
+            self.store.post_message(
+                office_id=office_id, run_id=run_id, sender="Pip", recipient=cname, msg_type="chat",
+                body=f"🧪 [test] failed (`{test_res['command']}`). ⬆️ Escalating fix to {cname} ({cand['model']}/{cand['effort']})!",
+            )
+            self.store.set_agent_presence(
+                office_id, p, state="coding", bubble=f"Fixing failed test ({cand['model']})...", active_task_id=task_id,
+            )
+            diff_info = get_git_diff_summary(workspace, max_chars=3500)
+            fix_prompt = (
+                f"STAGE 4 [test-fix] — Automated tests FAILED after the previous edit.\n"
+                f"Boss objective: {run_context.get('objective', '')}\n\n"
+                f"=== FAILING TEST OUTPUT ({test_res['command']}) ===\n{test_res['output'][-2500:]}\n\n"
+                f"=== CURRENT GIT DIFF ===\n{diff_info['diff'] or '(no diff)'}\n\n"
+                "Fix the root cause cleanly with exact targeted edits so the test suite passes. Reply concisely with what you fixed."
+            )
+            fix_res = self._dispatch_once(
+                office_id=office_id, run_id=run_id, task_id=task_id, workspace=workspace,
+                provider=p, model_name=cand["model"], eff_name=cand["effort"], mode="edit",
+                prompt=fix_prompt, presence_id=p, creature=cname, work_state="coding",
+                allow_high_cost=allow_high_cost, timeout_s=timeout_s, original_task_prompt=fix_prompt,
+            )
+            self.store.set_agent_presence(office_id, p, state="sleeping", station="nap_zone", bubble="Zzz...")
+            if fix_res.ok:
+                run_context["last_editor_provider"] = p
+                test_res = run_deterministic_test_stage(workspace, timeout_s=min(120, timeout_s))
+                if test_res["ok"]:
+                    summary = f"PASSED after escalated fix by {cname} ({cand['model']}/{cand['effort']}, {test_res['duration_s']}s)\n{test_res['output'][-800:]}"
+                    self.store.update_task(task_id, status="completed", result_summary=summary)
+                    self.store.post_message(
+                        office_id=office_id, run_id=run_id, sender="Pip", recipient="all", msg_type="worker_done",
+                        body=f"🧪 [test] PASSED after escalated fix by {cname} ({test_res['duration_s']}s): `{test_res['command']}`",
+                    )
+                    return True
+
+        err = f"Automated tests failed ({test_res['command']}):\n{test_res['output'][-1200:]}"
+        self.store.update_task(task_id, status="failed", error_message=err)
+        self.store.post_message(
+            office_id=office_id, run_id=run_id, sender="Pip", recipient="Boss", msg_type="escalation",
+            body=f"🧪 [test] still failing after escalation:\n{test_res['output'][-600:]}",
+        )
+        return False
+
     def _run_single_task(
         self,
         *,
@@ -761,12 +1146,34 @@ class OfficeOrchestrator:
         effort_override: str | None,
         allow_high_cost: bool,
         timeout_s: int,
+        run_context: dict[str, Any] | None = None,
     ) -> bool:
         task_id = task["task_id"]
         run_id = task["run_id"]
+        ctx_bag = run_context if run_context is not None else {}
         provider, model_name, eff_name = self._unpack_assignment(task["assigned_agent"], settings)
         if effort_override:
             eff_name = effort_override
+        stage = self._detect_stage(task["title"], task["mode"])
+
+        # Tier-0 zero-LLM-token deterministic Test stage!
+        if provider == "orchestrator" or stage == "test":
+            return self._run_test_stage(
+                office_id=office_id, workspace=workspace, task=task, settings=settings,
+                allow_high_cost=allow_high_cost, timeout_s=timeout_s, run_context=ctx_bag,
+            )
+
+        # For independent [review], dynamically ensure reviewer differs from whoever wrote the final edit (when possible)
+        if stage == "review" and ctx_bag.get("last_editor_provider") == provider:
+            rev_alt = build_stage_escalation_ladder(
+                "review", settings, mode="read-only", exclude_provider=ctx_bag["last_editor_provider"], allow_high_cost=allow_high_cost
+            )
+            if rev_alt and rev_alt[0]["provider"] != provider:
+                provider = rev_alt[0]["provider"]
+                model_name = rev_alt[0]["model"]
+                eff_name = rev_alt[0]["effort"]
+                if not is_ephemeral:
+                    presence_id = provider
 
         presence_rows = {p["agent_id"]: p for p in self.store.get_office_presence(office_id)}
         creature = presence_rows.get(presence_id, {}).get("profile", {}).get("creature_name") or CREW_BY_ID[provider].creature_name
@@ -798,7 +1205,25 @@ class OfficeOrchestrator:
                 office_id, presence_id, state="reading_kg", station="cabinet", bubble=f"Looking up '{task['title'][:24]}' in KG...", active_task_id=task_id
             )
             kg_budget = int(settings["tuning"]["kg_packet_chars"])
-            kg_packet = build_context_packet(self.store, office_id, task["prompt"], max_chars=kg_budget)
+            # Use Tier-0 SSD Search Dossier (0 tokens!) for search/plan stages, compact diff-only for review, KG packet for others
+            if stage in ("search", "plan"):
+                dossier_info = build_tier0_search_dossier(
+                    self.store, office_id, workspace, ctx_bag.get("objective") or task["prompt"], max_chars=max(kg_budget, 2800)
+                )
+                kg_text = dossier_info["dossier"]
+                kg_matched_files = dossier_info["matched_files"]
+                kg_est_tok = dossier_info["est_tokens"]
+            elif stage == "review":
+                diff_info = get_git_diff_summary(workspace, max_chars=5000)
+                files_hdr = ", ".join(diff_info["changed_files"]) or "(no tracked diff)"
+                kg_text = f"=== GIT DIFF TO REVIEW (changed files: {files_hdr}) ===\n{diff_info['diff'] or '(no diff detected)'}"
+                kg_matched_files = diff_info["changed_files"]
+                kg_est_tok = max(1, len(kg_text) // 4)
+            else:
+                kg_packet = build_context_packet(self.store, office_id, ctx_bag.get("objective") or task["prompt"], max_chars=kg_budget)
+                kg_text = kg_packet["packet"]
+                kg_matched_files = kg_packet.get("matched_files", [])
+                kg_est_tok = kg_packet["est_tokens"]
 
             upstream_notes = ""
             has_blueprint = False
@@ -807,19 +1232,18 @@ class OfficeOrchestrator:
                 for dep_id in task["deps"]:
                     dep = by_id.get(dep_id)
                     if dep and dep.get("result_summary"):
-                        # Keep full exact edit blueprints (up to 6,000 chars) so Mochi never loses target/replacement blocks!
-                        parts.append(f"[Teammate handoff]: {dep['result_summary'][:6000]}")
+                        # Keep full blueprints (up to 5,500 chars per upstream dep) so Mochi never loses TARGET/REPLACEMENT blocks!
+                        parts.append(f"[Teammate handoff — {dep['title']}]:\n{dep['result_summary'][:5500]}")
                 if parts:
                     has_blueprint = True
-                    upstream_notes = "\n\n=== TEAMMATE HANDOFF ===\n" + "\n".join(parts)
+                    upstream_notes = "\n\n=== TEAMMATE HANDOFF ===\n" + "\n\n".join(parts)
 
             # For solo Qwen runs without an upstream blueprint, pre-inject compact slices of top 2 matched files
-            # so Mochi can edit directly instead of burning turns on broad glob/grep loops.
             snippet_block = ""
-            if provider == "qwen" and not has_blueprint and kg_packet.get("matched_files"):
+            if provider == "qwen" and not has_blueprint and stage != "review" and kg_matched_files:
                 chunks: list[str] = []
                 total_chars = 0
-                for rel in kg_packet["matched_files"][:2]:
+                for rel in kg_matched_files[:2]:
                     fp = workspace / rel
                     if not fp.is_file():
                         continue
@@ -840,222 +1264,165 @@ class OfficeOrchestrator:
 
             coder_guidance = (
                 "Apply the exact TARGET -> REPLACEMENT edits from TEAMMATE HANDOFF directly using `edit`/`write_file` "
-                "(do NOT scan directories or re-read unrelated files). Then run the verification command and reply concisely "
-                "with files changed and test result."
-                if (provider == "qwen" and has_blueprint and task["mode"] != "read-only")
+                "(do NOT scan directories or re-read unrelated files). Then reply concisely with the exact files changed."
+                if (has_blueprint and task["mode"] != "read-only")
                 else "Respond concisely with verified facts and exact file paths."
             )
 
-            full_prompt = (
-                f"{kg_packet['packet']}{snippet_block}{upstream_notes}\n\n"
-                f"=== TASK ({task['mode']}) ===\n{task['prompt']}\n\n"
-                f"{coder_guidance}"
-            )
-
-            # Pre-flight Zero-Loss Context Window Guard for local Qwen!
-            live_n_ctx: int | None = None
-            if provider == "qwen":
-                live_n_ctx = get_live_qwen_ctx() if isinstance(self.runner, HeadlessCLIRunner) else 32768
-                self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
-                stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-                preflight_path = self.checkpoint_dir / f"{stamp}-{task_id}-preflight.md"
-                guarded = guard_and_compact_prompt(
-                    kg_packet=f"{kg_packet['packet']}{snippet_block}",
-                    upstream_notes=upstream_notes,
-                    task_prompt=task["prompt"],
-                    mode=task["mode"],
-                    live_n_ctx=live_n_ctx,
-                    checkpoint_file_hint=str(preflight_path),
-                    footer_guidance=coder_guidance,
-                )
-                full_prompt = guarded["prompt"]
-                if guarded["compacted"]:
-                    preflight_path.write_text(guarded["full_untruncated"], encoding="utf-8")
-                    self.store.save_checkpoint(
-                        office_id=office_id,
-                        run_id=run_id,
-                        task_id=task_id,
-                        agent_id=provider,
-                        reason="preflight_compaction",
-                        live_n_ctx=guarded["budget"].live_n_ctx,
-                        estimated_tokens=guarded["original_estimated_tokens"],
-                        file_path=str(preflight_path),
-                        summary=f"Compacted ~{guarded['original_estimated_tokens']} -> ~{guarded['estimated_tokens']} tok (n_ctx={guarded['budget'].live_n_ctx})",
-                    )
-                    self.store.post_message(
-                        office_id=office_id,
-                        run_id=run_id,
-                        sender=creature,
-                        recipient="all",
-                        msg_type="chat",
-                        body=f"💾 Context guard saved full context to SSD checkpoint so nothing gets lost (compacted to ~{guarded['estimated_tokens']} tok).",
-                    )
-
-            work_state = "reviewing" if task["deps"] else "coding"
-            self.store.set_agent_presence(
-                office_id,
-                presence_id,
-                state=work_state,
-                bubble=f"Working ({model_name} · ~{kg_packet['est_tokens']} tok KG)",
-                active_task_id=task_id,
-            )
-
-            max_continuations = 2 if provider == "qwen" else 0
-            attempt_prompt = full_prompt
-            completed_steps: list[str] = []
-            result: RunResult | None = None
-
-            for cont_idx in range(max_continuations + 1):
-                dispatch_id = self.store.record_dispatch_start(
-                    task_id=task_id, run_id=run_id, office_id=office_id, agent_id=provider, model=model_name, effort=eff_name
-                )
-                cancel_ev = threading.Event()
-                with self._cancel_lock:
-                    self._cancel_events.setdefault(office_id, []).append(cancel_ev)
-
-                def on_progress(ev: dict[str, Any]) -> None:
-                    kind = ev.get("kind", "")
-                    summary = str(ev.get("summary") or "")
-                    elapsed = ev.get("elapsed_s", 0.0)
-                    if kind == "started":
-                        self.store.set_agent_presence(
-                            office_id, presence_id, state=work_state,
-                            bubble=f"Working (PID {ev.get('pid')})...",
-                            active_task_id=task_id, mirror_to_chat=False, run_id=run_id,
-                        )
-                    elif kind == "tool":
-                        tname = str(ev.get("tool") or "").lower()
-                        target = str(ev.get("target") or "")
-                        short_tgt = Path(target).name if ("\\" in target or "/" in target) else target[:32]
-                        completed_steps.append(f"{tname}: {short_tgt}" if short_tgt else tname)
-                        if any(k in tname for k in ("read", "grep", "glob", "search", "list")):
-                            self.store.set_agent_presence(
-                                office_id, presence_id, state="reading_kg", station="cabinet",
-                                bubble=f"📖 Reading {short_tgt or tname} ({int(elapsed)}s)",
-                                active_task_id=task_id, mirror_to_chat=False, run_id=run_id,
-                            )
-                        else:
-                            # Only meaningful mutations (edit/write/shell) announce in Group Chat!
-                            is_big = any(k in tname for k in ("edit", "write", "patch", "shell", "bash"))
-                            self.store.set_agent_presence(
-                                office_id, presence_id, state=work_state,
-                                bubble=f"🛠️ {tname} {short_tgt} ({int(elapsed)}s)".strip(),
-                                active_task_id=task_id, mirror_to_chat=is_big, run_id=run_id,
-                            )
-                    elif kind == "thinking":
-                        self.store.set_agent_presence(
-                            office_id, presence_id, state=work_state,
-                            bubble=f"💭 {summary[:72]}",
-                            active_task_id=task_id, mirror_to_chat=False, run_id=run_id,
-                        )
-                    elif kind == "heartbeat":
-                        self.store.set_agent_presence(
-                            office_id, presence_id, state=work_state,
-                            bubble=f"⏳ Working ({int(elapsed)}s · PID {ev.get('pid')})",
-                            active_task_id=task_id, mirror_to_chat=False, run_id=run_id,
-                        )
-
-                try:
-                    exec_kwargs: dict[str, Any] = {
-                        "agent": provider,
-                        "prompt": attempt_prompt,
-                        "cwd": workspace,
-                        "mode": task["mode"],
-                        "model": model_name,
-                        "effort": eff_name,
-                        "timeout_s": timeout_s,
-                        "allow_high_cost": allow_high_cost,
-                    }
-                    if isinstance(self.runner, HeadlessCLIRunner):
-                        exec_kwargs.update({
-                            "on_progress": on_progress,
-                            "log_dir": self.log_dir,
-                            "dispatch_id": dispatch_id,
-                            "cancel_event": cancel_ev,
-                        })
-                    result = self.runner.execute(**exec_kwargs)
-                finally:
-                    with self._cancel_lock:
-                        arr = self._cancel_events.get(office_id, [])
-                        if cancel_ev in arr:
-                            arr.remove(cancel_ev)
-
-                self.store.record_dispatch_end(
-                    dispatch_id=dispatch_id,
-                    status="succeeded" if result.ok else "failed",
-                    duration_s=result.duration_s,
-                    output_text=result.output,
-                    error_text=result.stderr_tail,
-                    log_path=result.log_path,
-                )
-
-                # Runtime Context-Overflow Auto-Checkpoint & Clean Continuation!
-                if not result.ok and provider == "qwen" and is_context_overflow(result.output, result.stderr_tail) and cont_idx < max_continuations:
+            def _assemble_prompt_for(target_prov: str, extra_failure_note: str = "") -> str:
+                up = upstream_notes + (f"\n\n=== PRIOR ATTEMPT FAILURE (ESCALATED) ===\n{extra_failure_note}" if extra_failure_note else "")
+                if target_prov == "qwen":
+                    live_ctx = get_live_qwen_ctx() if isinstance(self.runner, HeadlessCLIRunner) else 32768
                     self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
                     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-                    chk_file = self.checkpoint_dir / f"{stamp}-{task_id}-cont{cont_idx + 1}.json"
-                    chk_payload = {
-                        "task_id": task_id,
-                        "run_id": run_id,
-                        "continuation": cont_idx + 1,
-                        "live_n_ctx": live_n_ctx or 0,
-                        "completed_steps": completed_steps,
-                        "partial_output": result.output,
-                        "stderr": result.stderr_tail,
-                        "log_path": result.log_path,
-                    }
-                    chk_file.write_text(json.dumps(chk_payload, indent=2, ensure_ascii=False), encoding="utf-8")
-                    self.store.save_checkpoint(
-                        office_id=office_id,
-                        run_id=run_id,
-                        task_id=task_id,
-                        agent_id=provider,
-                        reason="runtime_overflow_continuation",
-                        live_n_ctx=live_n_ctx or 0,
-                        estimated_tokens=result.input_tokens or 0,
-                        file_path=str(chk_file),
-                        summary=f"Saved checkpoint after {len(completed_steps)} step(s); resuming cleanly (#{cont_idx + 1}).",
+                    preflight_path = self.checkpoint_dir / f"{stamp}-{task_id}-preflight.md"
+                    guarded = guard_and_compact_prompt(
+                        kg_packet=f"{kg_text}{snippet_block}",
+                        upstream_notes=up,
+                        task_prompt=task["prompt"],
+                        mode=task["mode"],
+                        live_n_ctx=live_ctx,
+                        checkpoint_file_hint=str(preflight_path),
+                        footer_guidance=coder_guidance,
                     )
+                    if guarded["compacted"]:
+                        preflight_path.write_text(guarded["full_untruncated"], encoding="utf-8")
+                        self.store.save_checkpoint(
+                            office_id=office_id, run_id=run_id, task_id=task_id, agent_id=target_prov,
+                            reason="preflight_compaction", live_n_ctx=guarded["budget"].live_n_ctx,
+                            estimated_tokens=guarded["original_estimated_tokens"], file_path=str(preflight_path),
+                            summary=f"Compacted ~{guarded['original_estimated_tokens']} -> ~{guarded['estimated_tokens']} tok (n_ctx={guarded['budget'].live_n_ctx})",
+                        )
+                        self.store.post_message(
+                            office_id=office_id, run_id=run_id, sender=creature, recipient="all", msg_type="chat",
+                            body=f"💾 Context guard saved full context to SSD checkpoint so nothing gets lost (compacted to ~{guarded['estimated_tokens']} tok).",
+                        )
+                    return guarded["prompt"]
+                return f"{kg_text}{up}\n\n=== TASK ({task['mode']}) ===\n{task['prompt']}\n\n{coder_guidance}"
+
+            # Build Escalation Ladder for 5-stage pipeline tasks (starts at assigned tier, escalates ONLY on failure!)
+            is_5stage_task = stage in ("search", "plan", "edit", "review") and str(task["title"]).startswith("[")
+            attempts_plan: list[dict[str, Any]] = [{"provider": provider, "model": model_name, "effort": eff_name}]
+            if is_5stage_task:
+                ladder = build_stage_escalation_ladder(
+                    stage, settings, mode=task["mode"],
+                    exclude_provider=ctx_bag.get("last_editor_provider") if stage == "review" else None,
+                    allow_high_cost=allow_high_cost,
+                )
+                for cand in ladder:
+                    if not any(
+                        a["provider"] == cand["provider"] and a["model"] == cand["model"] and a["effort"] == cand["effort"]
+                        for a in attempts_plan
+                    ):
+                        attempts_plan.append(cand)
+                attempts_plan = attempts_plan[:3]
+
+            work_state = "reviewing" if (stage == "review" or task["deps"]) else "coding"
+            active_presence = presence_id
+            active_creature = creature
+            active_provider = provider
+            last_err = ""
+            result: RunResult | None = None
+
+            for esc_idx, spec in enumerate(attempts_plan):
+                cur_prov = spec["provider"]
+                cur_mod = spec["model"]
+                cur_eff = spec["effort"]
+                cur_pres = presence_id if (esc_idx == 0 and is_ephemeral) else cur_prov
+                cur_cname = (
+                    creature
+                    if (esc_idx == 0 and is_ephemeral)
+                    else CREW_BY_ID[cur_prov].creature_name
+                )
+                if esc_idx > 0:
+                    # Put previous failed critter back to sleep and announce escalation in Lounge Chat!
+                    if active_presence != cur_pres and not is_ephemeral:
+                        self.store.set_agent_presence(office_id, active_presence, state="sleeping", station="nap_zone", bubble="Zzz...")
                     self.store.post_message(
-                        office_id=office_id,
-                        run_id=run_id,
-                        sender=creature,
-                        recipient="all",
-                        msg_type="chat",
-                        body=f"💾 Context limit approached — saved full progress checkpoint to SSD and resuming seamlessly in a fresh context (#{cont_idx + 1})!",
+                        office_id=office_id, run_id=run_id, sender="Pip", recipient=cur_cname, msg_type="chat",
+                        body=f"⬆️ Escalating [{stage}] from {active_creature} → {cur_cname} ({cur_mod}/{cur_eff}) after: {last_err[:180]}",
                     )
-                    attempt_prompt = build_continuation_prompt(
-                        original_task=task["prompt"],
-                        checkpoint_path=str(chk_file),
-                        partial_output=result.output,
-                        completed_steps=completed_steps,
-                        continuation_index=cont_idx + 1,
-                    )
-                    continue
-                break
+
+                active_presence = cur_pres
+                active_creature = cur_cname
+                active_provider = cur_prov
+
+                self.store.set_agent_presence(
+                    office_id, active_presence, state=work_state,
+                    bubble=f"Working ({cur_mod} · ~{kg_est_tok} tok)", active_task_id=task_id,
+                )
+                prompt_text = _assemble_prompt_for(cur_prov, extra_failure_note=last_err if esc_idx > 0 else "")
+                result = self._dispatch_once(
+                    office_id=office_id, run_id=run_id, task_id=task_id, workspace=workspace,
+                    provider=cur_prov, model_name=cur_mod, eff_name=cur_eff, mode=task["mode"],
+                    prompt=prompt_text, presence_id=active_presence, creature=active_creature,
+                    work_state=work_state, allow_high_cost=allow_high_cost, timeout_s=timeout_s,
+                    original_task_prompt=task["prompt"],
+                )
+                if result.ok:
+                    break
+                last_err = result.stderr_tail or f"Exited with code {result.exit_code}"
 
             assert result is not None
 
             if result.ok:
+                if stage == "edit" or task["mode"] != "read-only":
+                    ctx_bag["last_editor_provider"] = active_provider
+
+                # If [review] flagged CHANGES_REQUIRED on a real edit run, run one targeted escalated fix + re-test!
+                if stage == "review" and result.output.strip().upper().startswith("CHANGES_REQUIRED") and isinstance(self.runner, HeadlessCLIRunner):
+                    fix_ladder = build_stage_escalation_ladder("edit", settings, mode="edit", allow_high_cost=allow_high_cost)
+                    # Prefer a paid/higher tier to address review findings accurately
+                    paid_fix = [c for c in fix_ladder if c["provider"] != "qwen"] or fix_ladder
+                    if paid_fix:
+                        fc = paid_fix[0]
+                        fc_name = CREW_BY_ID[fc["provider"]].creature_name
+                        self.store.post_message(
+                            office_id=office_id, run_id=run_id, sender="Pip", recipient=fc_name, msg_type="chat",
+                            body=f"🧐 Review requested changes — waking {fc_name} ({fc['model']}/{fc['effort']}) to resolve and re-test!",
+                        )
+                        fix_prompt = (
+                            f"Address these exact blocking review issues for: {ctx_bag.get('objective', '')}\n\n"
+                            f"=== REVIEW FEEDBACK ===\n{result.output[:3500]}\n\n"
+                            "Apply exact fixes now and summarize what changed."
+                        )
+                        fix_res = self._dispatch_once(
+                            office_id=office_id, run_id=run_id, task_id=task_id, workspace=workspace,
+                            provider=fc["provider"], model_name=fc["model"], eff_name=fc["effort"], mode="edit",
+                            prompt=fix_prompt, presence_id=fc["provider"], creature=fc_name, work_state="coding",
+                            allow_high_cost=allow_high_cost, timeout_s=timeout_s, original_task_prompt=fix_prompt,
+                        )
+                        self.store.set_agent_presence(office_id, fc["provider"], state="sleeping", station="nap_zone", bubble="Zzz...")
+                        if fix_res.ok:
+                            retest = run_deterministic_test_stage(workspace, timeout_s=min(120, timeout_s))
+                            result = RunResult(
+                                ok=retest["ok"], agent=active_provider, model=result.model, effort=result.effort,
+                                exit_code=0 if retest["ok"] else 1, duration_s=result.duration_s + fix_res.duration_s,
+                                output=f"Review flagged issues -> fixed by {fc_name} -> re-test {'PASSED' if retest['ok'] else 'FAILED'}:\n{fix_res.output[:1200]}",
+                                stderr_tail="" if retest["ok"] else retest["output"][-800:],
+                                log_path=fix_res.log_path,
+                            )
+
+            if result.ok:
                 self.store.update_task(task_id, status="completed", result_summary=result.output)
                 self.store.set_agent_presence(
-                    office_id, presence_id, state="chatting", station="lounge", bubble="Finished! Dropping my notes in chat ✨", active_task_id=task_id
+                    office_id, active_presence, state="chatting", station="lounge", bubble="Finished! Dropping my notes in chat ✨", active_task_id=task_id
                 )
                 self.store.post_message(
                     office_id=office_id,
                     run_id=run_id,
-                    sender=creature,
+                    sender=active_creature,
                     recipient="Pip",
                     msg_type="worker_done",
                     subject=f"Done: {task['title']}",
                     body=result.output[:2000],
                 )
                 if is_ephemeral:
-                    self.store.set_agent_presence(office_id, presence_id, state="walking", station="door", bubble="Heading out, bye!")
+                    self.store.set_agent_presence(office_id, active_presence, state="walking", station="door", bubble="Heading out, bye!")
                     time.sleep(0.15)
-                    self.store.despawn_subagent(office_id, presence_id)
+                    self.store.despawn_subagent(office_id, active_presence)
                 else:
-                    self.store.set_agent_presence(office_id, presence_id, state="sleeping", station="nap_zone", bubble="Zzz...")
+                    self.store.set_agent_presence(office_id, active_presence, state="sleeping", station="nap_zone", bubble="Zzz...")
                 return True
 
             err = result.stderr_tail or f"Exited with code {result.exit_code}"
@@ -1063,16 +1430,16 @@ class OfficeOrchestrator:
             self.store.post_message(
                 office_id=office_id,
                 run_id=run_id,
-                sender=creature,
+                sender=active_creature,
                 recipient="Pip",
                 msg_type="escalation",
                 subject=f"Blocked: {task['title']}",
                 body=f"Ran into a snag here: {err[:900]}",
             )
             if is_ephemeral:
-                self.store.despawn_subagent(office_id, presence_id)
+                self.store.despawn_subagent(office_id, active_presence)
             else:
-                self.store.set_agent_presence(office_id, presence_id, state="sleeping", station="nap_zone", bubble="Zzz...")
+                self.store.set_agent_presence(office_id, active_presence, state="sleeping", station="nap_zone", bubble="Zzz...")
             return False
         finally:
             if lease_paths:

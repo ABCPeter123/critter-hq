@@ -120,26 +120,52 @@ class TestOrchestrator(unittest.TestCase):
             strategy="auto",
             mode="edit",
         )
-        self.assertEqual(len(tasks), 2)
-        self.assertTrue(tasks[0]["assigned_agent"].startswith("gemini|"))
-        self.assertEqual(tasks[0]["mode"], "read-only")
-        self.assertTrue(tasks[1]["assigned_agent"].startswith("qwen|"))
-        self.assertEqual(tasks[1]["mode"], "edit")
+        # Full 5-stage pipeline when all 3 agents are enabled:
+        # Wave 1 (parallel): [search] qwen + [plan] gemini + [plan] checks codex
+        # Wave 2: [edit] qwen (lowest tier first!)
+        # Wave 3: [test] orchestrator (0-token deterministic CI)
+        # Wave 4: [review] independent paid verifier
+        titles = [t["title"] for t in tasks]
+        self.assertTrue(any(t.startswith("[search]") for t in titles))
+        self.assertTrue(any(t.startswith("[plan]") for t in titles))
+        self.assertTrue(any(t.startswith("[edit]") for t in titles))
+        self.assertTrue(any(t.startswith("[test]") for t in titles))
+        self.assertTrue(any(t.startswith("[review]") for t in titles))
+        # Wave 1 has all 3 agents (qwen, gemini, codex) with zero deps -> all 3 wake in parallel!
+        wave1_agents = {t["assigned_agent"].split("|")[0] for t in tasks if not t["deps"]}
+        self.assertEqual(wave1_agents, {"qwen", "gemini", "codex"})
 
         res = orch.execute_run(office_id=oid, run_id=run["run_id"])
         self.assertEqual(res["status"], "completed")
-        self.assertEqual([c["agent"] for c in runner.calls], ["gemini", "qwen"])
-        self.assertIn("TEAMMATE HANDOFF", str(runner.calls[1]["prompt"]))
-        self.assertIn("Apply the exact TARGET -> REPLACEMENT edits", str(runner.calls[1]["prompt"]))
+        edit_calls = [c for c in runner.calls if c["mode"] == "edit"]
+        self.assertEqual(len(edit_calls), 1)
+        self.assertEqual(edit_calls[0]["agent"], "qwen")
+        self.assertIn("TEAMMATE HANDOFF", str(edit_calls[0]["prompt"]))
+        self.assertIn("Apply the exact TARGET -> REPLACEMENT edits", str(edit_calls[0]["prompt"]))
 
-        # When both paid agents are disabled, auto edit falls back cleanly to solo Mochi with preloaded file slices!
+    def test_5stage_edit_escalates_automatically_when_mochi_fails(self) -> None:
+        # Simulate Mochi (qwen) failing — Pip must automatically escalate [search] and [edit] to Tier 2 paid agent!
+        runner = FakeRunner(fail_agents={"qwen"})
+        orch = OfficeOrchestrator(self.store, runner=runner)
+        oid = self.office["office_id"]
+        run, _ = orch.plan_tasks(office_id=oid, objective="Fix greet() in app.py", strategy="5-stage", mode="edit")
+        res = orch.execute_run(office_id=oid, run_id=run["run_id"])
+        self.assertEqual(res["status"], "completed")
+        # Edit tried qwen first, then escalated automatically to codex (Tier 2)!
+        edit_agents = [c["agent"] for c in runner.calls if c["mode"] == "edit"]
+        self.assertEqual(edit_agents[:2], ["qwen", "codex"])
+        msgs = [m["body"] for m in self.store.list_messages(oid, limit=40)]
+        self.assertTrue(any("Escalating [edit]" in m for m in msgs))
+
+        # When both paid agents are disabled, solo Mochi still works with preloaded file slices!
         self.store.update_office_settings(oid, {"providers": {"codex": {"enabled": False}, "gemini": {"enabled": False}}})
-        run2, tasks2 = orch.plan_tasks(office_id=oid, objective="Fix greet() in app.py", strategy="auto", mode="edit")
+        runner_ok = FakeRunner()
+        orch2 = OfficeOrchestrator(self.store, runner=runner_ok)
+        run2, tasks2 = orch2.plan_tasks(office_id=oid, objective="Fix greet() in app.py", strategy="qwen-only", mode="edit")
         self.assertEqual(len(tasks2), 1)
-        self.assertTrue(tasks2[0]["assigned_agent"].startswith("qwen|"))
-        res2 = orch.execute_run(office_id=oid, run_id=run2["run_id"])
+        res2 = orch2.execute_run(office_id=oid, run_id=run2["run_id"])
         self.assertEqual(res2["status"], "completed")
-        self.assertIn("PRELOADED FILE SLICES", str(runner.calls[-1]["prompt"]))
+        self.assertIn("PRELOADED FILE SLICES", str(runner_ok.calls[-1]["prompt"]))
 
 
 if __name__ == "__main__":

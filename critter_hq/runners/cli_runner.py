@@ -203,16 +203,38 @@ def build_headless_invocation(
 
     if norm == "gemini":
         eff_model = model or DEFAULT_GEMINI_MODEL
-        agy_mode = {"read-only": "plan", "edit": "accept-edits", "full": "auto"}[mode]
-        argv = [
-            *prefix,
-            "--model", eff_model,
-            "--effort", effort,
-            "--mode", agy_mode,
-            "--output-format", "stream-json",
-            "--disable-slash-commands",
-            "--print", prompt,
-        ]
+        # Note: agy ignores `--mode plan` when `--disable-slash-commands` is set and prints a warning;
+        # omit `--mode` in read-only and instruct read-only file tools explicitly so agy never trips command permission denials.
+        if mode == "read-only":
+            guarded_prompt = (
+                "[READ-ONLY MODE: Use ONLY built-in file tools (view_file, grep_search, find_by_name, list_dir). "
+                "NEVER call run_command or any write/edit tool.]\n\n" + prompt
+            )
+            argv = [
+                *prefix,
+                "--model", eff_model,
+                "--effort", effort,
+                "--output-format", "stream-json",
+                "--disable-slash-commands",
+                "--print", guarded_prompt,
+            ]
+        else:
+            agy_mode = "accept-edits" if mode == "edit" else "auto"
+            guarded_prompt = (
+                "[EDIT MODE: Use view_file, grep_search, replace_file_content, multi_replace_file_content, write_to_file. "
+                "Do NOT call run_command; verification tests run in the dedicated Test stage.]\n\n" + prompt
+                if mode == "edit"
+                else prompt
+            )
+            argv = [
+                *prefix,
+                "--model", eff_model,
+                "--effort", effort,
+                "--mode", agy_mode,
+                "--output-format", "stream-json",
+                "--disable-slash-commands",
+                "--print", guarded_prompt,
+            ]
         return argv, None, env_overrides, eff_model, secrets_to_hide
 
     raise ValueError(f"Unsupported runner agent: {norm}")
@@ -322,6 +344,21 @@ def _extract_stream_progress(obj: dict[str, Any]) -> tuple[dict[str, Any] | None
     if etype == "system" and obj.get("subtype") == "init":
         return {"kind": "init", "summary": f"Session ready ({obj.get('model') or 'agent'})"}, None, in_tok, out_tok
 
+    # Codex (`codex exec --json`) event schema
+    if etype == "turn.completed":
+        return {"kind": "result", "summary": "Finished response!"}, None, in_tok, out_tok
+    if etype == "item.completed" and isinstance(obj.get("item"), dict):
+        it_obj = obj["item"]
+        it_type = str(it_obj.get("type") or "")
+        if it_type == "agent_message" and isinstance(it_obj.get("text"), str) and it_obj["text"].strip():
+            return {"kind": "text", "summary": "Writing reply..."}, it_obj["text"].strip(), in_tok, out_tok
+        if it_type == "command_execution":
+            cmd_txt = str(it_obj.get("command") or "")[:48]
+            return {"kind": "tool", "tool": "shell", "target": cmd_txt, "summary": f"Ran {cmd_txt}"}, None, in_tok, out_tok
+        if it_type == "tool_call":
+            tname = str(it_obj.get("tool") or "tool")
+            return {"kind": "tool", "tool": tname, "target": "", "summary": f"Using {tname}"}, None, in_tok, out_tok
+
     if etype == "result":
         res_text = obj.get("result")
         if isinstance(res_text, str) and res_text.strip():
@@ -363,6 +400,8 @@ def _extract_stream_progress(obj: dict[str, Any]) -> tuple[dict[str, Any] | None
 NOISE_STDERR_PREFIXES = (
     "Warning: Node.js 24.13.0",
     "INFO: Could not find files for the given pattern(s).",
+    "⚠ SAFE MODE — all customizations disabled",
+    "Warning: running headless with --yolo",
 )
 
 
@@ -610,10 +649,12 @@ class HeadlessCLIRunner:
                         stderr_lines.append(line.rstrip("\r\n"))
 
                 loop_broken = False
+                saw_json_stream = False
+                denied_actions: list[str] = []
                 last_tool_sig: list[str] = ["", "0"]  # [sig, consecutive_count]
 
                 def _drain_stdout() -> None:
-                    nonlocal in_tokens, out_tokens, loop_broken
+                    nonlocal in_tokens, out_tokens, loop_broken, saw_json_stream
                     assert proc.stdout is not None
                     for raw_line in proc.stdout:
                         line = raw_line.rstrip("\r\n")
@@ -625,6 +666,11 @@ class HeadlessCLIRunner:
                             obj = json.loads(stripped)
                         except json.JSONDecodeError:
                             continue
+                        saw_json_stream = True
+                        if obj.get("event") == "result" and isinstance(obj.get("result"), dict):
+                            for da in obj["result"].get("denied_actions") or []:
+                                if isinstance(da, dict):
+                                    denied_actions.append(str(da.get("display_name") or da.get("action") or "tool"))
                         ev, txt, it, ot = _extract_stream_progress(obj)
                         in_tokens = max(in_tokens, it)
                         out_tokens = max(out_tokens, ot)
@@ -693,13 +739,13 @@ class HeadlessCLIRunner:
                 t_err.join(timeout=2)
                 exit_code = 124 if timed_out else (130 if cancelled else int(proc.returncode or 0))
 
-            # Resolve best output text
+            # Resolve best output text — NEVER leak raw NDJSON stream events as fake text output!
             raw_output = ""
             if norm == "codex" and codex_out and codex_out.is_file():
                 raw_output = codex_out.read_text(encoding="utf-8", errors="replace").strip()
             if not raw_output and final_text_candidates:
                 raw_output = final_text_candidates[-1]
-            if not raw_output:
+            if not raw_output and not saw_json_stream:
                 raw_output = "\n".join(stdout_lines).strip()
 
             output_clean = redact_secrets(raw_output, secrets_to_hide)
@@ -710,6 +756,9 @@ class HeadlessCLIRunner:
                 stderr_clean = (stderr_clean + "\nStopped by Boss.").strip()
             if loop_broken and "Aborted repetitive tool loop" not in stderr_clean:
                 stderr_clean = (stderr_clean + "\nAborted repetitive tool loop.").strip()
+            if saw_json_stream and not output_clean:
+                da_note = f" (denied tools: {', '.join(sorted(set(denied_actions)))})" if denied_actions else ""
+                stderr_clean = (stderr_clean + f"\nAgent exited without producing a text response{da_note}.").strip()
             # Prefer explicit API error in output if stderr only had retry noise
             if exit_code != 0 and "[API Error:" in output_clean:
                 stderr_clean = f"{output_clean}\n{stderr_clean}".strip()
@@ -740,3 +789,96 @@ class HeadlessCLIRunner:
             )
         finally:
             tmp.cleanup()
+
+
+def run_deterministic_test_stage(workspace: Path, *, timeout_s: int = 90) -> dict[str, Any]:
+    """Tier-0 zero-LLM-token deterministic test runner (auto-detects CI script, unittest, or syntax check)."""
+    t0 = time.monotonic()
+    py = shutil.which("python") or sys.executable
+    if os.name == "nt":
+        win_py = Path(os.environ.get("USERPROFILE", "")) / "AppData" / "Local" / "Programs" / "Python" / "Python313" / "python.exe"
+        if win_py.is_file():
+            py = str(win_py)
+
+    cmd: list[str]
+    label: str
+    if (workspace / "scripts" / "ci.py").is_file():
+        cmd = [py, "-B", "scripts/ci.py"]
+        label = "python -B scripts/ci.py"
+    elif (workspace / "tests").is_dir() or list(workspace.glob("test_*.py")):
+        cmd = [py, "-B", "-m", "unittest", "discover", "-v"]
+        label = "python -B -m unittest discover -v"
+    elif (workspace / "package.json").is_file() and shutil.which("npm"):
+        cmd = [shutil.which("npm") or "npm", "test"]
+        label = "npm test"
+    else:
+        py_files = [str(p.relative_to(workspace)) for p in list(workspace.rglob("*.py"))[:30]]
+        if py_files:
+            cmd = [py, "-B", "-m", "py_compile", *py_files]
+            label = f"python -m py_compile ({len(py_files)} files)"
+        else:
+            return {"ok": True, "command": "(no automated test suite detected)", "output": "No test files found; skipped.", "duration_s": 0.0}
+
+    try:
+        kwargs: dict[str, Any] = {
+            "cwd": str(workspace),
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": timeout_s,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.run(cmd, **kwargs)
+        combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        tail = "\n".join(combined.splitlines()[-35:])
+        return {
+            "ok": proc.returncode == 0,
+            "exit_code": proc.returncode,
+            "command": label,
+            "output": tail[-4000:],
+            "duration_s": round(time.monotonic() - t0, 2),
+        }
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "exit_code": 124, "command": label, "output": f"Test suite timed out after {timeout_s}s.", "duration_s": round(time.monotonic() - t0, 2)}
+    except Exception as exc:
+        return {"ok": False, "exit_code": 1, "command": label, "output": str(exc), "duration_s": round(time.monotonic() - t0, 2)}
+
+
+def get_git_diff_summary(workspace: Path, *, max_chars: int = 5500) -> dict[str, Any]:
+    """Return changed file list and compact git diff (0 LLM tokens!) for diff-only Review stage."""
+    git_exe = shutil.which("git")
+    if not git_exe or not (workspace / ".git").exists():
+        # Non-git workspace: list recently modified files within last 5 minutes
+        recent: list[str] = []
+        now = time.time()
+        for p in workspace.rglob("*"):
+            if p.is_file() and not any(part.startswith(".") or part == "__pycache__" for part in p.parts):
+                try:
+                    if now - p.stat().st_mtime <= 300:
+                        recent.append(str(p.relative_to(workspace)).replace("\\", "/"))
+                except OSError:
+                    continue
+        snippets: list[str] = []
+        for rel in recent[:4]:
+            try:
+                txt = (workspace / rel).read_text(encoding="utf-8", errors="ignore")[:1200]
+                snippets.append(f"=== {rel} ===\n{txt}")
+            except OSError:
+                continue
+        return {"is_git": False, "changed_files": recent[:15], "diff": "\n\n".join(snippets)[:max_chars]}
+
+    kwargs: dict[str, Any] = {"cwd": str(workspace), "capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace", "timeout": 10}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        st = subprocess.run([git_exe, "status", "--short"], **kwargs)
+        changed = [ln[3:].strip() for ln in (st.stdout or "").splitlines() if len(ln) > 3]
+        df = subprocess.run([git_exe, "diff", "--unified=3"], **kwargs)
+        diff_txt = (df.stdout or "").strip()
+        if len(diff_txt) > max_chars:
+            diff_txt = diff_txt[:max_chars] + "\n... [diff truncated for token budget]"
+        return {"is_git": True, "changed_files": changed[:25], "diff": diff_txt}
+    except Exception as exc:
+        return {"is_git": True, "changed_files": [], "diff": f"(git diff error: {exc})"}

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from typing import Any
 
 from critter_hq.store.db import CritterStore
@@ -250,4 +251,110 @@ def build_context_packet(
         "char_count": len(text),
         "est_tokens": max(1, len(text) // 4),
         "packet": text,
+    }
+
+
+def build_tier0_search_dossier(
+    store: CritterStore,
+    office_id: str,
+    workspace: Path,
+    query: str,
+    *,
+    max_chars: int = 3200,
+) -> dict[str, Any]:
+    """Tier-0 zero-token SSD search: KG symbols + fast keyword grep across indexed files + compact line slices."""
+    kg = build_context_packet(store, office_id, query, max_chars=min(1400, max_chars // 2))
+    raw_terms = re.findall(r"[A-Za-z0-9_]{3,}", query.lower())
+    terms: list[str] = []
+    seen_t: set[str] = set()
+    for t in raw_terms:
+        if t in STOPWORDS or t in seen_t:
+            continue
+        seen_t.add(t)
+        terms.append(t)
+    terms = terms[:8]
+
+    with store.lock:
+        indexed_paths = [
+            r["rel_path"]
+            for r in store.conn.execute(
+                "SELECT rel_path FROM kg_files WHERE office_id = ? ORDER BY rel_path ASC",
+                (office_id,),
+            ).fetchall()
+        ]
+
+    # Score indexed files by keyword hits (fast pure-Python SSD scan, skips tests unless query asks for test)
+    wants_tests = any(t.startswith("test") for t in terms)
+    scored: list[tuple[int, str, list[tuple[int, str]]]] = []
+    for rel in indexed_paths:
+        if not wants_tests and (rel.startswith("tests/") or "/test_" in rel):
+            continue
+        fp = workspace / rel
+        if not fp.is_file():
+            continue
+        try:
+            file_lines = fp.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            continue
+        file_hits: list[tuple[int, str]] = []
+        matched_terms: set[str] = set()
+        for idx, ln in enumerate(file_lines, start=1):
+            low = ln.lower()
+            for term in terms:
+                if term in low:
+                    matched_terms.add(term)
+                    if len(file_hits) < 6:
+                        file_hits.append((idx, ln.strip()[:120]))
+                    break
+        if matched_terms:
+            # Prefer files matching multiple distinct query terms + UI/core source files
+            score = len(matched_terms) * 10 + min(len(file_hits), 5)
+            scored.append((score, rel, file_hits))
+
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    grep_files = [rel for _, rel, _ in scored[:5]]
+
+    sections: list[str] = [kg["packet"]]
+    if scored:
+        grep_lines = ["=== TIER-0 SSD GREP MATCHES (0 tokens) ==="]
+        for _, rel, fhits in scored[:5]:
+            locs = ", ".join(f"L{ln}: {txt[:70]}" for ln, txt in fhits[:3])
+            grep_lines.append(f"- {rel} -> {locs}")
+        sections.append("\n".join(grep_lines))
+
+        # Add compact verbatim slices around top 2 matched files so downstream agents know exact lines immediately
+        slice_lines = ["=== TIER-0 VERBATIM SLICES ==="]
+        budget_left = max(400, max_chars - sum(len(s) for s in sections) - 60)
+        for _, rel, fhits in scored[:2]:
+            fp = workspace / rel
+            if not fp.is_file() or budget_left < 200:
+                break
+            try:
+                all_ln = fp.read_text(encoding="utf-8", errors="ignore").splitlines()
+            except OSError:
+                continue
+            first_hit = fhits[0][0]
+            lo = max(1, first_hit - 8)
+            hi = min(len(all_ln), first_hit + 24)
+            chunk = f"--- {rel}:{lo}-{hi} ---\n" + "\n".join(f"{i}: {all_ln[i - 1]}" for i in range(lo, hi + 1))
+            if len(chunk) > budget_left:
+                chunk = chunk[:budget_left]
+            slice_lines.append(chunk)
+            budget_left -= len(chunk) + 2
+        if len(slice_lines) > 1:
+            sections.append("\n".join(slice_lines))
+
+    dossier = "\n\n".join(sections)[:max_chars]
+    merged_files: list[str] = []
+    for f in grep_files + kg["matched_files"]:
+        if f not in merged_files:
+            merged_files.append(f)
+
+    return {
+        "query": query,
+        "matched_files": merged_files[:8],
+        "grep_files": grep_files,
+        "char_count": len(dossier),
+        "est_tokens": max(1, len(dossier) // 4),
+        "dossier": dossier,
     }

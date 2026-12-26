@@ -16,6 +16,7 @@ VALID_MODES = ("read-only", "edit", "full")
 CIRCUIT_BREAKER_LIMIT = 3
 
 TASK_TYPES = ("coding", "analysis", "review", "architecture")
+PIPELINE_STAGES = ("search", "plan", "edit", "test", "review")
 
 MODEL_CATALOG: dict[str, dict[str, Any]] = {
     "qwen": {
@@ -176,6 +177,97 @@ def resolve_route(
             return {"provider": fallback, "model": model, "effort": effort, "task_type": task_type}
 
     raise ValueError("All agents (Qwen, Codex, Gemini) are disabled in this office. Enable at least one in the Pip tab.")
+
+
+def build_stage_escalation_ladder(
+    stage: str,
+    settings: dict[str, Any],
+    *,
+    mode: str = "edit",
+    exclude_provider: str | None = None,
+    allow_high_cost: bool | None = None,
+) -> list[dict[str, Any]]:
+    """Build an ordered lowest-functional-tier -> higher-tier escalation ladder for a 5-stage pipeline step.
+
+    Token-efficiency principle:
+    - `search` (high token reading): start on free local GPU (qwen), escalate to low-effort paid only on failure.
+    - `edit` (applying exact blueprints): start on free local GPU (qwen), escalate to paid low -> medium only on failure.
+    - `plan` (high leverage, compact input): low-effort paid planner for edit tasks (or qwen for simple/solo), escalate to alternate/medium.
+    - `test` (mechanical verification): Tier 0 deterministic shell runner (0 LLM tokens).
+    - `review` (git-diff only, low input): independent provider (different family from editor) at low effort, fallback to enabled crew.
+    """
+    cfg = merge_office_settings(settings)
+    providers = cfg["providers"]
+    high_ok = cfg["tuning"]["allow_high_cost"] if allow_high_cost is None else allow_high_cost
+    enabled = {p for p in ("qwen", "gemini", "codex") if providers.get(p, {}).get("enabled", False)}
+    if not enabled:
+        return []
+
+    st = stage.strip().lower()
+    if st == "test":
+        return [{"tier": 0, "provider": "orchestrator", "model": "deterministic-ci", "effort": "zero-token", "stage": "test"}]
+
+    def _entry(tier: int, prov: str, model_ovr: str | None = None, effort_ovr: str | None = None) -> dict[str, Any] | None:
+        if prov not in enabled:
+            return None
+        p_cfg = providers[prov]
+        mod = (model_ovr or p_cfg["model"]).strip()
+        eff = "local" if prov == "qwen" else (effort_ovr or p_cfg["effort"] or "low").strip()
+        if prov in ("codex", "gemini") and eff.lower() in HIGH_COST_EFFORTS and not high_ok:
+            eff = "medium"
+        return {"tier": tier, "provider": prov, "model": mod, "effort": eff, "stage": st}
+
+    raw_candidates: list[dict[str, Any] | None] = []
+    if st == "search":
+        raw_candidates = [
+            _entry(1, "qwen"),
+            _entry(2, "gemini", effort_ovr="low"),
+            _entry(2, "codex", effort_ovr="low"),
+        ]
+    elif st == "plan":
+        if mode == "read-only":
+            raw_candidates = [
+                _entry(1, "qwen"),
+                _entry(2, "gemini", effort_ovr="low"),
+                _entry(2, "codex", effort_ovr="low"),
+            ]
+        else:
+            raw_candidates = [
+                _entry(2, "gemini", effort_ovr="low"),
+                _entry(2, "codex", effort_ovr="low"),
+                _entry(3, "gemini", model_ovr="gemini-helium", effort_ovr="medium"),
+                _entry(3, "codex", model_ovr="gpt-6.2-astra", effort_ovr="medium"),
+                _entry(1, "qwen"),
+            ]
+    elif st == "edit":
+        raw_candidates = [
+            _entry(1, "qwen"),
+            _entry(2, "codex", effort_ovr="low"),
+            _entry(2, "gemini", effort_ovr="low"),
+            _entry(3, "codex", model_ovr="gpt-6.2-astra", effort_ovr="medium"),
+            _entry(3, "gemini", model_ovr="gemini-helium", effort_ovr="medium"),
+        ]
+    elif st == "review":
+        excl = normalize_agent(exclude_provider) if exclude_provider in AGENT_ALIASES else None
+        # Prefer an independent provider family (different from who wrote the edit!) at low effort
+        preferred = [p for p in ("codex", "gemini", "qwen") if p != excl]
+        if excl and excl in enabled:
+            preferred.append(excl)
+        for idx, p in enumerate(preferred):
+            raw_candidates.append(_entry(1 if p == "qwen" else (2 if idx < 2 else 3), p, effort_ovr="low"))
+    else:
+        raw_candidates = [_entry(1, "qwen"), _entry(2, "gemini", effort_ovr="low"), _entry(2, "codex", effort_ovr="low")]
+
+    deduped: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for item in raw_candidates:
+        if not item:
+            continue
+        key = (item["provider"], item["model"], item["effort"])
+        if key not in seen:
+            seen.add(key)
+            deduped.append(item)
+    return deduped
 
 
 def redact_secrets(text: str, secrets_to_hide: list[str]) -> str:

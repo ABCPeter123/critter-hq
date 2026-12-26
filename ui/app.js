@@ -45,7 +45,7 @@
 
   function formatAssignee(raw) {
     const parts = String(raw || "").split("|");
-    const names = { qwen: "🐹 Mochi", codex: "🦊 Bolt", gemini: "🐰 Nova" };
+    const names = { qwen: "🐹 Mochi", codex: "🦊 Bolt", gemini: "🐰 Nova", orchestrator: "🦉 Pip" };
     const who = names[parts[0]] || parts[0] || "Agent";
     const mod = parts[1] ? ` · ${parts[1]}` : "";
     const eff = parts[2] && parts[2] !== "local" ? ` (${parts[2]})` : "";

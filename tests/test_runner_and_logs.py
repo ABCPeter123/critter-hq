@@ -234,6 +234,15 @@ class TestRunnerAndDiagnostics(unittest.TestCase):
         self.assertEqual(it, 1200)
         self.assertEqual(ot, 85)
 
+    @mock.patch("critter_hq.runners.cli_runner.resolve_executable", return_value=["agy.exe"])
+    def test_gemini_readonly_omits_plan_mode_and_forbids_run_command(self, _mock_exec: mock.Mock) -> None:
+        argv, stdin_text, _env, _model, _sec = build_headless_invocation(
+            agent="gemini", prompt="Inspect policy.py", cwd=Path("."), mode="read-only"
+        )
+        self.assertIsNone(stdin_text)
+        self.assertNotIn("--mode", argv)
+        self.assertIn("NEVER call run_command", argv[-1])
+
 
 if __name__ == "__main__":
     unittest.main()

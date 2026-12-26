@@ -69,6 +69,26 @@ class TestPolicy(unittest.TestCase):
         self.assertEqual(classify_task_type("i want luna and terra for codex and move subagent option"), "coding")
         self.assertEqual(classify_task_type("Explain how KG works"), "analysis")
 
+    def test_stage_escalation_ladder_starts_lowest_functional_and_respects_disabled(self) -> None:
+        from critter_hq.core.policy import build_stage_escalation_ladder
+
+        # Search and Edit always start on free local GPU (qwen) first, then escalate to paid low -> medium
+        s_ladder = build_stage_escalation_ladder("search", DEFAULT_OFFICE_SETTINGS)
+        self.assertEqual(s_ladder[0]["provider"], "qwen")
+        e_ladder = build_stage_escalation_ladder("edit", DEFAULT_OFFICE_SETTINGS)
+        self.assertEqual([c["provider"] for c in e_ladder[:3]], ["qwen", "codex", "gemini"])
+        # Test stage is always Tier 0 deterministic (0 LLM tokens!)
+        t_ladder = build_stage_escalation_ladder("test", DEFAULT_OFFICE_SETTINGS)
+        self.assertEqual(t_ladder[0]["tier"], 0)
+        self.assertEqual(t_ladder[0]["provider"], "orchestrator")
+        # Independent review excludes whoever wrote the edit
+        r_ladder = build_stage_escalation_ladder("review", DEFAULT_OFFICE_SETTINGS, exclude_provider="codex")
+        self.assertEqual(r_ladder[0]["provider"], "gemini")
+        # Disabled providers never appear in any ladder
+        no_codex = merge_office_settings({"providers": {"codex": {"enabled": False}}})
+        e_no_codex = build_stage_escalation_ladder("edit", no_codex)
+        self.assertTrue(all(c["provider"] != "codex" for c in e_no_codex))
+
 
 if __name__ == "__main__":
     unittest.main()
