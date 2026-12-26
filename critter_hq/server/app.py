@@ -152,6 +152,7 @@ def _make_handler(app: CritterApp):
                             "presence": app.store.get_office_presence(office_id),
                             "tasks": app.store.list_tasks(office_id, limit=30),
                             "dispatches": app.store.list_dispatches(office_id, limit=25),
+                            "checkpoints": app.store.list_checkpoints(office_id, limit=15),
                             "messages": app.store.list_messages(office_id, limit=60),
                             "milestones": app.store.list_milestones(office_id, limit=30),
                             "leases": app.store.list_leases(office_id),
@@ -287,6 +288,11 @@ def _make_handler(app: CritterApp):
                 if action == "stop":
                     stopped = app.orchestrator.stop_office_runs(office_id)
                     self._send_json(HTTPStatus.OK, {"ok": True, "stopped": stopped})
+                    return
+
+                if action == "clear-chat":
+                    cleared = app.store.clear_messages(office_id)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "cleared": cleared})
                     return
 
                 if action == "milestones":

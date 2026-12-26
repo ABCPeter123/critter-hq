@@ -6,7 +6,14 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from critter_hq.runners.cli_runner import build_headless_invocation
+from critter_hq.core.context_guard import (
+    build_continuation_prompt,
+    compute_safe_budget,
+    guard_and_compact_prompt,
+    is_context_overflow,
+)
+from critter_hq.orchestrator.engine import OfficeOrchestrator
+from critter_hq.runners.cli_runner import RunResult, build_headless_invocation
 from critter_hq.store.db import CritterStore
 
 
@@ -35,7 +42,7 @@ class TestRunnerAndDiagnostics(unittest.TestCase):
         self.assertIn("--json", argv)
         self.assertFalse(any("\n" in a for a in argv))
 
-    def test_speech_bubbles_mirror_to_groupchat_and_deduplicate(self) -> None:
+    def test_speech_bubbles_default_quiet_and_opt_in_mirror_deduplicates(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             ws = root / "proj"
@@ -44,13 +51,75 @@ class TestRunnerAndDiagnostics(unittest.TestCase):
             try:
                 off = store.register_office("Proj", ws)
                 oid = off["office_id"]
-                store.set_agent_presence(oid, "orchestrator", state="waking", bubble="Checking the cabinets now!")
-                store.set_agent_presence(oid, "orchestrator", state="waking", bubble="Checking the cabinets now!")  # duplicate
-                store.set_agent_presence(oid, "qwen", state="coding", bubble="Editing monitor.py!")
+                # Default presence updates stay quiet on canvas bubbles (no chat spam!)
+                store.set_agent_presence(oid, "orchestrator", state="waking", bubble="Quiet canvas bubble")
+                self.assertEqual(store.list_messages(oid, limit=20), [])
+                # Explicit big milestone/edit with mirror_to_chat=True appears once
+                store.set_agent_presence(oid, "qwen", state="coding", bubble="Editing monitor.py!", mirror_to_chat=True)
+                store.set_agent_presence(oid, "qwen", state="coding", bubble="Editing monitor.py!", mirror_to_chat=True)
                 msgs = store.list_messages(oid, limit=20)
-                bodies = [m["body"] for m in msgs]
-                self.assertEqual(bodies.count("Checking the cabinets now!"), 1)
-                self.assertIn("Editing monitor.py!", bodies)
+                self.assertEqual([m["body"] for m in msgs], ["Editing monitor.py!"])
+                # Clear chat empties visible messages cleanly
+                cleared = store.clear_messages(oid)
+                self.assertEqual(cleared, 1)
+                self.assertEqual(store.list_messages(oid, limit=20), [])
+            finally:
+                store.close()
+
+    def test_context_guard_compacts_oversized_prompt_and_preserves_full_text(self) -> None:
+        budget = compute_safe_budget(16384)
+        self.assertEqual(budget.live_n_ctx, 16384)
+        huge_kg = "line " * 12000
+        res = guard_and_compact_prompt(
+            kg_packet=huge_kg,
+            upstream_notes="prior notes " * 3000,
+            task_prompt="Fix the bug in app.py",
+            mode="edit",
+            live_n_ctx=16384,
+            checkpoint_file_hint=r"E:\chk\full.md",
+        )
+        self.assertTrue(res["compacted"])
+        self.assertLessEqual(res["estimated_tokens"], budget.max_user_prompt_tokens + 200)
+        self.assertIn(r"E:\chk\full.md", res["prompt"])
+        self.assertIn(huge_kg, res["full_untruncated"])
+
+    def test_runtime_context_overflow_auto_checkpoints_and_continues(self) -> None:
+        self.assertTrue(is_context_overflow("", "error: request (34000 tokens) exceeds the available context size (32768)"))
+        self.assertFalse(is_context_overflow("All tests passed", ""))
+
+        class OverflowThenSucceedRunner:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def execute(self, *, agent, prompt, cwd, mode="read-only", model=None, effort="low", timeout_s=180, allow_high_cost=False) -> RunResult:
+                self.calls += 1
+                if self.calls == 1:
+                    return RunResult(
+                        ok=False, agent=agent, model="local-agent", effort="local", exit_code=1, duration_s=0.1,
+                        output="Partial progress on step 1", stderr_tail="request exceeds the available context size (32768)",
+                    )
+                self.last_prompt = prompt
+                return RunResult(ok=True, agent=agent, model="local-agent", effort="local", exit_code=0, duration_s=0.1, output="Finished cleanly after checkpoint!")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = root / "proj"
+            ws.mkdir()
+            (ws / "a.py").write_text("def x(): return 1\n", encoding="utf-8")
+            store = CritterStore(root / "chk.db")
+            try:
+                off = store.register_office("Proj", ws)
+                oid = off["office_id"]
+                runner = OverflowThenSucceedRunner()
+                orch = OfficeOrchestrator(store, runner=runner)
+                run, _ = orch.plan_tasks(office_id=oid, objective="Big refactor", strategy="qwen-only")
+                out = orch.execute_run(office_id=oid, run_id=run["run_id"])
+                self.assertEqual(out["status"], "completed")
+                self.assertEqual(runner.calls, 2)
+                self.assertIn("CLEAN-CONTEXT CONTINUATION #1", runner.last_prompt)
+                chks = store.list_checkpoints(oid)
+                self.assertEqual(len(chks), 1)
+                self.assertTrue(Path(chks[0]["file_path"]).is_file())
             finally:
                 store.close()
 

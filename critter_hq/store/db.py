@@ -135,6 +135,21 @@ CREATE TABLE IF NOT EXISTS milestones (
     FOREIGN KEY (office_id) REFERENCES offices(office_id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS checkpoints (
+    checkpoint_id TEXT PRIMARY KEY,
+    office_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    live_n_ctx INTEGER NOT NULL DEFAULT 0,
+    estimated_tokens INTEGER NOT NULL DEFAULT 0,
+    file_path TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (office_id) REFERENCES offices(office_id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS activity_events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     office_id TEXT NOT NULL,
@@ -513,7 +528,7 @@ class CritterStore:
         bubble: str,
         station: str | None = None,
         active_task_id: str | None = None,
-        mirror_to_chat: bool = True,
+        mirror_to_chat: bool = False,
         run_id: str | None = None,
     ) -> dict[str, Any]:
         now = utc_now()
@@ -944,6 +959,63 @@ class CritterStore:
                 (office_id, limit),
             ).fetchall()
             return [dict(r) for r in reversed(rows)]
+
+    def clear_messages(self, office_id: str) -> int:
+        """Clear the visible Lounge Chat feed while keeping runs, tasks, checkpoints, and SSD logs intact."""
+        now = utc_now()
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM messages WHERE office_id = ?", (office_id,))
+            self._append_event_unlocked(office_id, "messages_cleared", "boss", {"cleared": int(cur.rowcount or 0)}, now)
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
+    def save_checkpoint(
+        self,
+        *,
+        office_id: str,
+        run_id: str,
+        task_id: str,
+        agent_id: str,
+        reason: str,
+        live_n_ctx: int,
+        estimated_tokens: int,
+        file_path: str,
+        summary: str = "",
+    ) -> dict[str, Any]:
+        cid = new_id("chk")
+        now = utc_now()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO checkpoints(checkpoint_id, office_id, run_id, task_id, agent_id, reason, live_n_ctx, estimated_tokens, file_path, summary, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (cid, office_id, run_id, task_id, agent_id, reason, live_n_ctx, estimated_tokens, file_path, summary, now),
+            )
+            item = {
+                "checkpoint_id": cid,
+                "office_id": office_id,
+                "run_id": run_id,
+                "task_id": task_id,
+                "agent_id": agent_id,
+                "reason": reason,
+                "live_n_ctx": live_n_ctx,
+                "estimated_tokens": estimated_tokens,
+                "file_path": file_path,
+                "summary": summary,
+                "created_at": now,
+            }
+            self._append_event_unlocked(office_id, "checkpoint_saved", agent_id, item, now)
+            self._conn.commit()
+            return item
+
+    def list_checkpoints(self, office_id: str, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM checkpoints WHERE office_id = ? ORDER BY created_at DESC LIMIT ?",
+                (office_id, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     # --- Milestones & Future Directions ---
 

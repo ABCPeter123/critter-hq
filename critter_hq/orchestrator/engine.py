@@ -2,12 +2,18 @@
 from __future__ import annotations
 
 import concurrent.futures
+import datetime as dt
 import json
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
+from critter_hq.core.context_guard import (
+    build_continuation_prompt,
+    guard_and_compact_prompt,
+    is_context_overflow,
+)
 from critter_hq.core.models import CREW_BY_ID
 from critter_hq.core.policy import (
     CIRCUIT_BREAKER_LIMIT,
@@ -17,7 +23,7 @@ from critter_hq.core.policy import (
 )
 from critter_hq.kg.indexer import index_office_workspace
 from critter_hq.kg.query import build_context_packet
-from critter_hq.runners.cli_runner import AgentRunner, HeadlessCLIRunner, RunResult
+from critter_hq.runners.cli_runner import AgentRunner, HeadlessCLIRunner, RunResult, get_live_qwen_ctx
 from critter_hq.store.db import CritterStore
 
 
@@ -28,6 +34,7 @@ class OfficeOrchestrator:
         self.store = store
         self.runner: AgentRunner = runner or HeadlessCLIRunner()
         self.log_dir = log_dir or (store.db_path.parent / "logs")
+        self.checkpoint_dir = store.db_path.parent / "checkpoints"
         self._bg_threads: list[threading.Thread] = []
         self._cancel_lock = threading.Lock()
         self._cancel_events: dict[str, list[threading.Event]] = {}
@@ -602,109 +609,188 @@ class OfficeOrchestrator:
                 "Respond concisely with verified facts and exact file paths."
             )
 
+            # Pre-flight Zero-Loss Context Window Guard for local Qwen!
+            live_n_ctx: int | None = None
+            if provider == "qwen":
+                live_n_ctx = get_live_qwen_ctx() if isinstance(self.runner, HeadlessCLIRunner) else 32768
+                self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+                stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+                preflight_path = self.checkpoint_dir / f"{stamp}-{task_id}-preflight.md"
+                guarded = guard_and_compact_prompt(
+                    kg_packet=kg_packet["packet"],
+                    upstream_notes=upstream_notes,
+                    task_prompt=task["prompt"],
+                    mode=task["mode"],
+                    live_n_ctx=live_n_ctx,
+                    checkpoint_file_hint=str(preflight_path),
+                )
+                full_prompt = guarded["prompt"]
+                if guarded["compacted"]:
+                    preflight_path.write_text(guarded["full_untruncated"], encoding="utf-8")
+                    self.store.save_checkpoint(
+                        office_id=office_id,
+                        run_id=run_id,
+                        task_id=task_id,
+                        agent_id=provider,
+                        reason="preflight_compaction",
+                        live_n_ctx=guarded["budget"].live_n_ctx,
+                        estimated_tokens=guarded["original_estimated_tokens"],
+                        file_path=str(preflight_path),
+                        summary=f"Compacted ~{guarded['original_estimated_tokens']} -> ~{guarded['estimated_tokens']} tok (n_ctx={guarded['budget'].live_n_ctx})",
+                    )
+                    self.store.post_message(
+                        office_id=office_id,
+                        run_id=run_id,
+                        sender=creature,
+                        recipient="all",
+                        msg_type="chat",
+                        body=f"💾 Context guard saved full context to SSD checkpoint so nothing gets lost (compacted to ~{guarded['estimated_tokens']} tok).",
+                    )
+
             work_state = "reviewing" if task["deps"] else "coding"
             self.store.set_agent_presence(
                 office_id,
                 presence_id,
                 state=work_state,
-                bubble=f"On it! ({model_name} · ~{kg_packet['est_tokens']} tok)",
+                bubble=f"Working ({model_name} · ~{kg_packet['est_tokens']} tok KG)",
                 active_task_id=task_id,
             )
-            self.store.post_message(
-                office_id=office_id,
-                run_id=run_id,
-                sender=creature,
-                recipient="all",
-                msg_type="chat",
-                subject=task["title"],
-                body=f"On it! Checked the file cabinets ({kg_packet['matched_count']} hits, ~{kg_packet['est_tokens']} tok) — working on this with {model_name} ({eff_name}).",
-            )
 
-            dispatch_id = self.store.record_dispatch_start(
-                task_id=task_id, run_id=run_id, office_id=office_id, agent_id=provider, model=model_name, effort=eff_name
-            )
-            cancel_ev = threading.Event()
-            with self._cancel_lock:
-                self._cancel_events.setdefault(office_id, []).append(cancel_ev)
+            max_continuations = 2 if provider == "qwen" else 0
+            attempt_prompt = full_prompt
+            completed_steps: list[str] = []
+            result: RunResult | None = None
 
-            last_chat_hb = [0.0]
+            for cont_idx in range(max_continuations + 1):
+                dispatch_id = self.store.record_dispatch_start(
+                    task_id=task_id, run_id=run_id, office_id=office_id, agent_id=provider, model=model_name, effort=eff_name
+                )
+                cancel_ev = threading.Event()
+                with self._cancel_lock:
+                    self._cancel_events.setdefault(office_id, []).append(cancel_ev)
 
-            def on_progress(ev: dict[str, Any]) -> None:
-                kind = ev.get("kind", "")
-                summary = str(ev.get("summary") or "")
-                elapsed = ev.get("elapsed_s", 0.0)
-                if kind == "started":
-                    self.store.set_agent_presence(
-                        office_id, presence_id, state=work_state,
-                        bubble=f"Live (PID {ev.get('pid')}) — starting {model_name}...",
-                        active_task_id=task_id, mirror_to_chat=True, run_id=run_id,
-                    )
-                elif kind == "tool":
-                    tname = str(ev.get("tool") or "").lower()
-                    target = str(ev.get("target") or "")
-                    short_tgt = Path(target).name if ("\\" in target or "/" in target) else target[:32]
-                    if any(k in tname for k in ("read", "grep", "glob", "search", "list")):
-                        self.store.set_agent_presence(
-                            office_id, presence_id, state="reading_kg", station="cabinet",
-                            bubble=f"📖 Reading {short_tgt or tname} ({int(elapsed)}s)",
-                            active_task_id=task_id, mirror_to_chat=True, run_id=run_id,
-                        )
-                    else:
+                def on_progress(ev: dict[str, Any]) -> None:
+                    kind = ev.get("kind", "")
+                    summary = str(ev.get("summary") or "")
+                    elapsed = ev.get("elapsed_s", 0.0)
+                    if kind == "started":
                         self.store.set_agent_presence(
                             office_id, presence_id, state=work_state,
-                            bubble=f"🛠️ {tname} {short_tgt} ({int(elapsed)}s)".strip(),
-                            active_task_id=task_id, mirror_to_chat=True, run_id=run_id,
+                            bubble=f"Working (PID {ev.get('pid')})...",
+                            active_task_id=task_id, mirror_to_chat=False, run_id=run_id,
                         )
-                elif kind == "thinking":
-                    self.store.set_agent_presence(
-                        office_id, presence_id, state=work_state,
-                        bubble=f"💭 {summary[:90]}",
-                        active_task_id=task_id, mirror_to_chat=True, run_id=run_id,
-                    )
-                elif kind == "heartbeat":
-                    now_m = time.monotonic()
-                    mirror = (now_m - last_chat_hb[0]) >= 22.0
-                    if mirror:
-                        last_chat_hb[0] = now_m
-                    self.store.set_agent_presence(
-                        office_id, presence_id, state=work_state,
-                        bubble=f"⏳ Working... {int(elapsed)}s elapsed (PID {ev.get('pid')})",
-                        active_task_id=task_id, mirror_to_chat=mirror, run_id=run_id,
-                    )
+                    elif kind == "tool":
+                        tname = str(ev.get("tool") or "").lower()
+                        target = str(ev.get("target") or "")
+                        short_tgt = Path(target).name if ("\\" in target or "/" in target) else target[:32]
+                        completed_steps.append(f"{tname}: {short_tgt}" if short_tgt else tname)
+                        if any(k in tname for k in ("read", "grep", "glob", "search", "list")):
+                            self.store.set_agent_presence(
+                                office_id, presence_id, state="reading_kg", station="cabinet",
+                                bubble=f"📖 Reading {short_tgt or tname} ({int(elapsed)}s)",
+                                active_task_id=task_id, mirror_to_chat=False, run_id=run_id,
+                            )
+                        else:
+                            # Only meaningful mutations (edit/write/shell) announce in Group Chat!
+                            is_big = any(k in tname for k in ("edit", "write", "patch", "shell", "bash"))
+                            self.store.set_agent_presence(
+                                office_id, presence_id, state=work_state,
+                                bubble=f"🛠️ {tname} {short_tgt} ({int(elapsed)}s)".strip(),
+                                active_task_id=task_id, mirror_to_chat=is_big, run_id=run_id,
+                            )
+                    elif kind == "thinking":
+                        self.store.set_agent_presence(
+                            office_id, presence_id, state=work_state,
+                            bubble=f"💭 {summary[:72]}",
+                            active_task_id=task_id, mirror_to_chat=False, run_id=run_id,
+                        )
+                    elif kind == "heartbeat":
+                        self.store.set_agent_presence(
+                            office_id, presence_id, state=work_state,
+                            bubble=f"⏳ Working ({int(elapsed)}s · PID {ev.get('pid')})",
+                            active_task_id=task_id, mirror_to_chat=False, run_id=run_id,
+                        )
 
-            try:
-                exec_kwargs: dict[str, Any] = {
-                    "agent": provider,
-                    "prompt": full_prompt,
-                    "cwd": workspace,
-                    "mode": task["mode"],
-                    "model": model_name,
-                    "effort": eff_name,
-                    "timeout_s": timeout_s,
-                    "allow_high_cost": allow_high_cost,
-                }
-                if isinstance(self.runner, HeadlessCLIRunner):
-                    exec_kwargs.update({
-                        "on_progress": on_progress,
-                        "log_dir": self.log_dir,
-                        "dispatch_id": dispatch_id,
-                        "cancel_event": cancel_ev,
-                    })
-                result: RunResult = self.runner.execute(**exec_kwargs)
-            finally:
-                with self._cancel_lock:
-                    arr = self._cancel_events.get(office_id, [])
-                    if cancel_ev in arr:
-                        arr.remove(cancel_ev)
+                try:
+                    exec_kwargs: dict[str, Any] = {
+                        "agent": provider,
+                        "prompt": attempt_prompt,
+                        "cwd": workspace,
+                        "mode": task["mode"],
+                        "model": model_name,
+                        "effort": eff_name,
+                        "timeout_s": timeout_s,
+                        "allow_high_cost": allow_high_cost,
+                    }
+                    if isinstance(self.runner, HeadlessCLIRunner):
+                        exec_kwargs.update({
+                            "on_progress": on_progress,
+                            "log_dir": self.log_dir,
+                            "dispatch_id": dispatch_id,
+                            "cancel_event": cancel_ev,
+                        })
+                    result = self.runner.execute(**exec_kwargs)
+                finally:
+                    with self._cancel_lock:
+                        arr = self._cancel_events.get(office_id, [])
+                        if cancel_ev in arr:
+                            arr.remove(cancel_ev)
 
-            self.store.record_dispatch_end(
-                dispatch_id=dispatch_id,
-                status="succeeded" if result.ok else "failed",
-                duration_s=result.duration_s,
-                output_text=result.output,
-                error_text=result.stderr_tail,
-                log_path=result.log_path,
-            )
+                self.store.record_dispatch_end(
+                    dispatch_id=dispatch_id,
+                    status="succeeded" if result.ok else "failed",
+                    duration_s=result.duration_s,
+                    output_text=result.output,
+                    error_text=result.stderr_tail,
+                    log_path=result.log_path,
+                )
+
+                # Runtime Context-Overflow Auto-Checkpoint & Clean Continuation!
+                if not result.ok and provider == "qwen" and is_context_overflow(result.output, result.stderr_tail) and cont_idx < max_continuations:
+                    self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+                    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+                    chk_file = self.checkpoint_dir / f"{stamp}-{task_id}-cont{cont_idx + 1}.json"
+                    chk_payload = {
+                        "task_id": task_id,
+                        "run_id": run_id,
+                        "continuation": cont_idx + 1,
+                        "live_n_ctx": live_n_ctx or 0,
+                        "completed_steps": completed_steps,
+                        "partial_output": result.output,
+                        "stderr": result.stderr_tail,
+                        "log_path": result.log_path,
+                    }
+                    chk_file.write_text(json.dumps(chk_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+                    self.store.save_checkpoint(
+                        office_id=office_id,
+                        run_id=run_id,
+                        task_id=task_id,
+                        agent_id=provider,
+                        reason="runtime_overflow_continuation",
+                        live_n_ctx=live_n_ctx or 0,
+                        estimated_tokens=result.input_tokens or 0,
+                        file_path=str(chk_file),
+                        summary=f"Saved checkpoint after {len(completed_steps)} step(s); resuming cleanly (#{cont_idx + 1}).",
+                    )
+                    self.store.post_message(
+                        office_id=office_id,
+                        run_id=run_id,
+                        sender=creature,
+                        recipient="all",
+                        msg_type="chat",
+                        body=f"💾 Context limit approached — saved full progress checkpoint to SSD and resuming seamlessly in a fresh context (#{cont_idx + 1})!",
+                    )
+                    attempt_prompt = build_continuation_prompt(
+                        original_task=task["prompt"],
+                        checkpoint_path=str(chk_file),
+                        partial_output=result.output,
+                        completed_steps=completed_steps,
+                        continuation_index=cont_idx + 1,
+                    )
+                    continue
+                break
+
+            assert result is not None
 
             if result.ok:
                 self.store.update_task(task_id, status="completed", result_summary=result.output)

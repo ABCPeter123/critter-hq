@@ -493,10 +493,15 @@
       const fresh = await r.json();
       if (fresh.ok) renderPanels(fresh);
     };
-    ["presence", "worker_spawned", "worker_despawned", "message", "task_created", "task_updated", "milestone", "kg_indexed", "run_updated", "orchestrator_mode", "settings_updated"].forEach((ev) => {
+    ["presence", "worker_spawned", "worker_despawned", "message", "messages_cleared", "checkpoint_saved", "task_created", "task_updated", "milestone", "kg_indexed", "run_updated", "orchestrator_mode", "settings_updated"].forEach((ev) => {
       sse.addEventListener(ev, refresh);
     });
   }
+
+  document.getElementById("btnClearChat").addEventListener("click", async () => {
+    if (!currentOfficeId) return;
+    await fetch(`/api/offices/${currentOfficeId}/clear-chat`, { method: "POST" });
+  });
 
   officeSelect.addEventListener("change", () => selectOffice(officeSelect.value));
   document.getElementById("btnReindex").addEventListener("click", async () => {

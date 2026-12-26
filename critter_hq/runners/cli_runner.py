@@ -293,6 +293,22 @@ def check_qwen_server(base_url: str = DEFAULT_QWEN_BASE_URL) -> dict[str, Any]:
         return {"reachable": False, "error": str(exc)}
 
 
+def get_live_qwen_ctx(base_url: str = DEFAULT_QWEN_BASE_URL) -> int | None:
+    """Query llama-server /slots for the real live n_ctx (never assumes 32k blindly)."""
+    root = base_url.rstrip("/")
+    if root.endswith("/v1"):
+        root = root[:-3]
+    req = urllib.request.Request(f"{root}/slots", headers={"Authorization": f"Bearer {resolve_qwen_api_key()}"})
+    try:
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            slot = data[0] if isinstance(data, list) and data else (data if isinstance(data, dict) else {})
+            val = int(slot.get("n_ctx") or 0)
+            return val if val >= 4096 else None
+    except Exception:
+        return None
+
+
 def doctor_status() -> dict[str, Any]:
     clis: dict[str, Any] = {}
     for agent in ("qwen", "codex", "gemini"):

@@ -58,10 +58,11 @@ window.CritterMonitorView = (() => {
     const meta = document.getElementById("qwenCtxMeta");
     const modelMeta = document.getElementById("qwenModelMeta");
     if (qwen.reachable) {
+      const safeLimit = Math.floor((qwen.n_ctx || 0) * 0.78);
       pill.textContent = qwen.is_processing ? "🔥 Generating..." : "🟢 Online · Idle";
       bar.style.width = `${Math.min(100, qwen.context_percent || 0)}%`;
-      meta.textContent = `${(qwen.prompt_tokens || 0).toLocaleString()} / ${(qwen.n_ctx || 0).toLocaleString()} tokens (${qwen.context_percent || 0}%)`;
-      modelMeta.textContent = `Model: ${qwen.model_file || qwen.model_alias} (${qwen.quant || "local"}) · ${qwen.total_slots || 1} slot on 127.0.0.1:8081`;
+      meta.textContent = `${(qwen.prompt_tokens || 0).toLocaleString()} / ${(qwen.n_ctx || 0).toLocaleString()} tokens (${qwen.context_percent || 0}%) · Safe Guard: ${safeLimit.toLocaleString()} tok (78%)`;
+      modelMeta.textContent = `Model: ${qwen.model_file || qwen.model_alias} (${qwen.quant || "local"}) · Auto-checkpoints to SSD before overflow`;
     } else {
       pill.textContent = "⚪ Offline";
       bar.style.width = "0%";
