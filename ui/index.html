@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CritterHQ — Cozy Agent Offices</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-badge">🦉</span>
+      <div>
+        <h1>CritterHQ</h1>
+        <p class="subtitle">City of Little Offices · SSD Knowledge Graph</p>
+      </div>
+    </div>
+
+    <div class="city-bar">
+      <label class="city-label" for="officeSelect">Office:</label>
+      <select id="officeSelect"></select>
+      <button id="btnAddOffice" class="btn btn-soft" title="Add another project office">+ New Office</button>
+      <button id="btnReindex" class="btn btn-soft" title="Refresh SSD AST Knowledge Graph">↻ Sync KG</button>
+      <button id="btnDoctor" class="btn btn-soft" title="Check local Qwen, Codex, and Gemini CLIs">🩺 Doctor</button>
+    </div>
+
+    <div class="stats-pill" id="kgStatsPill">KG: 0 files · 0 symbols</div>
+  </header>
+
+  <main class="layout">
+    <!-- Left: Cozy Animated Critter Office Stage -->
+    <section class="stage-card">
+      <div class="stage-header">
+        <div class="office-title-wrap">
+          <h2 id="officeName">Loading office...</h2>
+          <span class="path-chip" id="officePath"></span>
+        </div>
+        <div class="legend">
+          <span class="dot dot-sleep"></span>Sleeping
+          <span class="dot dot-kg"></span>KG Cabinet
+          <span class="dot dot-work"></span>Working
+          <span class="dot dot-chat"></span>Groupchat
+        </div>
+      </div>
+
+      <div class="canvas-wrap">
+        <canvas id="officeCanvas" width="920" height="520" aria-label="Animated Critter Office"></canvas>
+        <div class="stage-hint">Tip: Click the <b>File Cabinets</b> (KG), <b>Whiteboard</b> (Tasks &amp; Milestones), or <b>Lounge</b> (Groupchat)</div>
+      </div>
+
+      <!-- Boss Prompt Bar -->
+      <form id="bossForm" class="boss-bar">
+        <div class="boss-controls">
+          <select id="strategySelect" title="Who Pip should wake up">
+            <option value="auto">🦉 Auto (Pip chooses)</option>
+            <option value="qwen-only">🐹 Mochi only (Local Free Qwen)</option>
+            <option value="qwen-then-gemini">🐹→🐰 Mochi + Nova Review (Low)</option>
+            <option value="qwen-then-codex">🐹→🦊 Mochi + Bolt Review (Low)</option>
+            <option value="gemini-only">🐰 Nova only (Gemini Low)</option>
+            <option value="parallel-team">⚡ Parallel Team (Mochi + Nova)</option>
+          </select>
+          <select id="modeSelect" title="File permission mode">
+            <option value="read-only">🔒 Read-only</option>
+            <option value="edit">✏️ Edit (with leases)</option>
+          </select>
+        </div>
+        <input id="promptInput" type="text" placeholder="Tell Pip (Boss Desk) what the office should work on..." autocomplete="off" />
+        <button type="submit" class="btn btn-primary" id="btnSend">Send to Pip ↵</button>
+      </form>
+    </section>
+
+    <!-- Right: Live Inspector Tabs (Groupchat / KG Cabinets / Whiteboard) -->
+    <aside class="inspector-card">
+      <nav class="tabs" role="tablist">
+        <button class="tab active" data-tab="chat">💬 Groupchat</button>
+        <button class="tab" data-tab="kg">🗄️ KG Cabinet</button>
+        <button class="tab" data-tab="board">📋 Whiteboard</button>
+      </nav>
+
+      <!-- Tab 1: Groupchat -->
+      <div class="tab-panel active" id="panel-chat">
+        <div class="crew-strip" id="crewStrip"></div>
+        <div class="feed" id="chatFeed"></div>
+      </div>
+
+      <!-- Tab 2: Knowledge Graph Cabinet -->
+      <div class="tab-panel" id="panel-kg">
+        <form id="kgSearchForm" class="inline-form">
+          <input id="kgSearchInput" type="text" placeholder="Search symbols, functions, files..." />
+          <button class="btn btn-soft" type="submit">Query</button>
+        </form>
+        <div id="kgPacketBox" class="packet-box hidden"></div>
+        <div class="section-label">Top Indexed Files (SQLite WAL on SSD)</div>
+        <div class="list-scroll" id="kgFileList"></div>
+      </div>
+
+      <!-- Tab 3: Whiteboard (Tasks, Leases & Milestones) -->
+      <div class="tab-panel" id="panel-board">
+        <div class="section-label">Active File Leases (Conflict Prevention)</div>
+        <div id="leaseList" class="chip-list"></div>
+
+        <div class="section-label">Task DAG</div>
+        <div class="list-scroll small-list" id="taskList"></div>
+
+        <div class="section-label">Milestones &amp; Future Directions</div>
+        <form id="milestoneForm" class="inline-form">
+          <input id="milestoneInput" type="text" placeholder="Add milestone or future direction..." />
+          <button class="btn btn-soft" type="submit">+ Add</button>
+        </form>
+        <div class="list-scroll small-list" id="milestoneList"></div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- Lightweight Add Office Dialog -->
+  <dialog id="addOfficeDialog" class="modal">
+    <form method="dialog" id="addOfficeForm">
+      <h3>🏢 Open a New Office in CritterHQ</h3>
+      <label>Office Name <input id="newOfficeName" required placeholder="e.g. Trading Sim" /></label>
+      <label>Project Folder Path <input id="newOfficePath" required placeholder="e.g. E:\workspace\my-project" /></label>
+      <label>District <input id="newOfficeDistrict" value="engineering" placeholder="engineering / research / life" /></label>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-soft" id="btnCancelOffice">Cancel</button>
+        <button type="submit" class="btn btn-primary">Create &amp; Index KG</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/app.js"></script>
+</body>
+</html>

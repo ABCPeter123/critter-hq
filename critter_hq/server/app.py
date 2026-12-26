@@ -1,0 +1,309 @@
+"""Stdlib ThreadingHTTPServer + SSE live event stream for CritterHQ."""
+from __future__ import annotations
+
+import argparse
+import json
+import mimetypes
+import time
+import urllib.parse
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from critter_hq import __version__
+from critter_hq.core.models import DEFAULT_CREW
+from critter_hq.kg.query import build_context_packet, get_blast_radius, get_graph_overview, search_symbols
+from critter_hq.orchestrator.engine import OfficeOrchestrator
+from critter_hq.runners.cli_runner import AgentRunner, doctor_status
+from critter_hq.store.db import CritterStore
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+UI_DIR = REPO_ROOT / "ui"
+
+
+class CritterApp:
+    """Application container holding the SQLite store and Pip orchestrator."""
+
+    def __init__(self, db_path: Path | str, runner: AgentRunner | None = None, ui_dir: Path | None = None) -> None:
+        self.store = CritterStore(db_path)
+        self.orchestrator = OfficeOrchestrator(self.store, runner=runner)
+        self.ui_dir = ui_dir or UI_DIR
+
+    def close(self) -> None:
+        self.store.close()
+
+
+def _make_handler(app: CritterApp):
+    class CritterHTTPHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return  # Keep terminal clean and low-overhead
+
+        def _send_json(self, status: int, payload: Any) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_file(self, file_path: Path) -> None:
+            if not file_path.is_file():
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
+                return
+            content = file_path.read_bytes()
+            ctype, _ = mimetypes.guess_type(str(file_path))
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", f"{ctype or 'application/octet-stream'}; charset=utf-8")
+            self.send_header("Content-Length", str(len(content)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(content)
+
+        def _read_json_body(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length <= 0:
+                return {}
+            raw = self.rfile.read(min(length, 1024 * 1024))
+            return json.loads(raw.decode("utf-8"))
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            # Static UI routes
+            if path in ("/", "/index.html"):
+                self._send_file(app.ui_dir / "index.html")
+                return
+            if path in ("/styles.css", "/app.js"):
+                self._send_file(app.ui_dir / path.lstrip("/"))
+                return
+
+            # API routes
+            if path == "/api/health":
+                self._send_json(HTTPStatus.OK, {"ok": True, "version": __version__, "offices": len(app.store.list_offices())})
+                return
+            if path == "/api/doctor":
+                self._send_json(HTTPStatus.OK, doctor_status())
+                return
+            if path == "/api/city":
+                offices = app.store.list_offices()
+                districts = sorted({o["district"] for o in offices} | {"engineering"})
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "city_name": "CritterHQ",
+                        "districts": districts,
+                        "offices": offices,
+                        "crew": [c.to_dict() for c in DEFAULT_CREW],
+                    },
+                )
+                return
+
+            parts = [p for p in path.split("/") if p]
+            if len(parts) >= 4 and parts[0] == "api" and parts[1] == "offices":
+                office_id = parts[2]
+                office = app.store.get_office(office_id)
+                if not office:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown office: {office_id}"})
+                    return
+
+                sub = "/".join(parts[3:])
+                if sub == "state":
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "office": office,
+                            "presence": app.store.get_office_presence(office_id),
+                            "tasks": app.store.list_tasks(office_id, limit=30),
+                            "messages": app.store.list_messages(office_id, limit=50),
+                            "milestones": app.store.list_milestones(office_id, limit=30),
+                            "leases": app.store.list_leases(office_id),
+                            "kg": get_graph_overview(app.store, office_id, limit=35),
+                            "latest_seq": app.store.latest_event_seq(office_id),
+                        },
+                    )
+                    return
+
+                if sub == "kg/search":
+                    q = (qs.get("q") or [""])[0]
+                    hits = search_symbols(app.store, office_id, q, limit=15)
+                    packet = build_context_packet(app.store, office_id, q, max_chars=2200)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "hits": hits, "context_packet": packet})
+                    return
+
+                if sub == "kg/blast":
+                    rel = (qs.get("path") or [""])[0]
+                    deps = get_blast_radius(app.store, office_id, rel, max_depth=3)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "path": rel, "dependents": deps})
+                    return
+
+                if sub == "events":
+                    since = int((qs.get("since") or ["0"])[0] or "0")
+                    once = (qs.get("once") or ["0"])[0] == "1"
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close" if once else "keep-alive")
+                    if once:
+                        self.close_connection = True
+                    self.end_headers()
+                    cursor = since
+                    try:
+                        deadline = time.monotonic() + (1.0 if once else 3600.0)
+                        while time.monotonic() < deadline:
+                            events = app.store.list_events_since(office_id, after_seq=cursor, limit=50)
+                            if events:
+                                for ev in events:
+                                    cursor = ev["seq"]
+                                    chunk = f"id: {ev['seq']}\nevent: {ev['event_type']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                                    self.wfile.write(chunk.encode("utf-8"))
+                                self.wfile.flush()
+                            else:
+                                self.wfile.write(b": ping\n\n")
+                                self.wfile.flush()
+                            if once:
+                                break
+                            time.sleep(0.35)
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Route not found: {path}"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            try:
+                body = self._read_json_body()
+            except json.JSONDecodeError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid JSON: {exc}"})
+                return
+
+            if path == "/api/offices":
+                name = str(body.get("name") or "").strip()
+                ws = str(body.get("workspace_path") or "").strip()
+                if not name or not ws:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "name and workspace_path are required."})
+                    return
+                if not Path(ws).is_dir():
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Directory not found: {ws}"})
+                    return
+                office = app.store.register_office(
+                    name,
+                    ws,
+                    district=str(body.get("district") or "engineering"),
+                    description=str(body.get("description") or ""),
+                )
+                kg_stats = app.orchestrator.ensure_indexed(office["office_id"])
+                self._send_json(HTTPStatus.CREATED, {"ok": True, "office": office, "kg": kg_stats})
+                return
+
+            parts = [p for p in path.split("/") if p]
+            if len(parts) == 4 and parts[0] == "api" and parts[1] == "offices":
+                office_id = parts[2]
+                action = parts[3]
+                if not app.store.get_office(office_id):
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown office: {office_id}"})
+                    return
+
+                if action == "index":
+                    stats = app.orchestrator.ensure_indexed(office_id)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "kg": stats})
+                    return
+
+                if action == "milestones":
+                    title = str(body.get("title") or "").strip()
+                    if not title:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "title is required."})
+                        return
+                    ms = app.store.add_milestone(
+                        office_id,
+                        title,
+                        kind=str(body.get("kind") or "future"),
+                        status=str(body.get("status") or "planned"),
+                        details=str(body.get("details") or ""),
+                    )
+                    self._send_json(HTTPStatus.CREATED, {"ok": True, "milestone": ms})
+                    return
+
+                if action == "prompt":
+                    objective = str(body.get("objective") or "").strip()
+                    if not objective:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "objective is required."})
+                        return
+                    try:
+                        res = app.orchestrator.submit_prompt_async(
+                            office_id=office_id,
+                            objective=objective,
+                            strategy=str(body.get("strategy") or "auto"),
+                            mode=str(body.get("mode") or "read-only"),
+                            effort=str(body.get("effort") or "low"),
+                            allow_high_cost=bool(body.get("allow_high_cost", False)),
+                            timeout_s=int(body.get("timeout_s") or 180),
+                        )
+                    except ValueError as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                        return
+                    self._send_json(HTTPStatus.ACCEPTED, {"ok": True, **res})
+                    return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Route not found: {path}"})
+
+    return CritterHTTPHandler
+
+
+def create_server(host: str, port: int, app: CritterApp) -> ThreadingHTTPServer:
+    return ThreadingHTTPServer((host, port), _make_handler(app))
+
+
+def seed_default_offices(app: CritterApp) -> None:
+    """Register CritterHQ itself and jarvis-freefall (if present) on first boot."""
+    if app.store.list_offices():
+        return
+    default_projects = [
+        ("CritterHQ", REPO_ROOT, "The cozy multi-agent office platform & Knowledge Graph"),
+        ("JARVIS + Freefall", Path(r"E:\workspace\jarvis-freefall"), "Voice assistant & Freefall integration workspace"),
+    ]
+    for name, path, desc in default_projects:
+        if path.is_dir():
+            off = app.store.register_office(name, path, district="engineering", description=desc)
+            app.orchestrator.ensure_indexed(off["office_id"])
+            app.store.add_milestone(
+                off["office_id"],
+                "Expand single offices into full Agent City districts",
+                kind="future",
+                status="planned",
+                details="City map supporting Engineering, Research, Personal, and 24/7 JARVIS Manager.",
+            )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run CritterHQ cozy visual agent office server")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=7860)
+    parser.add_argument("--db", default=str(REPO_ROOT / ".data" / "critter_hq.db"))
+    args = parser.parse_args(argv)
+
+    app = CritterApp(args.db)
+    seed_default_offices(app)
+    httpd = create_server(args.host, args.port, app)
+    print(f"CritterHQ Office running at http://{args.host}:{args.port} (DB: {args.db})", flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+        app.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,673 @@
+"""SSD-optimized SQLite WAL store for City, Offices, Knowledge Graph, Task DAG, Leases, and Mailbox."""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import sqlite3
+import threading
+import uuid
+from pathlib import Path
+from typing import Any
+
+from critter_hq.core.models import CREW_BY_ID, DEFAULT_CREW
+from critter_hq.core.policy import station_for_state
+
+SCHEMA_SQL = """
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA temp_store = MEMORY;
+PRAGMA foreign_keys = ON;
+PRAGMA cache_size = -16000;
+
+CREATE TABLE IF NOT EXISTS offices (
+    office_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    workspace_path TEXT NOT NULL UNIQUE,
+    district TEXT NOT NULL DEFAULT 'engineering',
+    building_type TEXT NOT NULL DEFAULT 'office',
+    description TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_presence (
+    office_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'sleeping',
+    station TEXT NOT NULL DEFAULT 'nap_zone',
+    bubble TEXT NOT NULL DEFAULT 'Zzz...',
+    active_task_id TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (office_id, agent_id),
+    FOREIGN KEY (office_id) REFERENCES offices(office_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY,
+    office_id TEXT NOT NULL,
+    objective TEXT NOT NULL,
+    strategy TEXT NOT NULL DEFAULT 'auto',
+    status TEXT NOT NULL DEFAULT 'running',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (office_id) REFERENCES offices(office_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+    task_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    office_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    assigned_agent TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'read-only',
+    status TEXT NOT NULL DEFAULT 'pending',
+    deps_json TEXT NOT NULL DEFAULT '[]',
+    lease_paths_json TEXT NOT NULL DEFAULT '[]',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    result_summary TEXT NOT NULL DEFAULT '',
+    error_message TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE,
+    FOREIGN KEY (office_id) REFERENCES offices(office_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS dispatches (
+    dispatch_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    office_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    effort TEXT NOT NULL DEFAULT 'low',
+    status TEXT NOT NULL DEFAULT 'running',
+    duration_s REAL NOT NULL DEFAULT 0.0,
+    output_text TEXT NOT NULL DEFAULT '',
+    error_text TEXT NOT NULL DEFAULT '',
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    FOREIGN KEY (task_id) REFERENCES tasks(task_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS file_leases (
+    office_id TEXT NOT NULL,
+    path_key TEXT NOT NULL,
+    holder_task_id TEXT NOT NULL,
+    holder_agent TEXT NOT NULL,
+    acquired_at TEXT NOT NULL,
+    PRIMARY KEY (office_id, path_key),
+    FOREIGN KEY (office_id) REFERENCES offices(office_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    message_id TEXT PRIMARY KEY,
+    office_id TEXT NOT NULL,
+    run_id TEXT,
+    msg_type TEXT NOT NULL DEFAULT 'chat',
+    sender TEXT NOT NULL,
+    recipient TEXT NOT NULL DEFAULT 'all',
+    subject TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (office_id) REFERENCES offices(office_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS milestones (
+    milestone_id TEXT PRIMARY KEY,
+    office_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'milestone',
+    status TEXT NOT NULL DEFAULT 'planned',
+    details TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (office_id) REFERENCES offices(office_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS activity_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    office_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    agent_id TEXT,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_events_office_seq ON activity_events(office_id, seq);
+CREATE INDEX IF NOT EXISTS idx_tasks_run_status ON tasks(run_id, status);
+CREATE INDEX IF NOT EXISTS idx_messages_office_time ON messages(office_id, created_at);
+
+-- Knowledge Graph tables (SSD-first AST + FTS5)
+CREATE TABLE IF NOT EXISTS kg_files (
+    office_id TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    language TEXT NOT NULL,
+    line_count INTEGER NOT NULL DEFAULT 0,
+    summary TEXT NOT NULL DEFAULT '',
+    indexed_at TEXT NOT NULL,
+    PRIMARY KEY (office_id, rel_path),
+    FOREIGN KEY (office_id) REFERENCES offices(office_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS kg_symbols (
+    symbol_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    office_id TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    name TEXT NOT NULL,
+    qualname TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    start_line INTEGER NOT NULL,
+    end_line INTEGER NOT NULL,
+    signature TEXT NOT NULL DEFAULT '',
+    docstring TEXT NOT NULL DEFAULT '',
+    FOREIGN KEY (office_id, rel_path) REFERENCES kg_files(office_id, rel_path) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS kg_edges (
+    edge_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    office_id TEXT NOT NULL,
+    source_path TEXT NOT NULL,
+    source_symbol TEXT NOT NULL DEFAULT '',
+    target_name TEXT NOT NULL,
+    target_path TEXT NOT NULL DEFAULT '',
+    edge_kind TEXT NOT NULL,
+    FOREIGN KEY (office_id, source_path) REFERENCES kg_files(office_id, rel_path) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_kg_symbols_office_name ON kg_symbols(office_id, name);
+CREATE INDEX IF NOT EXISTS idx_kg_symbols_office_path ON kg_symbols(office_id, rel_path);
+CREATE INDEX IF NOT EXISTS idx_kg_edges_office_src ON kg_edges(office_id, source_path);
+CREATE INDEX IF NOT EXISTS idx_kg_edges_office_tgt ON kg_edges(office_id, target_name);
+CREATE INDEX IF NOT EXISTS idx_kg_edges_office_tpath ON kg_edges(office_id, target_path);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS kg_fts USING fts5(
+    office_id UNINDEXED,
+    rel_path,
+    symbol_name,
+    qualname,
+    kind,
+    signature,
+    docstring,
+    tokenize='porter unicode61'
+);
+"""
+
+
+def utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def new_id(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:10]}"
+
+
+class CritterStore:
+    """Thread-safe SQLite WAL store for CritterHQ state and Knowledge Graph."""
+
+    def __init__(self, db_path: Path | str) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.executescript(SCHEMA_SQL)
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    @property
+    def lock(self) -> threading.RLock:
+        return self._lock
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        return self._conn
+
+    # --- City & Offices ---
+
+    def register_office(
+        self,
+        name: str,
+        workspace_path: str | Path,
+        *,
+        district: str = "engineering",
+        building_type: str = "office",
+        description: str = "",
+    ) -> dict[str, Any]:
+        resolved = str(Path(workspace_path).resolve())
+        now = utc_now()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM offices WHERE workspace_path = ?", (resolved,)
+            ).fetchone()
+            if row:
+                office_id = row["office_id"]
+                self._conn.execute(
+                    "UPDATE offices SET name = ?, district = ?, building_type = ?, description = ? WHERE office_id = ?",
+                    (name, district, building_type, description or row["description"], office_id),
+                )
+            else:
+                office_id = new_id("off")
+                self._conn.execute(
+                    """
+                    INSERT INTO offices(office_id, name, workspace_path, district, building_type, description, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (office_id, name, resolved, district, building_type, description, now),
+                )
+            for member in DEFAULT_CREW:
+                default_station = "boss_desk" if member.is_orchestrator else "nap_zone"
+                default_bubble = "Ready for orders!" if member.is_orchestrator else "Zzz..."
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO agent_presence(office_id, agent_id, state, station, bubble, active_task_id, updated_at)
+                    VALUES (?, ?, 'sleeping', ?, ?, NULL, ?)
+                    """,
+                    (office_id, member.agent_id, default_station, default_bubble, now),
+                )
+            self._conn.commit()
+            return self.get_office(office_id)  # type: ignore[return-value]
+
+    def list_offices(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM offices ORDER BY created_at ASC").fetchall()
+            result: list[dict[str, Any]] = []
+            for row in rows:
+                item = dict(row)
+                oid = item["office_id"]
+                item["active_agents"] = self._conn.execute(
+                    "SELECT COUNT(*) FROM agent_presence WHERE office_id = ? AND state != 'sleeping'",
+                    (oid,),
+                ).fetchone()[0]
+                item["kg_files"] = self._conn.execute(
+                    "SELECT COUNT(*) FROM kg_files WHERE office_id = ?", (oid,)
+                ).fetchone()[0]
+                item["kg_symbols"] = self._conn.execute(
+                    "SELECT COUNT(*) FROM kg_symbols WHERE office_id = ?", (oid,)
+                ).fetchone()[0]
+                result.append(item)
+            return result
+
+    def get_office(self, office_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM offices WHERE office_id = ?", (office_id,)).fetchone()
+            return dict(row) if row else None
+
+    # --- Agent Presence & Live Events ---
+
+    def set_agent_presence(
+        self,
+        office_id: str,
+        agent_id: str,
+        *,
+        state: str,
+        bubble: str,
+        station: str | None = None,
+        active_task_id: str | None = None,
+    ) -> dict[str, Any]:
+        target_station = station or station_for_state(agent_id, state)
+        now = utc_now()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO agent_presence(office_id, agent_id, state, station, bubble, active_task_id, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(office_id, agent_id) DO UPDATE SET
+                    state = excluded.state,
+                    station = excluded.station,
+                    bubble = excluded.bubble,
+                    active_task_id = excluded.active_task_id,
+                    updated_at = excluded.updated_at
+                """,
+                (office_id, agent_id, state, target_station, bubble[:160], active_task_id, now),
+            )
+            payload = {
+                "agent_id": agent_id,
+                "state": state,
+                "station": target_station,
+                "bubble": bubble[:160],
+                "active_task_id": active_task_id,
+            }
+            self._append_event_unlocked(office_id, "presence", agent_id, payload, now)
+            self._conn.commit()
+            return payload
+
+    def get_office_presence(self, office_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM agent_presence WHERE office_id = ? ORDER BY agent_id ASC",
+                (office_id,),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for row in rows:
+                d = dict(row)
+                prof = CREW_BY_ID.get(d["agent_id"])
+                if prof:
+                    d["profile"] = prof.to_dict()
+                out.append(d)
+            return out
+
+    def append_event(self, office_id: str, event_type: str, agent_id: str | None, payload: dict[str, Any]) -> int:
+        now = utc_now()
+        with self._lock:
+            seq = self._append_event_unlocked(office_id, event_type, agent_id, payload, now)
+            self._conn.commit()
+            return seq
+
+    def _append_event_unlocked(
+        self, office_id: str, event_type: str, agent_id: str | None, payload: dict[str, Any], now: str
+    ) -> int:
+        cur = self._conn.execute(
+            """
+            INSERT INTO activity_events(office_id, event_type, agent_id, payload_json, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (office_id, event_type, agent_id, json.dumps(payload, ensure_ascii=False), now),
+        )
+        return int(cur.lastrowid or 0)
+
+    def list_events_since(self, office_id: str, after_seq: int = 0, limit: int = 100) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT seq, office_id, event_type, agent_id, payload_json, created_at
+                FROM activity_events
+                WHERE office_id = ? AND seq > ?
+                ORDER BY seq ASC
+                LIMIT ?
+                """,
+                (office_id, after_seq, limit),
+            ).fetchall()
+            return [
+                {
+                    "seq": r["seq"],
+                    "office_id": r["office_id"],
+                    "event_type": r["event_type"],
+                    "agent_id": r["agent_id"],
+                    "payload": json.loads(r["payload_json"]),
+                    "created_at": r["created_at"],
+                }
+                for r in rows
+            ]
+
+    def latest_event_seq(self, office_id: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM activity_events WHERE office_id = ?", (office_id,)
+            ).fetchone()
+            return int(row[0]) if row else 0
+
+    # --- Runs, Tasks, Dispatches ---
+
+    def create_run(self, office_id: str, objective: str, strategy: str = "auto") -> dict[str, Any]:
+        run_id = new_id("run")
+        now = utc_now()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO runs(run_id, office_id, objective, strategy, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'running', ?, ?)",
+                (run_id, office_id, objective, strategy, now, now),
+            )
+            self._append_event_unlocked(office_id, "run_created", "orchestrator", {"run_id": run_id, "objective": objective}, now)
+            self._conn.commit()
+            return {"run_id": run_id, "office_id": office_id, "objective": objective, "strategy": strategy, "status": "running", "created_at": now}
+
+    def update_run_status(self, run_id: str, office_id: str, status: str) -> None:
+        now = utc_now()
+        with self._lock:
+            self._conn.execute("UPDATE runs SET status = ?, updated_at = ? WHERE run_id = ?", (status, now, run_id))
+            self._append_event_unlocked(office_id, "run_updated", "orchestrator", {"run_id": run_id, "status": status}, now)
+            self._conn.commit()
+
+    def create_task(
+        self,
+        *,
+        run_id: str,
+        office_id: str,
+        title: str,
+        prompt: str,
+        assigned_agent: str,
+        mode: str = "read-only",
+        deps: list[str] | None = None,
+        lease_paths: list[str] | None = None,
+    ) -> dict[str, Any]:
+        task_id = new_id("task")
+        now = utc_now()
+        dep_list = list(deps or [])
+        lease_list = list(lease_paths or [])
+        status = "ready" if not dep_list else "pending"
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO tasks(task_id, run_id, office_id, title, prompt, assigned_agent, mode, status, deps_json, lease_paths_json, attempts, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                """,
+                (task_id, run_id, office_id, title, prompt, assigned_agent, mode, status, json.dumps(dep_list), json.dumps(lease_list), now, now),
+            )
+            self._append_event_unlocked(
+                office_id, "task_created", assigned_agent, {"task_id": task_id, "run_id": run_id, "title": title, "status": status}, now
+            )
+            self._conn.commit()
+            return self.get_task(task_id)  # type: ignore[return-value]
+
+    def get_task(self, task_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            return self._decode_task(row) if row else None
+
+    def list_tasks(self, office_id: str, run_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            if run_id:
+                rows = self._conn.execute(
+                    "SELECT * FROM tasks WHERE office_id = ? AND run_id = ? ORDER BY created_at ASC LIMIT ?",
+                    (office_id, run_id, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM tasks WHERE office_id = ? ORDER BY created_at DESC LIMIT ?",
+                    (office_id, limit),
+                ).fetchall()
+            return [self._decode_task(r) for r in rows]
+
+    def _decode_task(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["deps"] = json.loads(d.pop("deps_json"))
+        d["lease_paths"] = json.loads(d.pop("lease_paths_json"))
+        return d
+
+    def update_task(
+        self,
+        task_id: str,
+        *,
+        status: str | None = None,
+        increment_attempts: bool = False,
+        result_summary: str | None = None,
+        error_message: str | None = None,
+    ) -> dict[str, Any]:
+        now = utc_now()
+        with self._lock:
+            existing = self.get_task(task_id)
+            if not existing:
+                raise KeyError(f"Unknown task_id: {task_id}")
+            new_status = status or existing["status"]
+            new_attempts = existing["attempts"] + (1 if increment_attempts else 0)
+            new_result = result_summary if result_summary is not None else existing["result_summary"]
+            new_error = error_message if error_message is not None else existing["error_message"]
+            self._conn.execute(
+                """
+                UPDATE tasks SET status = ?, attempts = ?, result_summary = ?, error_message = ?, updated_at = ?
+                WHERE task_id = ?
+                """,
+                (new_status, new_attempts, new_result, new_error, now, task_id),
+            )
+            self._append_event_unlocked(
+                existing["office_id"],
+                "task_updated",
+                existing["assigned_agent"],
+                {"task_id": task_id, "status": new_status, "attempts": new_attempts},
+                now,
+            )
+            self._conn.commit()
+            return self.get_task(task_id)  # type: ignore[return-value]
+
+    def record_dispatch_start(
+        self, *, task_id: str, run_id: str, office_id: str, agent_id: str, model: str, effort: str
+    ) -> str:
+        dispatch_id = new_id("dsp")
+        now = utc_now()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO dispatches(dispatch_id, task_id, run_id, office_id, agent_id, model, effort, status, started_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?)
+                """,
+                (dispatch_id, task_id, run_id, office_id, agent_id, model, effort, now),
+            )
+            self._conn.commit()
+            return dispatch_id
+
+    def record_dispatch_end(
+        self, *, dispatch_id: str, status: str, duration_s: float, output_text: str, error_text: str = ""
+    ) -> None:
+        now = utc_now()
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE dispatches
+                SET status = ?, duration_s = ?, output_text = ?, error_text = ?, finished_at = ?
+                WHERE dispatch_id = ?
+                """,
+                (status, duration_s, output_text, error_text, now, dispatch_id),
+            )
+            self._conn.commit()
+
+    # --- Conflict-Prevention File Leases ---
+
+    def acquire_leases(self, office_id: str, task_id: str, agent_id: str, paths: list[str]) -> tuple[bool, list[str]]:
+        """Atomically acquire path leases so two agents never edit the same file at once."""
+        norm_paths = sorted({p.replace("\\", "/").strip().lower() for p in paths if p.strip()})
+        if not norm_paths:
+            return True, []
+        now = utc_now()
+        with self._lock:
+            conflicts: list[str] = []
+            for path_key in norm_paths:
+                row = self._conn.execute(
+                    "SELECT holder_task_id, holder_agent FROM file_leases WHERE office_id = ? AND path_key = ?",
+                    (office_id, path_key),
+                ).fetchone()
+                if row and row["holder_task_id"] != task_id:
+                    conflicts.append(f"{path_key} (held by {row['holder_agent']}/{row['holder_task_id']})")
+            if conflicts:
+                return False, conflicts
+            for path_key in norm_paths:
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO file_leases(office_id, path_key, holder_task_id, holder_agent, acquired_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (office_id, path_key, task_id, agent_id, now),
+                )
+            self._conn.commit()
+            return True, []
+
+    def release_leases(self, office_id: str, task_id: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM file_leases WHERE office_id = ? AND holder_task_id = ?",
+                (office_id, task_id),
+            )
+            self._conn.commit()
+
+    def list_leases(self, office_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM file_leases WHERE office_id = ? ORDER BY path_key ASC", (office_id,)
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # --- Groupchat / Inter-Agent Mailbox ---
+
+    def post_message(
+        self,
+        *,
+        office_id: str,
+        sender: str,
+        body: str,
+        recipient: str = "all",
+        msg_type: str = "chat",
+        subject: str = "",
+        run_id: str | None = None,
+    ) -> dict[str, Any]:
+        msg_id = new_id("msg")
+        now = utc_now()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO messages(message_id, office_id, run_id, msg_type, sender, recipient, subject, body, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (msg_id, office_id, run_id, msg_type, sender, recipient, subject, body, now),
+            )
+            msg = {
+                "message_id": msg_id,
+                "office_id": office_id,
+                "run_id": run_id,
+                "msg_type": msg_type,
+                "sender": sender,
+                "recipient": recipient,
+                "subject": subject,
+                "body": body,
+                "created_at": now,
+            }
+            self._append_event_unlocked(office_id, "message", sender, msg, now)
+            self._conn.commit()
+            return msg
+
+    def list_messages(self, office_id: str, limit: int = 40) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM messages WHERE office_id = ? ORDER BY created_at DESC LIMIT ?",
+                (office_id, limit),
+            ).fetchall()
+            return [dict(r) for r in reversed(rows)]
+
+    # --- Milestones & Future Directions ---
+
+    def add_milestone(
+        self, office_id: str, title: str, *, kind: str = "milestone", status: str = "done", details: str = ""
+    ) -> dict[str, Any]:
+        mid = new_id("ms")
+        now = utc_now()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO milestones(milestone_id, office_id, title, kind, status, details, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (mid, office_id, title, kind, status, details, now, now),
+            )
+            item = {
+                "milestone_id": mid,
+                "office_id": office_id,
+                "title": title,
+                "kind": kind,
+                "status": status,
+                "details": details,
+                "created_at": now,
+                "updated_at": now,
+            }
+            self._append_event_unlocked(office_id, "milestone", "orchestrator", item, now)
+            self._conn.commit()
+            return item
+
+    def list_milestones(self, office_id: str, limit: int = 30) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM milestones WHERE office_id = ? ORDER BY created_at DESC LIMIT ?",
+                (office_id, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
