@@ -40,6 +40,70 @@
     return (sp > max * 0.6 ? cut.slice(0, sp) : cut) + "…";
   }
 
+  function renderInlineMd(raw) {
+    const tokens = [];
+    let s = escHtml(raw).replace(/`([^`\n]+)`/g, (_, code) => {
+      tokens.push(`<code class="md-code">${code}</code>`);
+      return `\u0000T${tokens.length - 1}\u0000`;
+    });
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a class="md-link" href="$2" target="_blank" rel="noopener">$1</a>');
+    s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+    return s.replace(/\u0000T(\d+)\u0000/g, (_, i) => tokens[Number(i)]);
+  }
+
+  function renderMarkdown(raw) {
+    const src = String(raw || "").replace(/\r\n/g, "\n").trim();
+    if (!src) return "";
+    const blocks = [];
+    const fenced = src.replace(/```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
+      const lbl = (lang || "code").toLowerCase();
+      const body = code.replace(/\n$/, "");
+      blocks.push(
+        `<div class="md-pre"><div class="md-pre-head"><span class="md-lang">${escHtml(lbl)}</span>` +
+        `<button type="button" class="md-copy-btn" data-copy="1">Copy</button></div>` +
+        `<pre><code>${escHtml(body)}</code></pre></div>`
+      );
+      return `\n\u0001B${blocks.length - 1}\u0001\n`;
+    });
+
+    const out = [];
+    let listTag = null;
+    const closeList = () => { if (listTag) { out.push(`</${listTag}>`); listTag = null; } };
+    for (const line of fenced.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) { closeList(); continue; }
+      const bMatch = trimmed.match(/^\u0001B(\d+)\u0001$/);
+      if (bMatch) { closeList(); out.push(blocks[Number(bMatch[1])]); continue; }
+      const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+      if (hMatch) {
+        closeList();
+        const lvl = Math.min(3, hMatch[1].length);
+        out.push(`<div class="md-h${lvl}">${renderInlineMd(hMatch[2])}</div>`);
+        continue;
+      }
+      if (/^---+$/.test(trimmed)) { closeList(); out.push('<hr class="md-hr"/>'); continue; }
+      const qMatch = trimmed.match(/^>\s?(.*)$/);
+      if (qMatch) { closeList(); out.push(`<div class="md-quote">${renderInlineMd(qMatch[1])}</div>`); continue; }
+      const ulMatch = trimmed.match(/^[-*•]\s+(.+)$/);
+      if (ulMatch) {
+        if (listTag !== "ul") { closeList(); listTag = "ul"; out.push('<ul class="md-list">'); }
+        out.push(`<li>${renderInlineMd(ulMatch[1])}</li>`);
+        continue;
+      }
+      const olMatch = trimmed.match(/^\d+\.\s+(.+)$/);
+      if (olMatch) {
+        if (listTag !== "ol") { closeList(); listTag = "ol"; out.push('<ol class="md-list">'); }
+        out.push(`<li>${renderInlineMd(olMatch[1])}</li>`);
+        continue;
+      }
+      closeList();
+      out.push(`<p class="md-p">${renderInlineMd(trimmed)}</p>`);
+    }
+    closeList();
+    return `<div class="md-body">${out.join("")}</div>`;
+  }
+
   function formatAssignee(raw) {
     const parts = String(raw || "").split("|");
     const names = { qwen: "🐹 Mochi", codex: "🦊 Bolt", gemini: "🐰 Nova", orchestrator: "🦉 Pip" };
@@ -422,18 +486,21 @@
       </span>`;
     }).join("");
 
-    // Cozy Human Groupchat
+    // Cozy Human Groupchat (Antigravity-style Markdown & Pip Final Report Cards)
     chatFeed.innerHTML = (data.messages || []).length
       ? data.messages.map((m) => {
           const isBoss = m.sender.toLowerCase() === "boss";
-          const cls = m.msg_type === "worker_done" ? "done" : m.msg_type === "escalation" ? "alert" : "";
+          const isReport = m.msg_type === "final_report";
+          const cls = isReport ? "report" : m.msg_type === "worker_done" ? "done" : m.msg_type === "escalation" ? "alert" : "";
           const toLabel = m.recipient && m.recipient !== "all" ? ` → ${escHtml(m.recipient)}` : "";
+          const badge = isReport ? `<span class="report-badge">✨ Final Report</span>` : "";
+          const bodyHtml = isBoss ? escHtml(m.body) : renderMarkdown(m.body);
           return `
-            <div class="msg-row ${isBoss ? "from-boss" : ""}">
+            <div class="msg-row ${isBoss ? "from-boss" : ""} ${isReport ? "is-report" : ""}">
               <div class="msg-avatar">${avatarSvg(m.sender)}</div>
               <div class="msg-col">
-                <div class="msg-meta"><strong>${escHtml(isBoss ? "You (Boss)" : m.sender)}</strong>${toLabel} · ${formatTime(m.created_at)}</div>
-                <div class="bubble-box ${cls}">${escHtml(m.body)}</div>
+                <div class="msg-meta"><strong>${escHtml(isBoss ? "You (Boss)" : m.sender)}</strong>${toLabel}${badge} · ${formatTime(m.created_at)}</div>
+                <div class="bubble-box ${cls}">${bodyHtml}</div>
               </div>
             </div>`;
         }).join("")
@@ -475,7 +542,7 @@
             <div class="sticky-details">
               <div class="sticky-sec-lbl">Full Prompt</div>
               <div class="sticky-box">${escHtml(t.prompt || t.title)}</div>
-              ${t.result_summary ? `<div class="sticky-sec-lbl">Result Output</div><div class="sticky-box">${escHtml(t.result_summary)}</div>` : ""}
+              ${t.result_summary ? `<div class="sticky-sec-lbl">Result Output</div><div class="sticky-box">${renderMarkdown(t.result_summary)}</div>` : ""}
               ${t.error_message ? `<div class="sticky-sec-lbl">Error Details</div><div class="sticky-box err">${escHtml(t.error_message)}</div>` : ""}
               <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px">
                 <span class="helper-text">Mode: <b>${escHtml(t.mode)}</b> · Attempts: ${t.attempts} · ${formatTime(t.updated_at || t.created_at)}</span>
@@ -551,6 +618,24 @@
       sse.addEventListener(ev, refresh);
     });
   }
+
+  // One-click Copy for Antigravity-style Markdown code blocks
+  [chatFeed, taskList].forEach((el) => {
+    el.addEventListener("click", async (e) => {
+      const btn = e.target.closest(".md-copy-btn");
+      if (!btn) return;
+      e.stopPropagation();
+      const codeEl = btn.closest(".md-pre")?.querySelector("code");
+      if (!codeEl) return;
+      try {
+        await navigator.clipboard.writeText(codeEl.textContent || "");
+        btn.textContent = "Copied ✓";
+        setTimeout(() => { btn.textContent = "Copy"; }, 1400);
+      } catch {
+        btn.textContent = "Copy";
+      }
+    });
+  });
 
   [taskList, milestoneList].forEach((container) => {
     container.addEventListener("click", (e) => {

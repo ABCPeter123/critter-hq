@@ -736,3 +736,85 @@ def execute_native_qwen(
         "output_tokens": out_tokens,
         "stream_events": stream_events,
     }
+
+
+def synthesize_pip_report(
+    *,
+    objective: str,
+    crew_reports: list[dict[str, str]],
+    succeeded: bool,
+    vcs_note: str = "",
+    extra_note: str = "",
+    model: str | None = None,
+    base_url: str | None = None,
+    api_key: str = "local-agent",
+    timeout_s: int = 24,
+) -> str | None:
+    """Ask local Qwen (0 cloud tokens) to turn raw crew notes into a warm, Antigravity-style Pip final report."""
+    eff_model = model or os.environ.get("QWEN_LOCAL_MODEL") or DEFAULT_QWEN_MODEL
+    eff_base = (base_url or os.environ.get("QWEN_LOCAL_BASE_URL") or DEFAULT_QWEN_BASE_URL).rstrip("/")
+    url = f"{eff_base}/chat/completions"
+
+    report_blocks: list[str] = []
+    for item in crew_reports[:8]:
+        who = item.get("agent") or "Crew"
+        title = item.get("title") or "Task"
+        st = item.get("status") or "completed"
+        body = (item.get("output") or item.get("error") or "").strip()
+        if len(body) > 2200:
+            body = body[:2200] + "\n... [truncated]"
+        report_blocks.append(f"--- {who} ({title}) [{st}] ---\n{body}")
+
+    sys_prompt = (
+        "You are Pip the Owl, the friendly, sharp studio lead reporting back to the Boss. "
+        "Your crew just finished working and handed you their notes. Write the FINAL human-readable answer to the Boss.\n"
+        "Rules:\n"
+        "- Be warm, clear, direct, and concise — never robotic or wordy.\n"
+        "- Format cleanly in Markdown: use short `###` section headings only when helpful, bullet points, "
+        "inline `code` for file paths/flags, and fenced code blocks with language tags (like ```powershell or ```python) "
+        "for runnable commands or snippets.\n"
+        "- Keep EVERY exact command, path, and verified fact from the crew's notes; NEVER invent commands or files.\n"
+        "- If multiple teammates helped, briefly credit what the crew did in 1 short sentence.\n"
+        "- If a git commit/push or restart note is given, include it cleanly at the end.\n"
+        "- Output ONLY the final Markdown report for the Boss (no preamble like 'Here is the report:')."
+    )
+    user_parts = [
+        f"Boss asked: {objective}",
+        f"Run outcome: {'SUCCESS' if succeeded else 'HIT A SNAG'}",
+        "Crew reports:\n" + ("\n\n".join(report_blocks) if report_blocks else "(No detailed crew output recorded.)"),
+    ]
+    if vcs_note:
+        user_parts.append(f"Git version control note: {vcs_note}")
+    if extra_note:
+        user_parts.append(f"Important note: {extra_note}")
+
+    payload = {
+        "model": eff_model,
+        "messages": [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": "\n\n".join(user_parts)},
+        ],
+        "temperature": 0.2,
+        "max_tokens": 1100,
+        "cache_prompt": True,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        msg = ((data.get("choices") or [{}])[0]).get("message") or {}
+        text = str(msg.get("content") or "").strip()
+        # Strip accidental <think>...</think> blocks if model emitted any
+        text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+        return redact_secrets(text, [api_key]) if text else None
+    except Exception:
+        return None

@@ -37,6 +37,7 @@ from critter_hq.runners.cli_runner import (
     run_deterministic_test_stage,
 )
 from critter_hq.runners.git_vcs import auto_commit_and_push, create_pre_edit_checkpoint
+from critter_hq.runners.qwen_native import synthesize_pip_report
 from critter_hq.store.db import CritterStore
 
 
@@ -817,10 +818,13 @@ class OfficeOrchestrator:
 
         final_status = "completed" if all_succeeded else "failed"
         self.store.update_run_status(run_id, office_id, final_status)
+        done_tasks = self.store.list_tasks(office_id, run_id=run_id)
+        vcs_note = ""
+        vcs_detail = ""
+        extra_note = ""
+
         if all_succeeded:
-            done_tasks = self.store.list_tasks(office_id, run_id=run_id)
             had_edit = any(t.get("mode") != "read-only" for t in done_tasks)
-            vcs_note = ""
             if had_edit and isinstance(self.runner, HeadlessCLIRunner):
                 auto_push = bool(settings["tuning"].get("auto_git_push", True))
                 vcs = auto_commit_and_push(workspace, objective_text, run_id, push=auto_push)
@@ -828,24 +832,21 @@ class OfficeOrchestrator:
                     skip_cnt = len(vcs.get("skipped") or [])
                     skip_txt = f", skipped {skip_cnt} cache/memory file(s)" if skip_cnt else ""
                     if vcs.get("pushed"):
-                        vcs_msg = (
-                            f"📦 Auto-saved & pushed commit `{vcs['sha']}` to GitHub (`{vcs['branch']}`, "
+                        vcs_detail = (
+                            f"Auto-saved & pushed commit `{vcs['sha']}` to GitHub (`{vcs['branch']}`, "
                             f"{len(vcs['files'])} file(s){skip_txt}). Rollback anytime: `{vcs['rollback_cmd']}`"
                         )
                     elif vcs.get("push_error"):
-                        vcs_msg = (
-                            f"📦 Saved local commit `{vcs['sha']}` ({len(vcs['files'])} file(s){skip_txt}), "
+                        vcs_detail = (
+                            f"Saved local commit `{vcs['sha']}` ({len(vcs['files'])} file(s){skip_txt}), "
                             f"but GitHub push failed: {vcs['push_error'][:160]}"
                         )
                     else:
-                        vcs_msg = (
-                            f"📦 Saved local git commit `{vcs['sha']}` ({len(vcs['files'])} file(s){skip_txt}). "
+                        vcs_detail = (
+                            f"Saved local git commit `{vcs['sha']}` ({len(vcs['files'])} file(s){skip_txt}). "
                             f"Rollback: `{vcs['rollback_cmd']}`"
                         )
                     vcs_note = f" [commit {vcs['sha']}]"
-                    self.store.post_message(
-                        office_id=office_id, run_id=run_id, sender="Pip", recipient="Boss", msg_type="chat", body=vcs_msg
-                    )
 
             self.store.add_milestone(
                 office_id,
@@ -854,24 +855,43 @@ class OfficeOrchestrator:
                 status="done",
                 details=f"Run {run_id} finished {len(done_tasks)} task(s) for: {objective_text}",
             )
-            wrap_msg = "All wrapped up! Pinned it on the milestone board 📌"
-            # If CritterHQ edited its own backend Python files, warn the Boss clearly that a server restart is needed to reload RAM state!
             diff_after = get_git_diff_summary(workspace, max_chars=400)
             changed_py = [f for f in diff_after.get("changed_files", []) if f.startswith("critter_hq/") and f.endswith(".py")]
             if changed_py:
-                wrap_msg += f" (Note: backend Python files changed [{', '.join(changed_py[:4])}] — restart CritterHQ server to load new backend values live!)"
-            self.store.set_agent_presence(
-                office_id, "orchestrator", state="celebrating", station="whiteboard", bubble=wrap_msg
-            )
-            self.store.post_message(
-                office_id=office_id, run_id=run_id, sender="Pip", recipient="Boss", msg_type="worker_done", body=wrap_msg
-            )
-            time.sleep(0.15)
-        else:
-            snag_msg = "Hit a snag on that run — expand the Corkboard card or check Monitor logs for details."
-            self.store.post_message(
-                office_id=office_id, run_id=run_id, sender="Pip", recipient="Boss", msg_type="escalation", body=snag_msg
-            )
+                extra_note = (
+                    f"Backend Python files changed ({', '.join(f'`{f}`' for f in changed_py[:4])}) — "
+                    "restart the CritterHQ server to load the new backend code live."
+                )
+
+        # Pip synthesizes all crew reports into one warm, human-friendly final report (using local Qwen when live!)
+        self.store.set_agent_presence(
+            office_id, "orchestrator", state="chatting", station="whiteboard", bubble="Writing up your summary, Boss! 🦉"
+        )
+        final_report = self._compose_pip_final_report(
+            objective=objective_text,
+            tasks=done_tasks,
+            succeeded=all_succeeded,
+            settings=settings,
+            vcs_detail=vcs_detail,
+            extra_note=extra_note,
+        )
+        self.store.post_message(
+            office_id=office_id,
+            run_id=run_id,
+            sender="Pip",
+            recipient="Boss",
+            msg_type="final_report" if all_succeeded else "escalation",
+            subject="Final Report" if all_succeeded else "Run Snag Report",
+            body=final_report,
+        )
+        self.store.set_agent_presence(
+            office_id,
+            "orchestrator",
+            state="celebrating" if all_succeeded else "chatting",
+            station="whiteboard",
+            bubble="All wrapped up! Report posted in chat 📌" if all_succeeded else "Hit a snag — check my report in chat!",
+        )
+        time.sleep(0.15)
         self.store.set_agent_presence(
             office_id,
             "orchestrator",
@@ -879,7 +899,92 @@ class OfficeOrchestrator:
             station="boss_desk",
             bubble="All wrapped up! Ready whenever you are." if all_succeeded else "Hit a snag — check chat!",
         )
-        return {"run_id": run_id, "status": final_status, "tasks": self.store.list_tasks(office_id, run_id=run_id)}
+        return {"run_id": run_id, "status": final_status, "tasks": done_tasks}
+
+    def _compose_pip_final_report(
+        self,
+        *,
+        objective: str,
+        tasks: list[dict[str, Any]],
+        succeeded: bool,
+        settings: dict[str, Any],
+        vcs_detail: str = "",
+        extra_note: str = "",
+    ) -> str:
+        """Synthesize crew handoffs into a clean, human-readable Markdown report from Pip."""
+        crew_reports: list[dict[str, str]] = []
+        for t in tasks:
+            prov = normalize_agent(str(t.get("assigned_agent") or "qwen").split("|")[0])
+            cname = CREW_BY_ID[prov].creature_name if prov in CREW_BY_ID else prov
+            crew_reports.append({
+                "agent": cname,
+                "title": str(t.get("title") or ""),
+                "status": str(t.get("status") or ""),
+                "output": str(t.get("result_summary") or ""),
+                "error": str(t.get("error_message") or ""),
+            })
+
+        # Use local Qwen (0 cloud tokens) for natural human-friendly synthesis in live runs!
+        if isinstance(self.runner, HeadlessCLIRunner) and crew_reports:
+            qwen_cfg = settings.get("providers", {}).get("qwen", {})
+            qwen_model = str(qwen_cfg.get("model") or "") or None
+            synthesized = synthesize_pip_report(
+                objective=objective,
+                crew_reports=crew_reports,
+                succeeded=succeeded,
+                vcs_note=vcs_detail,
+                extra_note=extra_note,
+                model=qwen_model,
+                api_key=resolve_qwen_api_key(),
+                timeout_s=24,
+            )
+            if synthesized:
+                return synthesized
+
+        # Fast deterministic Markdown fallback (offline Qwen or unit tests)
+        if succeeded:
+            primary = next(
+                (r["output"].strip() for r in reversed(crew_reports) if r["output"].strip()),
+                "All tasks finished cleanly.",
+            )
+            helpers = list(dict.fromkeys(r["agent"] for r in crew_reports if r["agent"]))
+            parts: list[str] = []
+            if len(crew_reports) == 1 and primary:
+                parts.append(primary)
+            else:
+                if helpers:
+                    parts.append(f"All wrapped up! **{', '.join(helpers)}** checked in and finished your request.")
+                for r in crew_reports:
+                    if r["output"].strip():
+                        first_chunk = r["output"].strip()[:450]
+                        parts.append(f"- **{r['agent']}** ({r['title']}): {first_chunk}")
+            if vcs_detail:
+                parts.append(f"📦 {vcs_detail}")
+            if extra_note:
+                parts.append(f"⚠️ {extra_note}")
+            return "\n\n".join(parts)
+
+        err_lines = [
+            f"- **{r['agent']}** ({r['title']}): {r['error'][:260]}"
+            for r in crew_reports
+            if r["error"].strip()
+        ]
+        body = "We hit a snag on that run — here is what the crew reported:\n" + (
+            "\n".join(err_lines) if err_lines else "- Check the Corkboard card or Monitor logs for details."
+        )
+        return body
+
+    @staticmethod
+    def _short_crew_handoff(title: str, output: str) -> str:
+        """Build a concise, human-feeling crew report to Pip (full details stay in task/Corkboard & Pip's final report)."""
+        clean = " ".join((output or "").strip().split())
+        if not clean:
+            return f"Hey Pip, finished **{title}** — ready for your summary!"
+        # Grab a crisp 1-sentence teaser without raw markdown headings/fences
+        teaser = clean.replace("###", "").replace("##", "").replace("```", "").strip()
+        if len(teaser) > 150:
+            teaser = teaser[:147].rstrip() + "..."
+        return f"Hey Pip, wrapped up **{title}** — sent my full notes your way! ({teaser})"
 
     def run_office_demo_async(self, office_id: str) -> dict[str, Any]:
         """0-token lively studio demo spawning 4 sub-agent critters (showing pop-up laptops for overflow seats!)."""
@@ -1521,7 +1626,7 @@ class OfficeOrchestrator:
             if result.ok:
                 self.store.update_task(task_id, status="completed", result_summary=result.output)
                 self.store.set_agent_presence(
-                    office_id, active_presence, state="chatting", station="lounge", bubble="Finished! Dropping my notes in chat ✨", active_task_id=task_id
+                    office_id, active_presence, state="chatting", station="lounge", bubble="Finished! Handing my notes to Pip ✨", active_task_id=task_id
                 )
                 self.store.post_message(
                     office_id=office_id,
@@ -1530,7 +1635,7 @@ class OfficeOrchestrator:
                     recipient="Pip",
                     msg_type="worker_done",
                     subject=f"Done: {task['title']}",
-                    body=result.output[:2000],
+                    body=self._short_crew_handoff(task["title"], result.output),
                 )
                 if is_ephemeral:
                     self.store.set_agent_presence(office_id, active_presence, state="walking", station="door", bubble="Heading out, bye!")

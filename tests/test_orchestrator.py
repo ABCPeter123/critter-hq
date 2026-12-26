@@ -52,9 +52,9 @@ class TestOrchestrator(unittest.TestCase):
         # KG packet was injected automatically
         self.assertIn("Knowledge Graph Context Packet", str(runner.calls[0]["prompt"]))
         # Pip's spoken delegation line ("Hey Mochi..., can you grab this one?") appears verbatim in Lounge Chat
-        pip_msgs = [m["body"] for m in self.store.list_messages(oid, limit=20) if m["sender"] == "Pip"]
-        self.assertTrue(any("Hey Mochi" in b and "can you grab this one?" in b for b in pip_msgs))
-        self.assertTrue(any("All wrapped up!" in b for b in pip_msgs))
+        pip_records = [m for m in self.store.list_messages(oid, limit=20) if m["sender"] == "Pip"]
+        self.assertTrue(any("Hey Mochi" in m["body"] and "can you grab this one?" in m["body"] for m in pip_records))
+        self.assertTrue(any(m["msg_type"] == "final_report" for m in pip_records))
 
     def test_chain_hands_upstream_output_to_reviewer(self) -> None:
         runner = FakeRunner()
@@ -177,6 +177,23 @@ class TestOrchestrator(unittest.TestCase):
         res2 = orch2.execute_run(office_id=oid, run_id=run2["run_id"])
         self.assertEqual(res2["status"], "completed")
         self.assertIn("PRELOADED FILE SLICES", str(runner_ok.calls[-1]["prompt"]))
+
+    def test_crew_reports_to_pip_and_pip_posts_final_report(self) -> None:
+        runner = FakeRunner()
+        orch = OfficeOrchestrator(self.store, runner=runner)
+        oid = self.office["office_id"]
+        run, _ = orch.plan_tasks(office_id=oid, objective="tell me how to run app.py", strategy="auto", mode="edit")
+        res = orch.execute_run(office_id=oid, run_id=run["run_id"])
+        self.assertEqual(res["status"], "completed")
+        msgs = self.store.list_messages(oid, limit=20)
+        # Crew reported concisely to Pip, and Pip posted the final report to Boss!
+        handoffs = [m for m in msgs if m["msg_type"] == "worker_done" and m["recipient"] == "Pip"]
+        self.assertGreaterEqual(len(handoffs), 1)
+        self.assertIn("Hey Pip", handoffs[-1]["body"])
+        last_msg = msgs[-1]
+        self.assertEqual(last_msg["sender"], "Pip")
+        self.assertEqual(last_msg["recipient"], "Boss")
+        self.assertEqual(last_msg["msg_type"], "final_report")
 
 
 if __name__ == "__main__":
