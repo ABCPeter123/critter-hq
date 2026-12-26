@@ -280,6 +280,56 @@ def _extract_stream_progress(obj: dict[str, Any]) -> tuple[dict[str, Any] | None
     return None, None, in_tok, out_tok
 
 
+NOISE_STDERR_PREFIXES = (
+    "Warning: Node.js 24.13.0",
+    "INFO: Could not find files for the given pattern(s).",
+)
+
+
+def clean_stderr_lines(lines: list[str]) -> str:
+    """Strip known harmless Node/Windows CLI noise so real errors are never buried."""
+    kept = [ln for ln in lines if ln.strip() and not any(ln.strip().startswith(p) for p in NOISE_STDERR_PREFIXES)]
+    return "\n".join(kept)
+
+
+def ensure_qwen_server_ready(base_url: str = DEFAULT_QWEN_BASE_URL, wait_s: float = 25.0) -> tuple[bool, str]:
+    """Verify 127.0.0.1:8081 is reachable; if down and sandbox launcher exists, start one shared server safely."""
+    status = check_qwen_server(base_url)
+    if status.get("reachable"):
+        return True, "online"
+
+    if not SANDBOX_LAUNCHER.is_file():
+        return False, f"Local Qwen server at {base_url} is offline ({status.get('error', 'connection refused')})."
+
+    # Start the single shared Qwen launcher cleanly in a detached background process
+    py_exe = shutil.which("python")
+    win_py = Path(os.environ.get("USERPROFILE", "")) / "AppData" / "Local" / "Programs" / "Python" / "Python313" / "python.exe"
+    if win_py.is_file():
+        py_exe = str(win_py)
+    if not py_exe:
+        return False, f"Local Qwen server at {base_url} is offline and Python was not found to start it."
+
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        subprocess.Popen(
+            [py_exe, "-B", str(SANDBOX_LAUNCHER)],
+            cwd=str(SANDBOX_LAUNCHER.parent),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+        )
+    except Exception as exc:
+        return False, f"Local Qwen server is offline and auto-start failed: {exc}"
+
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        time.sleep(1.0)
+        if check_qwen_server(base_url).get("reachable"):
+            return True, "auto-started"
+    return False, f"Local Qwen server at {base_url} did not become ready within {int(wait_s)}s."
+
+
 def check_qwen_server(base_url: str = DEFAULT_QWEN_BASE_URL) -> dict[str, Any]:
     url = base_url.rstrip("/") + "/models"
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {resolve_qwen_api_key()}"})
@@ -379,6 +429,22 @@ class HeadlessCLIRunner:
             pid = 0
 
             with lock_ctx:
+                if norm == "qwen":
+                    ready, ready_msg = ensure_qwen_server_ready(env_overrides.get("OPENAI_BASE_URL", DEFAULT_QWEN_BASE_URL))
+                    if not ready:
+                        return RunResult(
+                            ok=False,
+                            agent=norm,
+                            model=eff_model,
+                            effort="local",
+                            exit_code=1,
+                            duration_s=round(time.monotonic() - t0, 2),
+                            output="",
+                            stderr_tail=ready_msg,
+                        )
+                    if ready_msg == "auto-started" and on_progress:
+                        on_progress({"kind": "started", "pid": 0, "elapsed_s": round(time.monotonic() - t0, 1), "summary": "Auto-started local Qwen server on 127.0.0.1:8081!"})
+
                 proc = subprocess.Popen(
                     argv,
                     cwd=str(cwd),
@@ -481,11 +547,14 @@ class HeadlessCLIRunner:
                 raw_output = "\n".join(stdout_lines).strip()
 
             output_clean = redact_secrets(raw_output, secrets_to_hide)
-            stderr_clean = redact_secrets("\n".join(stderr_lines), secrets_to_hide)
+            stderr_clean = redact_secrets(clean_stderr_lines(stderr_lines), secrets_to_hide)
             if timed_out:
                 stderr_clean = (stderr_clean + f"\nTimed out after {timeout_s}s.").strip()
             if cancelled:
                 stderr_clean = (stderr_clean + "\nStopped by Boss.").strip()
+            # Prefer explicit API error in output if stderr only had retry noise
+            if exit_code != 0 and "[API Error:" in output_clean:
+                stderr_clean = f"{output_clean}\n{stderr_clean}".strip()
             stderr_tail = "\n".join(stderr_clean.splitlines()[-12:])
             duration_s = round(time.monotonic() - t0, 2)
 

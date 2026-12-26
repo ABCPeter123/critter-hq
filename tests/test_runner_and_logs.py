@@ -13,7 +13,7 @@ from critter_hq.core.context_guard import (
     is_context_overflow,
 )
 from critter_hq.orchestrator.engine import OfficeOrchestrator
-from critter_hq.runners.cli_runner import RunResult, build_headless_invocation
+from critter_hq.runners.cli_runner import RunResult, build_headless_invocation, clean_stderr_lines
 from critter_hq.store.db import CritterStore
 
 
@@ -144,6 +144,17 @@ class TestRunnerAndDiagnostics(unittest.TestCase):
                 self.assertEqual(pres["qwen"]["state"], "sleeping")
             finally:
                 store.close()
+
+
+    def test_clean_stderr_strips_node_warning_and_keeps_real_errors(self) -> None:
+        cleaned = clean_stderr_lines([
+            "Warning: Node.js 24.13.0 can cause high temporary memory usage during shell safety checks.",
+            "INFO: Could not find files for the given pattern(s).",
+            "connect ECONNREFUSED 127.0.0.1:8081",
+        ])
+        self.assertNotIn("Node.js 24.13.0", cleaned)
+        self.assertNotIn("Could not find files", cleaned)
+        self.assertIn("ECONNREFUSED 127.0.0.1:8081", cleaned)
 
 
 if __name__ == "__main__":
