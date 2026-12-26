@@ -125,6 +125,18 @@ def resolve_qwen_api_key() -> str:
     return "local-agent"
 
 
+_QWEN_EXCLUDED_BLOAT_TOOLS = (
+    "get_goal", "update_goal", "notebook_edit",
+    "cron_create", "cron_list", "cron_delete",
+    "read_mcp_resource", "list_agents", "skill",
+    "report_findings", "record_artifact", "task_stop",
+    "send_message", "search_memory", "manage_memory",
+    "enter_worktree", "exit_worktree", "zoom_image",
+    "web_fetch", "prune_tool_result", "tool_search",
+    "tool_call", "agent", "loop_wakeup",
+)
+
+
 def build_headless_invocation(
     *,
     agent: str,
@@ -150,16 +162,22 @@ def build_headless_invocation(
         base_url = os.environ.get("QWEN_LOCAL_BASE_URL") or DEFAULT_QWEN_BASE_URL
         key = resolve_qwen_api_key()
         secrets_to_hide.append(key)
-        approval = {"read-only": "plan", "edit": "auto-edit", "full": "yolo"}[mode]
+        # Headless non-interactive runs cannot answer interactive permission prompts:
+        # - read-only uses plan mode + excludes write/shell tools so the model never loops on blocked tools.
+        # - edit/full uses yolo mode with --safe-mode (restoring glob/grep_search/write_file stripped by --bare).
+        approval = "plan" if mode == "read-only" else "yolo"
+        excluded = list(_QWEN_EXCLUDED_BLOAT_TOOLS)
+        if mode == "read-only":
+            excluded.extend(["edit", "write_file", "run_shell_command"])
         argv = [
             *prefix,
-            "--bare",
+            "--safe-mode",
             "-m", eff_model,
             "--auth-type", "openai",
             "--openai-base-url", base_url,
             "--openai-api-key", key,
             "--approval-mode", approval,
-            "--exclude-tools", "get_goal", "update_goal", "notebook_edit",
+            "--exclude-tools", *excluded,
             "-o", "stream-json",
         ]
         env_overrides["OPENAI_BASE_URL"] = base_url
@@ -478,8 +496,11 @@ class HeadlessCLIRunner:
                     for line in proc.stderr:
                         stderr_lines.append(line.rstrip("\r\n"))
 
+                loop_broken = False
+                last_tool_sig: list[str] = ["", "0"]  # [sig, consecutive_count]
+
                 def _drain_stdout() -> None:
-                    nonlocal in_tokens, out_tokens
+                    nonlocal in_tokens, out_tokens, loop_broken
                     assert proc.stdout is not None
                     for raw_line in proc.stdout:
                         line = raw_line.rstrip("\r\n")
@@ -502,6 +523,23 @@ class HeadlessCLIRunner:
                             stream_events.append(ev)
                             if on_progress:
                                 on_progress(ev)
+                            if ev.get("kind") == "tool":
+                                sig = f"{ev.get('tool') or ''}|{ev.get('target') or ''}"
+                                if sig == last_tool_sig[0]:
+                                    cnt = int(last_tool_sig[1]) + 1
+                                    last_tool_sig[1] = str(cnt)
+                                    if cnt >= 6:
+                                        loop_broken = True
+                                        stderr_lines.append(
+                                            f"Aborted repetitive tool loop: {ev.get('tool')} called {cnt} times with identical arguments."
+                                        )
+                                        try:
+                                            proc.kill()
+                                        except OSError:
+                                            pass
+                                else:
+                                    last_tool_sig[0] = sig
+                                    last_tool_sig[1] = "1"
 
                 t_err = threading.Thread(target=_drain_stderr, daemon=True)
                 t_out = threading.Thread(target=_drain_stdout, daemon=True)

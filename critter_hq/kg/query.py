@@ -197,6 +197,22 @@ def build_context_packet(
     """Build a surgical, token-budgeted context packet from SQLite KG to avoid full-file discovery waste."""
     hits = search_symbols(store, office_id, query, limit=10)
     lines: list[str] = ["[CritterHQ Knowledge Graph Context Packet — read only listed slices first]"]
+
+    # Include compact workspace file map so agents never guess nonexistent paths (e.g. ui/app.py vs ui/monitor_view.js)
+    with store.lock:
+        all_files = [
+            r["rel_path"]
+            for r in store.conn.execute(
+                "SELECT rel_path FROM kg_files WHERE office_id = ? ORDER BY rel_path ASC LIMIT 50",
+                (office_id,),
+            ).fetchall()
+        ]
+    if all_files:
+        fmap = "Workspace files: " + ", ".join(all_files)
+        if len(fmap) > min(460, max_chars // 4):
+            fmap = fmap[: min(459, max_chars // 4)] + "…"
+        lines.append(fmap)
+
     touched_files: list[str] = []
     seen_files: set[str] = set()
 

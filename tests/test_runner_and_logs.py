@@ -27,12 +27,19 @@ class TestRunnerAndDiagnostics(unittest.TestCase):
         )
         self.assertEqual(model, "local-agent")
         self.assertEqual(stdin_text, multiline)
-        self.assertIn("--bare", argv)
+        self.assertIn("--safe-mode", argv)
         self.assertIn("--exclude-tools", argv)
         self.assertIn("get_goal", argv)
+        self.assertIn("run_shell_command", argv)  # excluded in read-only mode
         self.assertIn("stream-json", argv)
         # Prompt must NEVER be passed as an argv element (prevents Windows .cmd \n truncation!)
         self.assertFalse(any("\n" in a for a in argv))
+
+        argv_edit, _, _, _, _ = build_headless_invocation(
+            agent="qwen", prompt=multiline, cwd=Path("."), mode="edit"
+        )
+        self.assertIn("yolo", argv_edit)
+        self.assertNotIn("run_shell_command", argv_edit)
 
     @mock.patch("critter_hq.runners.cli_runner.resolve_executable", return_value=["codex.cmd"])
     def test_codex_multiline_prompt_goes_via_stdin_dash(self, _mock_exec: mock.Mock) -> None:
