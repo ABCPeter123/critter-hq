@@ -29,6 +29,7 @@ class CritterApp:
 
     def __init__(self, db_path: Path | str, runner: AgentRunner | None = None, ui_dir: Path | None = None) -> None:
         self.store = CritterStore(db_path)
+        self.store.recover_orphaned_runs()
         self.telemetry = TelemetryCollector(self.store)
         self.orchestrator = OfficeOrchestrator(self.store, runner=runner)
         self.ui_dir = ui_dir or UI_DIR
@@ -104,6 +105,15 @@ def _make_handler(app: CritterApp):
                 oid = (qs.get("office_id") or [None])[0]
                 self._send_json(HTTPStatus.OK, app.telemetry.snapshot(office_id=oid))
                 return
+            if path.startswith("/api/logs/"):
+                fname = path[len("/api/logs/"):]
+                if ".." not in fname and "/" not in fname and "\\" not in fname and fname.endswith(".json"):
+                    lp = (app.orchestrator.log_dir / fname).resolve()
+                    if str(lp).startswith(str(app.orchestrator.log_dir.resolve())) and lp.is_file():
+                        self._send_json(HTTPStatus.OK, {"ok": True, "filename": fname, "log": json.loads(lp.read_text(encoding="utf-8"))})
+                        return
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Diagnostic log not found"})
+                return
             if path == "/api/city":
                 offices = app.store.list_offices()
                 districts = sorted({o["district"] for o in offices} | {"engineering"})
@@ -141,7 +151,8 @@ def _make_handler(app: CritterApp):
                             "task_types": list(TASK_TYPES),
                             "presence": app.store.get_office_presence(office_id),
                             "tasks": app.store.list_tasks(office_id, limit=30),
-                            "messages": app.store.list_messages(office_id, limit=50),
+                            "dispatches": app.store.list_dispatches(office_id, limit=25),
+                            "messages": app.store.list_messages(office_id, limit=60),
                             "milestones": app.store.list_milestones(office_id, limit=30),
                             "leases": app.store.list_leases(office_id),
                             "kg": get_graph_overview(app.store, office_id, limit=35),
@@ -271,6 +282,11 @@ def _make_handler(app: CritterApp):
 
                 if action == "demo":
                     self._send_json(HTTPStatus.ACCEPTED, app.orchestrator.run_office_demo_async(office_id))
+                    return
+
+                if action == "stop":
+                    stopped = app.orchestrator.stop_office_runs(office_id)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "stopped": stopped})
                     return
 
                 if action == "milestones":

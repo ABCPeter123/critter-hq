@@ -24,10 +24,29 @@ from critter_hq.store.db import CritterStore
 class OfficeOrchestrator:
     """Coordinates permanent crew and dynamically spawned sub-agent critters inside an Office."""
 
-    def __init__(self, store: CritterStore, runner: AgentRunner | None = None) -> None:
+    def __init__(self, store: CritterStore, runner: AgentRunner | None = None, log_dir: Path | None = None) -> None:
         self.store = store
         self.runner: AgentRunner = runner or HeadlessCLIRunner()
+        self.log_dir = log_dir or (store.db_path.parent / "logs")
         self._bg_threads: list[threading.Thread] = []
+        self._cancel_lock = threading.Lock()
+        self._cancel_events: dict[str, list[threading.Event]] = {}
+
+    def stop_office_runs(self, office_id: str) -> int:
+        """Signal all currently running agent subprocesses in this office to stop cleanly."""
+        with self._cancel_lock:
+            events = list(self._cancel_events.get(office_id, []))
+        for ev in events:
+            ev.set()
+        if events:
+            self.store.post_message(
+                office_id=office_id,
+                sender="Pip",
+                recipient="all",
+                msg_type="chat",
+                body=f"Boss hit Stop — signaling {len(events)} active agent process(es) to wrap up now.",
+            )
+        return len(events)
 
     def ensure_indexed(self, office_id: str) -> dict[str, Any]:
         office = self.store.get_office(office_id)
@@ -604,22 +623,87 @@ class OfficeOrchestrator:
             dispatch_id = self.store.record_dispatch_start(
                 task_id=task_id, run_id=run_id, office_id=office_id, agent_id=provider, model=model_name, effort=eff_name
             )
-            result: RunResult = self.runner.execute(
-                agent=provider,
-                prompt=full_prompt,
-                cwd=workspace,
-                mode=task["mode"],
-                model=model_name,
-                effort=eff_name,
-                timeout_s=timeout_s,
-                allow_high_cost=allow_high_cost,
-            )
+            cancel_ev = threading.Event()
+            with self._cancel_lock:
+                self._cancel_events.setdefault(office_id, []).append(cancel_ev)
+
+            last_chat_hb = [0.0]
+
+            def on_progress(ev: dict[str, Any]) -> None:
+                kind = ev.get("kind", "")
+                summary = str(ev.get("summary") or "")
+                elapsed = ev.get("elapsed_s", 0.0)
+                if kind == "started":
+                    self.store.set_agent_presence(
+                        office_id, presence_id, state=work_state,
+                        bubble=f"Live (PID {ev.get('pid')}) — starting {model_name}...",
+                        active_task_id=task_id, mirror_to_chat=True, run_id=run_id,
+                    )
+                elif kind == "tool":
+                    tname = str(ev.get("tool") or "").lower()
+                    target = str(ev.get("target") or "")
+                    short_tgt = Path(target).name if ("\\" in target or "/" in target) else target[:32]
+                    if any(k in tname for k in ("read", "grep", "glob", "search", "list")):
+                        self.store.set_agent_presence(
+                            office_id, presence_id, state="reading_kg", station="cabinet",
+                            bubble=f"📖 Reading {short_tgt or tname} ({int(elapsed)}s)",
+                            active_task_id=task_id, mirror_to_chat=True, run_id=run_id,
+                        )
+                    else:
+                        self.store.set_agent_presence(
+                            office_id, presence_id, state=work_state,
+                            bubble=f"🛠️ {tname} {short_tgt} ({int(elapsed)}s)".strip(),
+                            active_task_id=task_id, mirror_to_chat=True, run_id=run_id,
+                        )
+                elif kind == "thinking":
+                    self.store.set_agent_presence(
+                        office_id, presence_id, state=work_state,
+                        bubble=f"💭 {summary[:90]}",
+                        active_task_id=task_id, mirror_to_chat=True, run_id=run_id,
+                    )
+                elif kind == "heartbeat":
+                    now_m = time.monotonic()
+                    mirror = (now_m - last_chat_hb[0]) >= 22.0
+                    if mirror:
+                        last_chat_hb[0] = now_m
+                    self.store.set_agent_presence(
+                        office_id, presence_id, state=work_state,
+                        bubble=f"⏳ Working... {int(elapsed)}s elapsed (PID {ev.get('pid')})",
+                        active_task_id=task_id, mirror_to_chat=mirror, run_id=run_id,
+                    )
+
+            try:
+                exec_kwargs: dict[str, Any] = {
+                    "agent": provider,
+                    "prompt": full_prompt,
+                    "cwd": workspace,
+                    "mode": task["mode"],
+                    "model": model_name,
+                    "effort": eff_name,
+                    "timeout_s": timeout_s,
+                    "allow_high_cost": allow_high_cost,
+                }
+                if isinstance(self.runner, HeadlessCLIRunner):
+                    exec_kwargs.update({
+                        "on_progress": on_progress,
+                        "log_dir": self.log_dir,
+                        "dispatch_id": dispatch_id,
+                        "cancel_event": cancel_ev,
+                    })
+                result: RunResult = self.runner.execute(**exec_kwargs)
+            finally:
+                with self._cancel_lock:
+                    arr = self._cancel_events.get(office_id, [])
+                    if cancel_ev in arr:
+                        arr.remove(cancel_ev)
+
             self.store.record_dispatch_end(
                 dispatch_id=dispatch_id,
                 status="succeeded" if result.ok else "failed",
                 duration_s=result.duration_s,
                 output_text=result.output,
                 error_text=result.stderr_tail,
+                log_path=result.log_path,
             )
 
             if result.ok:

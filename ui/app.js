@@ -349,8 +349,35 @@
     catch { return ""; }
   }
 
+  const liveRunChip = document.getElementById("liveRunChip");
+  const liveRunText = document.getElementById("liveRunText");
+  const btnStopRun = document.getElementById("btnStopRun");
+  let activeDispatches = [];
+
+  btnStopRun.addEventListener("click", async () => {
+    if (!currentOfficeId) return;
+    await fetch(`/api/offices/${currentOfficeId}/stop`, { method: "POST" });
+  });
+
+  // Tick live elapsed timer every second while any dispatch is actively running!
+  setInterval(() => {
+    const running = activeDispatches.filter((d) => d.status === "running");
+    if (!running.length) {
+      liveRunChip.classList.add("hidden");
+      return;
+    }
+    const oldest = running[0];
+    const startMs = Date.parse(oldest.started_at || "") || Date.now();
+    const sec = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
+    const mm = Math.floor(sec / 60);
+    const ss = String(sec % 60).padStart(2, "0");
+    liveRunText.textContent = `LIVE · ${oldest.agent_id} (${oldest.model || "auto"}) · ${mm}:${ss}`;
+    liveRunChip.classList.remove("hidden");
+  }, 500);
+
   function renderPanels(data) {
     currentSettings = data.office.settings;
+    activeDispatches = data.dispatches || [];
     modelCatalog = data.model_catalog || modelCatalog;
     officeSubtitle.textContent = `${data.office.name} · ${data.office.workspace_path}`;
     kgStatsPill.textContent = `${data.kg.total_files} files · ${data.kg.total_symbols} symbols`;

@@ -116,13 +116,45 @@ window.CritterMonitorView = (() => {
 
   async function refresh() {
     if (!activeOfficeId) return;
-    const [telRes, docRes, setRes] = await Promise.all([
+    const [telRes, docRes, setRes, stateRes] = await Promise.all([
       fetch(`/api/offices/${activeOfficeId}/telemetry`),
       fetch("/api/doctor"),
       fetch(`/api/offices/${activeOfficeId}/settings`),
+      fetch(`/api/offices/${activeOfficeId}/state`),
     ]);
-    const [tel, doc, set] = await Promise.all([telRes.json(), docRes.json(), setRes.json()]);
+    const [tel, doc, set, st] = await Promise.all([telRes.json(), docRes.json(), setRes.json(), stateRes.json()]);
     if (tel.ok) renderTelemetry(tel, doc, set.settings);
+    renderLogs(st.dispatches || []);
+  }
+
+  function renderLogs(dispatches) {
+    const box = document.getElementById("diagLogList");
+    const viewer = document.getElementById("diagLogViewer");
+    if (!box) return;
+    if (!dispatches.length) {
+      box.innerHTML = `<div class="helper-text">No dispatches recorded yet in this office.</div>`;
+      return;
+    }
+    box.innerHTML = dispatches.slice(0, 12).map((d) => {
+      const fname = d.log_path ? d.log_path.split(/[\\/]/).pop() : "";
+      const icon = d.status === "succeeded" ? "✅" : d.status === "running" ? "🟢" : "⚠️";
+      const btn = fname
+        ? `<button type="button" class="btn btn-soft btn-xs" data-log-file="${fname}">Inspect Log</button>`
+        : `<span class="helper-text">${d.status}</span>`;
+      return `<div class="diag-row">
+        <div><strong>${icon} ${d.agent_id}</strong> (${d.model || "auto"} · ${d.effort}) — ${d.status} · ${d.duration_s || 0}s</div>
+        ${btn}
+      </div>`;
+    }).join("");
+
+    box.querySelectorAll("[data-log-file]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const res = await fetch(`/api/logs/${encodeURIComponent(btn.dataset.logFile)}`);
+        const data = await res.json();
+        viewer.classList.remove("hidden");
+        viewer.textContent = data.ok ? JSON.stringify(data.log, null, 2) : (data.error || "Log unavailable");
+      });
+    });
   }
 
   function scheduleSaveTuning() {

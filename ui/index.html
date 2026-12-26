@@ -41,6 +41,11 @@
           <span id="orchBadge">🦉 Pip: Deterministic (0 tok)</span>
           <span class="sep">·</span>
           <span id="awakeCount">0 awake</span>
+          <span id="liveRunChip" class="live-chip hidden">
+            <span class="pulse-dot"></span>
+            <span id="liveRunText">Running 0:00</span>
+            <button type="button" id="btnStopRun" class="stop-mini-btn" title="Stop active agent process">🛑 Stop</button>
+          </span>
         </div>
       </div>
 
@@ -245,6 +250,16 @@
             <span class="helper-text" id="doctorSummaryLine"></span>
           </div>
           <div class="usage-grid" id="usageGrid"></div>
+        </section>
+
+        <!-- Row 4: Full SSD Diagnostic Logs -->
+        <section class="mon-card">
+          <div class="block-head">
+            <span class="block-title">📜 Diagnostic Agent Logs (Saved on SSD)</span>
+            <span class="helper-text">Every dispatch writes prompt, tool stream, tokens &amp; stderr for diagnostics</span>
+          </div>
+          <div id="diagLogList" class="diag-log-list"></div>
+          <pre id="diagLogViewer" class="packet-pre hidden" style="max-height:220px"></pre>
         </section>
       </div>
     </div>

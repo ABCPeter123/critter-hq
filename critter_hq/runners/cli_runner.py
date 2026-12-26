@@ -1,19 +1,30 @@
-"""100% hands-free headless CLI runners for Qwen (local), Codex, and Gemini (agy)."""
+"""100% hands-free streaming headless CLI runners for Qwen (local), Codex, and Gemini (agy).
+
+Key reliability invariants (Lauren Tan Tier-2 deterministic fixes):
+- Never pass multiline prompts through Windows .cmd batch wrappers (cmd.exe truncates at \\n).
+  Qwen resolves directly to node.exe + cli-entry.js and receives prompts via stdin with --bare -o stream-json.
+  Codex receives prompts via stdin (`codex exec ... --json -`).
+- Streams stdout line-by-line via subprocess.Popen so live tool calls, thoughts, and elapsed heartbeats
+  update the CritterHQ Office UI and Groupchat in real time.
+- Writes full redacted diagnostic JSON logs on SSD for every single dispatch.
+"""
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import json
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 from critter_hq.core.policy import (
     DEFAULT_CODEX_MODEL,
@@ -40,6 +51,13 @@ class RunResult:
     output: str
     stderr_tail: str = ""
     timed_out: bool = False
+    log_path: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    stream_events: list[dict[str, Any]] = field(default_factory=list)
+
+
+ProgressCallback = Callable[[dict[str, Any]], None]
 
 
 class AgentRunner(Protocol):
@@ -54,21 +72,34 @@ class AgentRunner(Protocol):
         effort: str = "low",
         timeout_s: int = 180,
         allow_high_cost: bool = False,
+        on_progress: ProgressCallback | None = None,
+        log_dir: Path | None = None,
+        dispatch_id: str = "",
+        cancel_event: threading.Event | None = None,
     ) -> RunResult: ...
 
 
 def resolve_executable(agent: str) -> list[str]:
+    """Resolve direct executable argv prefix, bypassing Windows .cmd wrappers for qwen when possible."""
     norm = normalize_agent(agent)
     if norm == "qwen":
+        node_exe = shutil.which("node.exe") or shutil.which("node")
+        appdata = os.environ.get("APPDATA", "")
+        if node_exe and appdata:
+            direct_entry = Path(appdata) / "npm" / "node_modules" / "@qwen-code" / "qwen-code" / "cli-entry.js"
+            if direct_entry.is_file():
+                return [node_exe, str(direct_entry)]
         cmd = shutil.which("qwen.cmd") or shutil.which("qwen")
         if not cmd:
             raise FileNotFoundError("qwen CLI not found on PATH.")
         return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", cmd] if cmd.lower().endswith(".ps1") else [cmd]
+
     if norm == "codex":
         cmd = shutil.which("codex.cmd") or shutil.which("codex")
         if not cmd:
             raise FileNotFoundError("codex CLI not found on PATH.")
         return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", cmd] if cmd.lower().endswith(".ps1") else [cmd]
+
     if norm == "gemini":
         cmd = shutil.which("agy.exe") or shutil.which("agy")
         if not cmd:
@@ -92,6 +123,80 @@ def resolve_qwen_api_key() -> str:
         if match:
             return match.group(1)
     return "local-agent"
+
+
+def build_headless_invocation(
+    *,
+    agent: str,
+    prompt: str,
+    cwd: Path,
+    mode: str = "read-only",
+    model: str | None = None,
+    effort: str = "low",
+    codex_output_file: Path | None = None,
+) -> tuple[list[str], str | None, dict[str, str], str, list[str]]:
+    """Return (argv, stdin_text, env_overrides, effective_model, secrets_to_hide).
+
+    Multiline prompts for qwen and codex ALWAYS travel via stdin so Windows .cmd/argv
+    parsing can never truncate prompts at the first newline.
+    """
+    norm = normalize_agent(agent)
+    prefix = resolve_executable(norm)
+    env_overrides: dict[str, str] = {}
+    secrets_to_hide: list[str] = []
+
+    if norm == "qwen":
+        eff_model = model or os.environ.get("QWEN_LOCAL_MODEL") or DEFAULT_QWEN_MODEL
+        base_url = os.environ.get("QWEN_LOCAL_BASE_URL") or DEFAULT_QWEN_BASE_URL
+        key = resolve_qwen_api_key()
+        secrets_to_hide.append(key)
+        approval = {"read-only": "plan", "edit": "auto-edit", "full": "yolo"}[mode]
+        argv = [
+            *prefix,
+            "--bare",
+            "-m", eff_model,
+            "--auth-type", "openai",
+            "--openai-base-url", base_url,
+            "--openai-api-key", key,
+            "--approval-mode", approval,
+            "-o", "stream-json",
+        ]
+        env_overrides["OPENAI_BASE_URL"] = base_url
+        env_overrides["OPENAI_API_KEY"] = key
+        return argv, prompt, env_overrides, eff_model, secrets_to_hide
+
+    if norm == "codex":
+        eff_model = model or DEFAULT_CODEX_MODEL
+        sandbox = "read-only" if mode == "read-only" else "workspace-write"
+        argv = [
+            *prefix, "exec",
+            "-C", str(cwd),
+            "-m", eff_model,
+            "--effort", effort,
+            "-s", sandbox,
+            "--skip-git-repo-check",
+            "--json",
+        ]
+        if codex_output_file is not None:
+            argv.extend(["-o", str(codex_output_file)])
+        argv.append("-")  # Read full multiline prompt cleanly from stdin!
+        return argv, prompt, env_overrides, eff_model, secrets_to_hide
+
+    if norm == "gemini":
+        eff_model = model or DEFAULT_GEMINI_MODEL
+        agy_mode = {"read-only": "plan", "edit": "accept-edits", "full": "auto"}[mode]
+        argv = [
+            *prefix,
+            "--model", eff_model,
+            "--effort", effort,
+            "--mode", agy_mode,
+            "--output-format", "stream-json",
+            "--disable-slash-commands",
+            "--print", prompt,
+        ]
+        return argv, None, env_overrides, eff_model, secrets_to_hide
+
+    raise ValueError(f"Unsupported runner agent: {norm}")
 
 
 @contextlib.contextmanager
@@ -123,49 +228,56 @@ def qwen_slot_lock(timeout_s: float = 180.0):
             pass
 
 
-def _extract_json_text(data: Any) -> str:
-    if isinstance(data, dict):
-        for key in ("result", "response", "text", "output", "message", "content"):
-            val = data.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-            if isinstance(val, dict):
-                nested = _extract_json_text(val)
-                if nested:
-                    return nested
-    if isinstance(data, list):
-        for item in reversed(data):
-            if isinstance(item, dict):
-                if item.get("type") == "result" and isinstance(item.get("result"), str) and item["result"].strip():
-                    return item["result"].strip()
-                if item.get("type") == "assistant" and isinstance(item.get("message"), dict):
-                    content = item["message"].get("content")
-                    if isinstance(content, list):
-                        parts = [p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"]
-                        joined = "\n".join(p.strip() for p in parts if p.strip()).strip()
-                        if joined:
-                            return joined
-    return ""
+def _extract_stream_progress(obj: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None, int, int]:
+    """Parse one NDJSON event line from qwen / codex / agy into (progress_event, final_text, in_tok, out_tok)."""
+    etype = str(obj.get("type") or "")
+    in_tok = 0
+    out_tok = 0
 
+    usage = obj.get("usage")
+    if isinstance(usage, dict):
+        in_tok = int(usage.get("input_tokens") or 0)
+        out_tok = int(usage.get("output_tokens") or 0)
 
-def parse_cli_output(agent: str, stdout: str, codex_output_file: Path | None = None) -> str:
-    if agent == "codex" and codex_output_file and codex_output_file.is_file():
-        content = codex_output_file.read_text(encoding="utf-8", errors="replace").strip()
-        if content:
-            return content
-    raw = stdout.strip()
-    if not raw:
-        return ""
-    for cand in (raw, raw[raw.find("{"):] if "{" in raw else "", raw[raw.find("["):] if "[" in raw else ""):
-        if not cand:
-            continue
-        try:
-            extracted = _extract_json_text(json.loads(cand))
-            if extracted:
-                return extracted
-        except json.JSONDecodeError:
-            continue
-    return raw
+    if etype == "system" and obj.get("subtype") == "init":
+        return {"kind": "init", "summary": f"Session ready ({obj.get('model') or 'agent'})"}, None, in_tok, out_tok
+
+    if etype == "result":
+        res_text = obj.get("result")
+        if isinstance(res_text, str) and res_text.strip():
+            return {"kind": "result", "summary": "Finished response!"}, res_text.strip(), in_tok, out_tok
+
+    if etype == "assistant" and isinstance(obj.get("message"), dict):
+        msg = obj["message"]
+        if isinstance(msg.get("usage"), dict):
+            in_tok = max(in_tok, int(msg["usage"].get("input_tokens") or 0))
+            out_tok = max(out_tok, int(msg["usage"].get("output_tokens") or 0))
+        content = msg.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                ptype = part.get("type")
+                if ptype == "tool_use":
+                    tname = str(part.get("name") or "tool")
+                    tinput = part.get("input") or {}
+                    target = ""
+                    if isinstance(tinput, dict):
+                        target = str(tinput.get("file_path") or tinput.get("path") or tinput.get("command") or tinput.get("pattern") or "")[:48]
+                    return {"kind": "tool", "tool": tname, "target": target, "summary": f"Using {tname}{': ' + target if target else ''}"}, None, in_tok, out_tok
+                if ptype == "thinking" and isinstance(part.get("thinking"), str) and part["thinking"].strip():
+                    snippet = part["thinking"].strip().splitlines()[0][:70]
+                    return {"kind": "thinking", "summary": f"Thinking: {snippet}"}, None, in_tok, out_tok
+                if ptype == "text" and isinstance(part.get("text"), str) and part["text"].strip():
+                    return {"kind": "text", "summary": "Writing reply..."}, part["text"].strip(), in_tok, out_tok
+
+    # Generic / agy / codex JSONL event shapes
+    for key in ("result", "response", "final_response", "text"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            return {"kind": "text", "summary": "Drafting response..."}, val.strip(), in_tok, out_tok
+
+    return None, None, in_tok, out_tok
 
 
 def check_qwen_server(base_url: str = DEFAULT_QWEN_BASE_URL) -> dict[str, Any]:
@@ -197,7 +309,7 @@ def doctor_status() -> dict[str, Any]:
 
 
 class HeadlessCLIRunner:
-    """Executes qwen, codex, or gemini non-interactively with cost guardrails and secret redaction."""
+    """Executes qwen, codex, or gemini with real-time streaming progress, cancellation, and full SSD diagnostic logs."""
 
     def execute(
         self,
@@ -210,6 +322,10 @@ class HeadlessCLIRunner:
         effort: str = "low",
         timeout_s: int = 180,
         allow_high_cost: bool = False,
+        on_progress: ProgressCallback | None = None,
+        log_dir: Path | None = None,
+        dispatch_id: str = "",
+        cancel_event: threading.Event | None = None,
     ) -> RunResult:
         norm = normalize_agent(agent)
         if mode not in VALID_MODES:
@@ -217,95 +333,195 @@ class HeadlessCLIRunner:
         validate_cost_policy(norm, effort, allow_high_cost)
 
         t0 = time.monotonic()
-        prefix = resolve_executable(norm)
-        env = os.environ.copy()
-        secrets_to_hide: list[str] = []
+        started_iso = dt.datetime.now(dt.timezone.utc).isoformat()
         tmp = tempfile.TemporaryDirectory(prefix="critter-hq-run-")
-        codex_out: Path | None = None
+        codex_out: Path | None = Path(tmp.name) / "last_msg.txt" if norm == "codex" else None
 
         try:
-            if norm == "qwen":
-                eff_model = model or os.environ.get("QWEN_LOCAL_MODEL") or DEFAULT_QWEN_MODEL
-                base_url = os.environ.get("QWEN_LOCAL_BASE_URL") or DEFAULT_QWEN_BASE_URL
-                key = resolve_qwen_api_key()
-                secrets_to_hide.append(key)
-                approval = {"read-only": "plan", "edit": "auto-edit", "full": "yolo"}[mode]
-                argv = [
-                    *prefix,
-                    "-m", eff_model,
-                    "--auth-type", "openai",
-                    "--openai-base-url", base_url,
-                    "--openai-api-key", key,
-                    "--approval-mode", approval,
-                    "-o", "json",
-                    prompt,
-                ]
-                env["OPENAI_BASE_URL"] = base_url
-                env["OPENAI_API_KEY"] = key
-            elif norm == "codex":
-                eff_model = model or DEFAULT_CODEX_MODEL
-                codex_out = Path(tmp.name) / "last_msg.txt"
-                sandbox = "read-only" if mode == "read-only" else "workspace-write"
-                argv = [
-                    *prefix, "exec",
-                    "-C", str(cwd),
-                    "-m", eff_model,
-                    "--effort", effort,
-                    "-s", sandbox,
-                    "--skip-git-repo-check",
-                    "-o", str(codex_out),
-                    prompt,
-                ]
-            elif norm == "gemini":
-                eff_model = model or DEFAULT_GEMINI_MODEL
-                agy_mode = {"read-only": "plan", "edit": "accept-edits", "full": "auto"}[mode]
-                argv = [
-                    *prefix,
-                    "--model", eff_model,
-                    "--effort", effort,
-                    "--mode", agy_mode,
-                    "--output-format", "json",
-                    "--disable-slash-commands",
-                    "--print", prompt,
-                ]
-            else:
-                raise ValueError(f"Unsupported runner agent: {norm}")
+            argv, stdin_text, env_overrides, eff_model, secrets_to_hide = build_headless_invocation(
+                agent=norm,
+                prompt=prompt,
+                cwd=cwd,
+                mode=mode,
+                model=model,
+                effort=effort,
+                codex_output_file=codex_out,
+            )
+            env = os.environ.copy()
+            env.update(env_overrides)
 
             lock_ctx = qwen_slot_lock(timeout_s=float(timeout_s)) if norm == "qwen" else contextlib.nullcontext()
+            stdout_lines: list[str] = []
+            stderr_lines: list[str] = []
+            stream_events: list[dict[str, Any]] = []
+            final_text_candidates: list[str] = []
+            in_tokens = 0
+            out_tokens = 0
             timed_out = False
-            with lock_ctx:
-                try:
-                    proc = subprocess.run(
-                        argv,
-                        cwd=str(cwd),
-                        env=env,
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=timeout_s,
-                        stdin=subprocess.DEVNULL,
-                    )
-                    code, stdout, stderr = proc.returncode, proc.stdout or "", proc.stderr or ""
-                except subprocess.TimeoutExpired as exc:
-                    timed_out = True
-                    code = 124
-                    stdout = exc.stdout if isinstance(exc.stdout, str) else ""
-                    stderr = (exc.stderr if isinstance(exc.stderr, str) else "") + f"\nTimed out after {timeout_s}s."
+            cancelled = False
+            exit_code = -1
+            pid = 0
 
-            parsed = redact_secrets(parse_cli_output(norm, stdout, codex_output_file=codex_out), secrets_to_hide)
-            stderr_clean = redact_secrets(stderr, secrets_to_hide)
-            stderr_tail = "\n".join(stderr_clean.strip().splitlines()[-10:])
+            with lock_ctx:
+                proc = subprocess.Popen(
+                    argv,
+                    cwd=str(cwd),
+                    env=env,
+                    stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                )
+                pid = proc.pid
+                if on_progress:
+                    on_progress({"kind": "started", "pid": pid, "elapsed_s": 0.0, "summary": f"Process started (PID {pid})"})
+
+                # Feed prompt cleanly via stdin in a short helper thread so PIPE never deadlocks
+                if stdin_text is not None and proc.stdin is not None:
+                    def _write_stdin() -> None:
+                        try:
+                            assert proc.stdin is not None
+                            proc.stdin.write(stdin_text)
+                            proc.stdin.close()
+                        except OSError:
+                            pass
+                    threading.Thread(target=_write_stdin, daemon=True).start()
+
+                def _drain_stderr() -> None:
+                    assert proc.stderr is not None
+                    for line in proc.stderr:
+                        stderr_lines.append(line.rstrip("\r\n"))
+
+                def _drain_stdout() -> None:
+                    nonlocal in_tokens, out_tokens
+                    assert proc.stdout is not None
+                    for raw_line in proc.stdout:
+                        line = raw_line.rstrip("\r\n")
+                        stdout_lines.append(line)
+                        stripped = line.strip()
+                        if not stripped.startswith("{"):
+                            continue
+                        try:
+                            obj = json.loads(stripped)
+                        except json.JSONDecodeError:
+                            continue
+                        ev, txt, it, ot = _extract_stream_progress(obj)
+                        in_tokens = max(in_tokens, it)
+                        out_tokens = max(out_tokens, ot)
+                        if txt:
+                            final_text_candidates.append(txt)
+                        if ev:
+                            ev["elapsed_s"] = round(time.monotonic() - t0, 1)
+                            ev["pid"] = pid
+                            stream_events.append(ev)
+                            if on_progress:
+                                on_progress(ev)
+
+                t_err = threading.Thread(target=_drain_stderr, daemon=True)
+                t_out = threading.Thread(target=_drain_stdout, daemon=True)
+                t_err.start()
+                t_out.start()
+
+                last_hb = t0
+                deadline = t0 + timeout_s
+                while proc.poll() is None:
+                    now = time.monotonic()
+                    if cancel_event and cancel_event.is_set():
+                        cancelled = True
+                        proc.terminate()
+                        break
+                    if now >= deadline:
+                        timed_out = True
+                        proc.kill()
+                        break
+                    if on_progress and (now - last_hb) >= 12.0:
+                        last_hb = now
+                        on_progress({
+                            "kind": "heartbeat",
+                            "pid": pid,
+                            "elapsed_s": round(now - t0, 1),
+                            "summary": f"Still working ({int(now - t0)}s elapsed, PID {pid})...",
+                        })
+                    time.sleep(0.2)
+
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                t_out.join(timeout=2)
+                t_err.join(timeout=2)
+                exit_code = 124 if timed_out else (130 if cancelled else int(proc.returncode or 0))
+
+            # Resolve best output text
+            raw_output = ""
+            if norm == "codex" and codex_out and codex_out.is_file():
+                raw_output = codex_out.read_text(encoding="utf-8", errors="replace").strip()
+            if not raw_output and final_text_candidates:
+                raw_output = final_text_candidates[-1]
+            if not raw_output:
+                raw_output = "\n".join(stdout_lines).strip()
+
+            output_clean = redact_secrets(raw_output, secrets_to_hide)
+            stderr_clean = redact_secrets("\n".join(stderr_lines), secrets_to_hide)
+            if timed_out:
+                stderr_clean = (stderr_clean + f"\nTimed out after {timeout_s}s.").strip()
+            if cancelled:
+                stderr_clean = (stderr_clean + "\nStopped by Boss.").strip()
+            stderr_tail = "\n".join(stderr_clean.splitlines()[-12:])
+            duration_s = round(time.monotonic() - t0, 2)
+
+            # Persist full diagnostic log to SSD!
+            log_path_str = ""
+            if log_dir is not None:
+                try:
+                    log_dir.mkdir(parents=True, exist_ok=True)
+                    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+                    safe_id = dispatch_id or f"pid{pid}"
+                    lp = log_dir / f"{stamp}-{norm}-{safe_id}.json"
+                    diag = {
+                        "dispatch_id": dispatch_id,
+                        "agent": norm,
+                        "model": eff_model,
+                        "effort": "local" if norm == "qwen" else effort,
+                        "mode": mode,
+                        "cwd": str(cwd),
+                        "pid": pid,
+                        "started_at": started_iso,
+                        "finished_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                        "duration_s": duration_s,
+                        "exit_code": exit_code,
+                        "timed_out": timed_out,
+                        "cancelled": cancelled,
+                        "input_tokens": in_tokens,
+                        "output_tokens": out_tokens,
+                        "argv_redacted": [redact_secrets(a, secrets_to_hide) for a in argv],
+                        "prompt": redact_secrets(prompt, secrets_to_hide),
+                        "stream_events": stream_events[-60:],
+                        "output": output_clean,
+                        "stderr": stderr_clean[-6000:],
+                    }
+                    lp.write_text(json.dumps(diag, indent=2, ensure_ascii=False), encoding="utf-8")
+                    log_path_str = str(lp)
+                except OSError:
+                    pass
+
             return RunResult(
-                ok=(code == 0 and not timed_out and bool(parsed)),
+                ok=(exit_code == 0 and not timed_out and not cancelled and bool(output_clean)),
                 agent=norm,
                 model=eff_model,
                 effort="local" if norm == "qwen" else effort,
-                exit_code=code,
-                duration_s=round(time.monotonic() - t0, 2),
-                output=parsed,
+                exit_code=exit_code,
+                duration_s=duration_s,
+                output=output_clean,
                 stderr_tail=stderr_tail,
                 timed_out=timed_out,
+                log_path=log_path_str,
+                input_tokens=in_tokens,
+                output_tokens=out_tokens,
+                stream_events=stream_events,
             )
         finally:
             tmp.cleanup()

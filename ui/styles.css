@@ -122,14 +122,40 @@ body {
 
 .office-meta-chip {
   position: absolute; top: 12px; left: 14px;
-  background: rgba(255, 253, 249, 0.92);
+  display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap;
+  background: rgba(255, 253, 249, 0.94);
   backdrop-filter: blur(8px);
   border: 1px solid var(--border);
   border-radius: 999px;
   padding: 5px 12px; font-size: 11.5px; font-weight: 600;
-  pointer-events: none;
 }
-.office-meta-chip .sep { margin: 0 6px; color: var(--muted); }
+.office-meta-chip .sep { margin: 0 4px; color: var(--muted); }
+
+.live-chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  margin-left: 6px; padding: 2px 8px; border-radius: 999px;
+  background: #e2f5e8; border: 1px solid #9bd1ae; color: #1f5c35; font-size: 11px; font-weight: 700;
+}
+.pulse-dot {
+  width: 8px; height: 8px; border-radius: 50%; background: #27a855;
+  animation: livePulse 1.2s infinite ease-in-out;
+}
+@keyframes livePulse {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(1.45); opacity: 0.45; }
+}
+.stop-mini-btn {
+  border: none; background: #fce2e6; color: #9c2b3d; border-radius: 999px;
+  padding: 2px 7px; font-size: 10.5px; font-weight: 700; cursor: pointer;
+}
+.stop-mini-btn:hover { background: #f8c6ce; }
+
+.diag-log-list { display: flex; flex-direction: column; gap: 6px; max-height: 170px; overflow-y: auto; }
+.diag-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  background: #faf5ed; border: 1px solid var(--border); border-radius: 10px;
+  padding: 7px 10px; font-size: 12px;
+}
 
 .hover-pill {
   position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%);

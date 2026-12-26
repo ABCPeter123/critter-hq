@@ -96,6 +96,7 @@ CREATE TABLE IF NOT EXISTS dispatches (
     error_text TEXT NOT NULL DEFAULT '',
     started_at TEXT NOT NULL,
     finished_at TEXT,
+    log_path TEXT NOT NULL DEFAULT '',
     FOREIGN KEY (task_id) REFERENCES tasks(task_id) ON DELETE CASCADE
 );
 
@@ -232,6 +233,10 @@ class CritterStore:
             self._conn.execute("ALTER TABLE offices ADD COLUMN orchestrator_mode TEXT NOT NULL DEFAULT 'deterministic'")
         if "settings_json" not in office_cols:
             self._conn.execute("ALTER TABLE offices ADD COLUMN settings_json TEXT NOT NULL DEFAULT '{}'")
+
+        disp_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(dispatches)").fetchall()}
+        if "log_path" not in disp_cols:
+            self._conn.execute("ALTER TABLE dispatches ADD COLUMN log_path TEXT NOT NULL DEFAULT ''")
 
         pres_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(agent_presence)").fetchall()}
         additions = [
@@ -508,14 +513,19 @@ class CritterStore:
         bubble: str,
         station: str | None = None,
         active_task_id: str | None = None,
+        mirror_to_chat: bool = True,
+        run_id: str | None = None,
     ) -> dict[str, Any]:
         now = utc_now()
+        clean_bubble = bubble[:160].strip()
         with self._lock:
             existing = self._conn.execute(
                 "SELECT * FROM agent_presence WHERE office_id = ? AND agent_id = ?",
                 (office_id, agent_id),
             ).fetchone()
+            prev_bubble = (existing["bubble"] or "").strip() if existing else ""
             provider = existing["provider"] if existing else (CREW_BY_ID[agent_id].provider if agent_id in CREW_BY_ID else "qwen")
+            speaker_name = (existing["display_name"] if existing and existing["display_name"] else (CREW_BY_ID[agent_id].creature_name if agent_id in CREW_BY_ID else agent_id))
             target_station = station or station_for_state(agent_id, state, provider=provider)
             if existing:
                 self._conn.execute(
@@ -524,7 +534,7 @@ class CritterStore:
                     SET state = ?, station = ?, bubble = ?, active_task_id = ?, updated_at = ?
                     WHERE office_id = ? AND agent_id = ?
                     """,
-                    (state, target_station, bubble[:160], active_task_id, now, office_id, agent_id),
+                    (state, target_station, clean_bubble, active_task_id, now, office_id, agent_id),
                 )
             else:
                 prof = CREW_BY_ID.get(agent_id)
@@ -537,7 +547,7 @@ class CritterStore:
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
                     """,
                     (
-                        office_id, agent_id, state, target_station, bubble[:160], active_task_id,
+                        office_id, agent_id, state, target_station, clean_bubble, active_task_id,
                         prof.creature_name if prof else agent_id,
                         prof.species if prof else "hamster",
                         prof.color if prof else "#f497a9",
@@ -551,10 +561,39 @@ class CritterStore:
                 "agent_id": agent_id,
                 "state": state,
                 "station": target_station,
-                "bubble": bubble[:160],
+                "bubble": clean_bubble,
                 "active_task_id": active_task_id,
             }
             self._append_event_unlocked(office_id, "presence", agent_id, payload, now)
+
+            # Mirror every new non-sleeping spoken bubble straight into #office-lounge Group Chat!
+            skip_bubbles = {"", "Zzz...", "Ready for orders!"}
+            if mirror_to_chat and state != "sleeping" and clean_bubble not in skip_bubbles and clean_bubble != prev_bubble:
+                msg_id = new_id("msg")
+                self._conn.execute(
+                    """
+                    INSERT INTO messages(message_id, office_id, run_id, msg_type, sender, recipient, subject, body, created_at)
+                    VALUES (?, ?, ?, 'bubble', ?, 'all', '', ?, ?)
+                    """,
+                    (msg_id, office_id, run_id, speaker_name, clean_bubble, now),
+                )
+                self._append_event_unlocked(
+                    office_id,
+                    "message",
+                    speaker_name,
+                    {
+                        "message_id": msg_id,
+                        "office_id": office_id,
+                        "run_id": run_id,
+                        "msg_type": "bubble",
+                        "sender": speaker_name,
+                        "recipient": "all",
+                        "subject": "",
+                        "body": clean_bubble,
+                        "created_at": now,
+                    },
+                    now,
+                )
             self._conn.commit()
             return payload
 
@@ -762,19 +801,59 @@ class CritterStore:
             return dispatch_id
 
     def record_dispatch_end(
-        self, *, dispatch_id: str, status: str, duration_s: float, output_text: str, error_text: str = ""
+        self, *, dispatch_id: str, status: str, duration_s: float, output_text: str, error_text: str = "", log_path: str = ""
     ) -> None:
         now = utc_now()
         with self._lock:
             self._conn.execute(
                 """
                 UPDATE dispatches
-                SET status = ?, duration_s = ?, output_text = ?, error_text = ?, finished_at = ?
+                SET status = ?, duration_s = ?, output_text = ?, error_text = ?, finished_at = ?, log_path = ?
                 WHERE dispatch_id = ?
                 """,
-                (status, duration_s, output_text, error_text, now, dispatch_id),
+                (status, duration_s, output_text, error_text, now, log_path, dispatch_id),
             )
             self._conn.commit()
+
+    def list_dispatches(self, office_id: str, limit: int = 25) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT dispatch_id, task_id, run_id, agent_id, model, effort, status, duration_s,
+                       started_at, finished_at, log_path, substr(error_text, 1, 200) AS error_preview
+                FROM dispatches
+                WHERE office_id = ?
+                ORDER BY started_at DESC
+                LIMIT ?
+                """,
+                (office_id, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def recover_orphaned_runs(self) -> int:
+        """On clean boot, settle any stale 'running' dispatches/tasks left over from a prior server restart."""
+        now = utc_now()
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE dispatches SET status = 'interrupted', finished_at = ?, error_text = 'Server restarted during run' WHERE status = 'running'",
+                (now,),
+            )
+            self._conn.execute(
+                "UPDATE tasks SET status = 'failed', error_message = 'Server restarted during run', updated_at = ? WHERE status = 'dispatched'",
+                (now,),
+            )
+            self._conn.execute(
+                "UPDATE runs SET status = 'failed', updated_at = ? WHERE status = 'running'",
+                (now,),
+            )
+            self._conn.execute("DELETE FROM agent_presence WHERE is_ephemeral = 1")
+            self._conn.execute(
+                "UPDATE agent_presence SET state = 'sleeping', station = CASE WHEN agent_id = 'orchestrator' THEN 'boss_desk' ELSE 'nap_zone' END, bubble = CASE WHEN agent_id = 'orchestrator' THEN 'Ready for orders!' ELSE 'Zzz...' END, active_task_id = NULL, updated_at = ?",
+                (now,),
+            )
+            self._conn.execute("DELETE FROM file_leases")
+            self._conn.commit()
+            return int(cur.rowcount or 0)
 
     # --- Conflict-Prevention File Leases ---
 
