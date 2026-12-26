@@ -6,6 +6,7 @@ import datetime as dt
 import json
 import threading
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -17,13 +18,20 @@ from critter_hq.core.context_guard import (
 from critter_hq.core.models import CREW_BY_ID
 from critter_hq.core.policy import (
     CIRCUIT_BREAKER_LIMIT,
+    DEFAULT_QWEN_BASE_URL,
     classify_task_type,
     normalize_agent,
     resolve_route,
 )
 from critter_hq.kg.indexer import index_office_workspace
 from critter_hq.kg.query import build_context_packet
-from critter_hq.runners.cli_runner import AgentRunner, HeadlessCLIRunner, RunResult, get_live_qwen_ctx
+from critter_hq.runners.cli_runner import (
+    AgentRunner,
+    HeadlessCLIRunner,
+    RunResult,
+    get_live_qwen_ctx,
+    resolve_qwen_api_key,
+)
 from critter_hq.store.db import CritterStore
 
 
@@ -54,6 +62,110 @@ class OfficeOrchestrator:
                 body=f"Boss hit Stop — signaling {len(events)} active agent process(es) to wrap up now.",
             )
         return len(events)
+
+    def assist_shell_command(
+        self,
+        *,
+        office_id: str,
+        intent: str,
+        cwd: str,
+        last_command: str = "",
+        last_error: str = "",
+    ) -> dict[str, Any]:
+        """Fast AI-assisted PowerShell command generator & error fixer grounded in the Office's KG."""
+        office = self.store.get_office(office_id)
+        if not office:
+            raise KeyError(f"Unknown office: {office_id}")
+        settings = office["settings"]
+        route = resolve_route(settings, task_type="coding")
+        kg_pkt = build_context_packet(self.store, office_id, f"{intent} {last_command} {last_error}", max_chars=1200)
+
+        err_block = ""
+        if last_command or last_error:
+            err_block = f"\nPrevious failed command: {last_command}\nError output:\n{last_error[:1200]}\n"
+
+        sys_msg = (
+            "You are Mochi, a helpful Windows PowerShell 5.1 coding assistant inside CritterHQ. "
+            "Do NOT use bash-only syntax like && or head -n; use valid Windows PowerShell 5.1 syntax. "
+            "Respond ONLY with a valid JSON object containing keys: "
+            "\"command\" (exact PowerShell command to run), "
+            "\"explanation\" (concise 1-2 sentence explanation), "
+            "\"risk\" (\"safe\" for read-only/test commands or \"write\" for commands that modify files)."
+        )
+        user_msg = f"Working directory: {cwd}\n{kg_pkt['packet']}\n{err_block}\nUser request: {intent}"
+
+        raw_text = ""
+        t0 = time.monotonic()
+        # Fast path: call local Qwen HTTP directly (~2-4s!) instead of full CLI startup!
+        if route["provider"] == "qwen" and isinstance(self.runner, HeadlessCLIRunner):
+            try:
+                payload = {
+                    "model": route["model"],
+                    "messages": [
+                        {"role": "system", "content": sys_msg},
+                        {"role": "user", "content": user_msg},
+                    ],
+                    "max_tokens": 350,
+                    "temperature": 0.1,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                }
+                req = urllib.request.Request(
+                    f"{DEFAULT_QWEN_BASE_URL.rstrip('/')}/chat/completions",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={
+                        "Authorization": f"Bearer {resolve_qwen_api_key()}",
+                        "Content-Type": "application/json",
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=35) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                raw_text = (data["choices"][0]["message"].get("content") or "").strip()
+            except Exception as exc:
+                return {"ok": False, "error": f"Local Qwen assist failed: {exc}", "provider": "qwen"}
+        else:
+            res = self.runner.execute(
+                agent=route["provider"],
+                prompt=f"{sys_msg}\n\n{user_msg}",
+                cwd=Path(cwd),
+                mode="read-only",
+                model=route["model"],
+                effort=route["effort"],
+                timeout_s=60,
+                allow_high_cost=settings["tuning"]["allow_high_cost"],
+            )
+            if not res.ok:
+                return {"ok": False, "error": res.stderr_tail or "AI assist failed", "provider": route["provider"]}
+            raw_text = res.output.strip()
+
+        # Extract JSON object from model output cleanly
+        parsed: dict[str, Any] | None = None
+        start, end = raw_text.find("{"), raw_text.rfind("}")
+        if start >= 0 and end > start:
+            try:
+                cand = json.loads(raw_text[start : end + 1])
+                if isinstance(cand, dict) and cand.get("command"):
+                    parsed = cand
+            except json.JSONDecodeError:
+                parsed = None
+
+        if parsed:
+            cmd = str(parsed.get("command") or "").strip()
+            expl = str(parsed.get("explanation") or "Generated PowerShell command.").strip()
+            risk = "write" if str(parsed.get("risk") or "").lower() == "write" else "safe"
+        else:
+            cmd = raw_text.strip().strip("`")
+            expl = "Suggested PowerShell command."
+            risk = "safe"
+
+        return {
+            "ok": True,
+            "provider": route["provider"],
+            "model": route["model"],
+            "duration_s": round(time.monotonic() - t0, 2),
+            "command": cmd,
+            "explanation": expl,
+            "risk": risk,
+        }
 
     def ensure_indexed(self, office_id: str) -> dict[str, Any]:
         office = self.store.get_office(office_id)

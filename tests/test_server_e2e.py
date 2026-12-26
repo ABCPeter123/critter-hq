@@ -99,6 +99,20 @@ class TestServerE2E(unittest.TestCase):
         self.assertIn("qwen_server", tel)
         self.assertIn("usage", tel)
 
+        # 2e. Qwen server status + Direct PowerShell + AI shell assist endpoints
+        _, qs_raw = self._get("/api/qwen-server/status")
+        self.assertTrue(json.loads(qs_raw)["ok"])
+
+        code, sh_res = self._post(f"/api/offices/{oid}/shell/exec", {"command": "echo CRITTER_SHELL_OK"})
+        self.assertEqual(code, 200)
+        self.assertTrue(sh_res["ok"])
+        self.assertIn("CRITTER_SHELL_OK", sh_res["stdout"])
+
+        code, ai_res = self._post(f"/api/offices/{oid}/shell/assist", {"intent": "list python files"})
+        self.assertEqual(code, 200)
+        self.assertTrue(ai_res["ok"])
+        self.assertTrue(bool(ai_res["command"]))
+
         # 3. Search KG cabinet
         _, kg_raw = self._get(f"/api/offices/{oid}/kg/search?q=start_mic")
         kg_data = json.loads(kg_raw)

@@ -177,6 +177,27 @@ window.CritterMonitorView = (() => {
     }, 220);
   }
 
+  async function controlQwenServer(action) {
+    const statusEl = document.getElementById("qwenCtrlStatus");
+    const btns = ["btnQwenStart", "btnQwenRestart", "btnQwenStop"].map((id) => document.getElementById(id));
+    btns.forEach((b) => { if (b) b.disabled = true; });
+    if (statusEl) statusEl.textContent = action === "restart" ? "Restarting Qwen server..." : action === "start" ? "Starting Qwen server..." : "Stopping Qwen server...";
+    try {
+      const res = await fetch(`/api/qwen-server/${action}`, { method: "POST" });
+      const data = await res.json();
+      if (statusEl) {
+        statusEl.textContent = data.ok
+          ? (data.reachable ? `Online (PID ${(data.pids || []).join(", ") || "active"})` : "Stopped cleanly")
+          : `Error: ${data.error || "failed"}`;
+      }
+      await refresh();
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `Request failed: ${err}`;
+    } finally {
+      btns.forEach((b) => { if (b) b.disabled = false; });
+    }
+  }
+
   function init() {
     const rngKg = document.getElementById("rngKgChars");
     const rngTo = document.getElementById("rngTimeout");
@@ -185,6 +206,9 @@ window.CritterMonitorView = (() => {
     rngTo.addEventListener("input", () => { document.getElementById("lblTimeout").textContent = rngTo.value; scheduleSaveTuning(); });
     chkHi.addEventListener("change", scheduleSaveTuning);
     document.getElementById("btnRefreshMonitor").addEventListener("click", refresh);
+    document.getElementById("btnQwenStart").addEventListener("click", () => controlQwenServer("start"));
+    document.getElementById("btnQwenRestart").addEventListener("click", () => controlQwenServer("restart"));
+    document.getElementById("btnQwenStop").addEventListener("click", () => controlQwenServer("stop"));
   }
 
   function open(officeId) {

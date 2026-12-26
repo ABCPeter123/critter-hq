@@ -22,7 +22,8 @@
         <select id="officeSelect" aria-label="Select Office"></select>
       </div>
       <button id="btnVisualKG" class="btn btn-sage" title="Open Visual Knowledge Graph Explorer">🕸️ Visual KG</button>
-      <button id="btnMonitor" class="btn btn-cream" title="Open System Monitor & Dev Tuning Panel">📊 Monitor</button>
+      <button id="btnTerminal" class="btn btn-soft" title="Open Cozy PowerShell Workbench with Smart AI Assist">💻 Shell</button>
+      <button id="btnMonitor" class="btn btn-cream" title="Open System Monitor, Qwen Controls & Dev Tuning">📊 Monitor</button>
       <button id="btnDemo" class="btn btn-soft" title="Watch 4 sub-agents spawn with extra folding laptops (0 tokens)">✨ Demo Crew</button>
       <button id="btnReindex" class="btn btn-soft" title="Refresh SSD Knowledge Graph">↻ Sync</button>
       <button id="btnAddOffice" class="btn btn-soft" title="Open a new project office">+ Office</button>
@@ -215,14 +216,20 @@
         <section class="monitor-mid">
           <div class="mon-card">
             <div class="block-head">
-              <span class="block-title">🐹 Local Qwen Context Window &amp; Slot</span>
+              <span class="block-title">🐹 Local Qwen Server &amp; 32k Context</span>
               <span id="qwenStatePill" class="soft-chip">Checking...</span>
             </div>
             <div class="ctx-bar-wrap">
               <div class="ctx-bar-fill" id="qwenCtxBar" style="width:0%"></div>
             </div>
             <div class="ctx-meta" id="qwenCtxMeta">0 / 0 tokens (0%)</div>
-            <div class="helper-text" id="qwenModelMeta" style="margin-top:6px"></div>
+            <div class="helper-text" id="qwenModelMeta" style="margin-top:4px"></div>
+            <div class="qwen-ctrl-bar">
+              <button type="button" id="btnQwenStart" class="btn btn-sage btn-xs">▶ Start</button>
+              <button type="button" id="btnQwenRestart" class="btn btn-cream btn-xs">↻ Restart</button>
+              <button type="button" id="btnQwenStop" class="btn btn-soft btn-xs">⏹ Stop</button>
+              <span id="qwenCtrlStatus" class="helper-text"></span>
+            </div>
           </div>
 
           <div class="mon-card">
@@ -266,6 +273,58 @@
     </div>
   </div>
 
+  <!-- Cozy PowerShell Workbench + Smart AI Assistant Overlay -->
+  <div class="kg-overlay hidden" id="terminalOverlay" role="dialog" aria-label="Cozy PowerShell Workbench">
+    <div class="monitor-modal">
+      <div class="kg-header">
+        <div>
+          <h2>💻 Cozy PowerShell Studio — AI-Assisted Terminal</h2>
+          <span class="kg-sub">Direct persistent PowerShell in your active office + KG-grounded AI command helper</span>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center">
+          <button type="button" class="btn btn-soft btn-xs" data-quick-cmd="git status --short">git status</button>
+          <button type="button" class="btn btn-soft btn-xs" data-quick-cmd="python -B scripts/ci.py">Run CI</button>
+          <button type="button" class="btn btn-soft btn-xs" data-quick-cmd="Get-ChildItem | Select-Object Name,Length,LastWriteTime">Files</button>
+          <button type="button" id="btnShellClear" class="btn btn-soft btn-xs">🧹 Clear</button>
+          <button type="button" id="btnCloseTerminal" class="btn btn-soft">✕ Close</button>
+        </div>
+      </div>
+
+      <div class="term-body">
+        <!-- Left: Warm Espresso PowerShell Console -->
+        <div class="term-main">
+          <div id="shellOutputFeed" class="term-feed"></div>
+          <form id="shellForm" class="term-input-bar">
+            <span id="shellCwdLabel" class="term-cwd-pill">PS &gt;</span>
+            <input id="shellCmdInput" type="text" placeholder="Type a PowerShell command (↑/↓ for history)..." autocomplete="off" />
+            <button type="button" id="btnShellStop" class="btn btn-soft btn-xs hidden">🛑 Stop</button>
+            <button type="submit" id="btnShellRun" class="btn btn-warm btn-xs">Run ↵</button>
+          </form>
+        </div>
+
+        <!-- Right: Smart AI Coding Companion -->
+        <aside class="term-ai-pane">
+          <div class="pip-banner">
+            <div class="banner-art">🐹</div>
+            <div>
+              <strong>Smart AI Shell Helper</strong>
+              <span>Uses your Knowledge Graph &amp; enabled model to write or fix PowerShell</span>
+            </div>
+          </div>
+          <form id="aiShellForm" class="ai-shell-form">
+            <textarea id="aiShellInput" rows="3" placeholder="Describe what you want to do (e.g. 'run only the context guard tests' or 'list top 10 largest Python files')..."></textarea>
+            <button type="submit" id="btnAiShellAsk" class="btn btn-warm">✨ Generate PowerShell</button>
+          </form>
+          <div id="aiSuggestCard" class="mon-card hidden"></div>
+          <div class="card-block" style="margin-top:auto">
+            <div class="block-title">Tips</div>
+            <p class="helper-text">• Use <code>cd folder</code> — your working directory persists across commands.<br>• Any failed command gets a <b>🩹 Fix with AI</b> button automatically.<br>• Click <b>🦉 Ask Pip to Edit</b> to turn a shell task into a full code edit.</p>
+          </div>
+        </aside>
+      </div>
+    </div>
+  </div>
+
   <!-- Add New Office Modal -->
   <dialog id="addOfficeDialog" class="modal">
     <form method="dialog" id="addOfficeForm">
@@ -283,6 +342,7 @@
 
   <script src="/kg_view.js"></script>
   <script src="/monitor_view.js"></script>
+  <script src="/terminal_view.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

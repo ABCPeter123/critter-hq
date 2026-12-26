@@ -17,6 +17,8 @@ from critter_hq.core.policy import MODEL_CATALOG, TASK_TYPES
 from critter_hq.kg.query import build_context_packet, get_blast_radius, get_graph_overview, get_visual_graph, search_symbols
 from critter_hq.orchestrator.engine import OfficeOrchestrator
 from critter_hq.runners.cli_runner import AgentRunner, doctor_status
+from critter_hq.runners.qwen_server import qwen_server_status, restart_qwen_server, start_qwen_server, stop_qwen_server
+from critter_hq.runners.shell_runner import OfficeShellManager
 from critter_hq.store.db import CritterStore
 from critter_hq.telemetry.monitor import TelemetryCollector
 
@@ -31,6 +33,7 @@ class CritterApp:
         self.store = CritterStore(db_path)
         self.store.recover_orphaned_runs()
         self.telemetry = TelemetryCollector(self.store)
+        self.shells = OfficeShellManager()
         self.orchestrator = OfficeOrchestrator(self.store, runner=runner)
         self.ui_dir = ui_dir or UI_DIR
 
@@ -86,7 +89,7 @@ def _make_handler(app: CritterApp):
             if path in ("/", "/index.html"):
                 self._send_file(app.ui_dir / "index.html")
                 return
-            if path in ("/styles.css", "/app.js", "/kg_view.js", "/monitor_view.js"):
+            if path in ("/styles.css", "/app.js", "/kg_view.js", "/monitor_view.js", "/terminal_view.js"):
                 self._send_file(app.ui_dir / path.lstrip("/"))
                 return
             if path.startswith("/assets/"):
@@ -100,6 +103,9 @@ def _make_handler(app: CritterApp):
                 return
             if path == "/api/doctor":
                 self._send_json(HTTPStatus.OK, doctor_status())
+                return
+            if path == "/api/qwen-server/status":
+                self._send_json(HTTPStatus.OK, qwen_server_status())
                 return
             if path == "/api/telemetry":
                 oid = (qs.get("office_id") or [None])[0]
@@ -170,6 +176,14 @@ def _make_handler(app: CritterApp):
                     self._send_json(HTTPStatus.OK, app.telemetry.snapshot(office_id=office_id))
                     return
 
+                if sub == "shell":
+                    cwd = app.shells.get_cwd(office_id, office["workspace_path"])
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "cwd": str(cwd), "history": app.shells.get_history(office_id, limit=30)},
+                    )
+                    return
+
                 if sub == "kg/graph":
                     max_nodes = min(140, max(10, int((qs.get("max_nodes") or ["75"])[0] or "75")))
                     self._send_json(HTTPStatus.OK, {"ok": True, **get_visual_graph(app.store, office_id, max_nodes=max_nodes)})
@@ -230,6 +244,19 @@ def _make_handler(app: CritterApp):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid JSON: {exc}"})
                 return
 
+            if path == "/api/qwen-server/start":
+                res = start_qwen_server()
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_GATEWAY, res)
+                return
+            if path == "/api/qwen-server/stop":
+                res = stop_qwen_server()
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_GATEWAY, res)
+                return
+            if path == "/api/qwen-server/restart":
+                res = restart_qwen_server()
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_GATEWAY, res)
+                return
+
             if path == "/api/offices":
                 name = str(body.get("name") or "").strip()
                 ws = str(body.get("workspace_path") or "").strip()
@@ -250,11 +277,49 @@ def _make_handler(app: CritterApp):
                 return
 
             parts = [p for p in path.split("/") if p]
-            if len(parts) == 4 and parts[0] == "api" and parts[1] == "offices":
+            if len(parts) >= 4 and parts[0] == "api" and parts[1] == "offices":
                 office_id = parts[2]
-                action = parts[3]
-                if not app.store.get_office(office_id):
+                action = "/".join(parts[3:])
+                office = app.store.get_office(office_id)
+                if not office:
                     self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown office: {office_id}"})
+                    return
+
+                if action == "shell/exec":
+                    cmd = str(body.get("command") or "").strip()
+                    timeout_s = max(5, min(300, int(body.get("timeout_s") or 60)))
+                    res = app.shells.execute(office_id, cmd, default_cwd=office["workspace_path"], timeout_s=timeout_s)
+                    self._send_json(HTTPStatus.OK, res.to_dict())
+                    return
+
+                if action == "shell/stop":
+                    stopped = app.shells.stop_active(office_id)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "stopped": stopped})
+                    return
+
+                if action == "shell/clear":
+                    app.shells.clear_history(office_id)
+                    self._send_json(HTTPStatus.OK, {"ok": True})
+                    return
+
+                if action == "shell/assist":
+                    intent = str(body.get("intent") or "").strip()
+                    if not intent:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "intent is required."})
+                        return
+                    cwd = str(app.shells.get_cwd(office_id, office["workspace_path"]))
+                    try:
+                        res = app.orchestrator.assist_shell_command(
+                            office_id=office_id,
+                            intent=intent,
+                            cwd=cwd,
+                            last_command=str(body.get("last_command") or ""),
+                            last_error=str(body.get("last_error") or ""),
+                        )
+                    except ValueError as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                        return
+                    self._send_json(HTTPStatus.OK, res)
                     return
 
                 if action == "index":

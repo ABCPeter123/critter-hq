@@ -92,6 +92,14 @@
     if (e.target.id === "monitorOverlay") window.CritterMonitorView.close();
   });
 
+  document.getElementById("btnTerminal").addEventListener("click", () => {
+    if (currentOfficeId) window.CritterTerminalView.open(currentOfficeId);
+  });
+  document.getElementById("btnCloseTerminal").addEventListener("click", () => window.CritterTerminalView.close());
+  document.getElementById("terminalOverlay").addEventListener("click", (e) => {
+    if (e.target.id === "terminalOverlay") window.CritterTerminalView.close();
+  });
+
   function getNormalizedPoint(ev) {
     const rect = canvas.getBoundingClientRect();
     return { nx: (ev.clientX - rect.left) / rect.width, ny: (ev.clientY - rect.top) / rect.height };
@@ -788,6 +796,7 @@
 
   window.CritterKGView.init();
   window.CritterMonitorView.init();
+  window.CritterTerminalView.init();
   requestAnimationFrame(loop);
   loadCity();
 })();

@@ -23,7 +23,7 @@ def check_syntax() -> None:
 
 def check_ui_budget() -> None:
     ui_dir = REPO_ROOT / "ui"
-    required_code = ["index.html", "styles.css", "app.js", "kg_view.js", "monitor_view.js"]
+    required_code = ["index.html", "styles.css", "app.js", "kg_view.js", "monitor_view.js", "terminal_view.js"]
     code_total = 0
     for name in required_code:
         p = ui_dir / name
