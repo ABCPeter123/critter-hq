@@ -13,9 +13,10 @@ ALLOWED_IMPORTS: dict[str, set[str]] = {
     "core": set(),
     "store": {"core"},
     "kg": {"core", "store"},
+    "telemetry": {"core", "store"},
     "runners": {"core"},
     "orchestrator": {"core", "store", "kg", "runners"},
-    "server": {"core", "store", "kg", "runners", "orchestrator"},
+    "server": {"core", "store", "kg", "telemetry", "runners", "orchestrator"},
 }
 
 

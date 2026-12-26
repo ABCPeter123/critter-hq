@@ -60,7 +60,7 @@ class TestOrchestrator(unittest.TestCase):
         res = orch.execute_run(office_id=oid, run_id=run["run_id"])
         self.assertEqual(res["status"], "completed")
         self.assertEqual([c["agent"] for c in runner.calls], ["qwen", "gemini"])
-        self.assertIn("UPSTREAM HANDOFF", str(runner.calls[1]["prompt"]))
+        self.assertIn("TEAMMATE HANDOFF", str(runner.calls[1]["prompt"]))
         self.assertIn("qwen completed cleanly.", str(runner.calls[1]["prompt"]))
 
     def test_file_leases_prevent_conflicts(self) -> None:

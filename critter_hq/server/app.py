@@ -1,4 +1,4 @@
-"""Stdlib ThreadingHTTPServer + SSE live event stream for CritterHQ."""
+"""Stdlib ThreadingHTTPServer + SSE live event stream + Telemetry & Crew Policy API for CritterHQ."""
 from __future__ import annotations
 
 import argparse
@@ -13,20 +13,23 @@ from typing import Any
 
 from critter_hq import __version__
 from critter_hq.core.models import DEFAULT_CREW, ORCHESTRATOR_MODES
+from critter_hq.core.policy import MODEL_CATALOG, TASK_TYPES
 from critter_hq.kg.query import build_context_packet, get_blast_radius, get_graph_overview, get_visual_graph, search_symbols
 from critter_hq.orchestrator.engine import OfficeOrchestrator
 from critter_hq.runners.cli_runner import AgentRunner, doctor_status
 from critter_hq.store.db import CritterStore
+from critter_hq.telemetry.monitor import TelemetryCollector
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 UI_DIR = REPO_ROOT / "ui"
 
 
 class CritterApp:
-    """Application container holding the SQLite store and Pip orchestrator."""
+    """Application container holding the SQLite store, TelemetryCollector, and Pip orchestrator."""
 
     def __init__(self, db_path: Path | str, runner: AgentRunner | None = None, ui_dir: Path | None = None) -> None:
         self.store = CritterStore(db_path)
+        self.telemetry = TelemetryCollector(self.store)
         self.orchestrator = OfficeOrchestrator(self.store, runner=runner)
         self.ui_dir = ui_dir or UI_DIR
 
@@ -82,7 +85,7 @@ def _make_handler(app: CritterApp):
             if path in ("/", "/index.html"):
                 self._send_file(app.ui_dir / "index.html")
                 return
-            if path in ("/styles.css", "/app.js", "/kg_view.js"):
+            if path in ("/styles.css", "/app.js", "/kg_view.js", "/monitor_view.js"):
                 self._send_file(app.ui_dir / path.lstrip("/"))
                 return
             if path.startswith("/assets/"):
@@ -97,6 +100,10 @@ def _make_handler(app: CritterApp):
             if path == "/api/doctor":
                 self._send_json(HTTPStatus.OK, doctor_status())
                 return
+            if path == "/api/telemetry":
+                oid = (qs.get("office_id") or [None])[0]
+                self._send_json(HTTPStatus.OK, app.telemetry.snapshot(office_id=oid))
+                return
             if path == "/api/city":
                 offices = app.store.list_offices()
                 districts = sorted({o["district"] for o in offices} | {"engineering"})
@@ -108,6 +115,8 @@ def _make_handler(app: CritterApp):
                         "districts": districts,
                         "offices": offices,
                         "orchestrator_modes": list(ORCHESTRATOR_MODES),
+                        "model_catalog": MODEL_CATALOG,
+                        "task_types": list(TASK_TYPES),
                         "crew": [c.to_dict() for c in DEFAULT_CREW],
                     },
                 )
@@ -128,6 +137,8 @@ def _make_handler(app: CritterApp):
                         {
                             "ok": True,
                             "office": office,
+                            "model_catalog": MODEL_CATALOG,
+                            "task_types": list(TASK_TYPES),
                             "presence": app.store.get_office_presence(office_id),
                             "tasks": app.store.list_tasks(office_id, limit=30),
                             "messages": app.store.list_messages(office_id, limit=50),
@@ -139,6 +150,14 @@ def _make_handler(app: CritterApp):
                     )
                     return
 
+                if sub == "settings":
+                    self._send_json(HTTPStatus.OK, {"ok": True, "settings": office["settings"], "model_catalog": MODEL_CATALOG})
+                    return
+
+                if sub == "telemetry":
+                    self._send_json(HTTPStatus.OK, app.telemetry.snapshot(office_id=office_id))
+                    return
+
                 if sub == "kg/graph":
                     max_nodes = min(140, max(10, int((qs.get("max_nodes") or ["75"])[0] or "75")))
                     self._send_json(HTTPStatus.OK, {"ok": True, **get_visual_graph(app.store, office_id, max_nodes=max_nodes)})
@@ -147,7 +166,7 @@ def _make_handler(app: CritterApp):
                 if sub == "kg/search":
                     q = (qs.get("q") or [""])[0]
                     hits = search_symbols(app.store, office_id, q, limit=15)
-                    packet = build_context_packet(app.store, office_id, q, max_chars=2200)
+                    packet = build_context_packet(app.store, office_id, q, max_chars=office["settings"]["tuning"]["kg_packet_chars"])
                     self._send_json(HTTPStatus.OK, {"ok": True, "hits": hits, "context_packet": packet})
                     return
 
@@ -231,6 +250,15 @@ def _make_handler(app: CritterApp):
                     self._send_json(HTTPStatus.OK, {"ok": True, "kg": stats})
                     return
 
+                if action == "settings":
+                    try:
+                        updated = app.store.update_office_settings(office_id, body)
+                    except (ValueError, TypeError) as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                        return
+                    self._send_json(HTTPStatus.OK, {"ok": True, "settings": updated})
+                    return
+
                 if action == "orchestrator":
                     mode = str(body.get("mode") or "").strip()
                     try:
@@ -271,9 +299,11 @@ def _make_handler(app: CritterApp):
                             objective=objective,
                             strategy=str(body.get("strategy") or "auto"),
                             mode=str(body.get("mode") or "read-only"),
-                            effort=str(body.get("effort") or "low"),
-                            allow_high_cost=bool(body.get("allow_high_cost", False)),
-                            timeout_s=int(body.get("timeout_s") or 180),
+                            effort=body.get("effort") or None,
+                            model=body.get("model") or None,
+                            task_type=body.get("task_type") or None,
+                            allow_high_cost=body.get("allow_high_cost"),
+                            timeout_s=int(body["timeout_s"]) if body.get("timeout_s") else None,
                             spawn_as_subagents=bool(body.get("spawn_as_subagents", False)),
                         )
                     except ValueError as exc:

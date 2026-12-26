@@ -1,4 +1,4 @@
-"""Pip the Owl — Orca-inspired DAG orchestrator with dynamic sub-agent critters, configurable planner, KG packets, and leases."""
+"""Pip the Owl — Deterministic & LLM-plannable DAG orchestrator with per-task model/effort routing, dynamic critters, and warm groupchat."""
 from __future__ import annotations
 
 import concurrent.futures
@@ -9,7 +9,12 @@ from pathlib import Path
 from typing import Any
 
 from critter_hq.core.models import CREW_BY_ID
-from critter_hq.core.policy import CIRCUIT_BREAKER_LIMIT, normalize_agent, validate_cost_policy
+from critter_hq.core.policy import (
+    CIRCUIT_BREAKER_LIMIT,
+    classify_task_type,
+    normalize_agent,
+    resolve_route,
+)
 from critter_hq.kg.indexer import index_office_workspace
 from critter_hq.kg.query import build_context_packet
 from critter_hq.runners.cli_runner import AgentRunner, HeadlessCLIRunner, RunResult
@@ -29,7 +34,7 @@ class OfficeOrchestrator:
         if not office:
             raise KeyError(f"Unknown office: {office_id}")
         self.store.set_agent_presence(
-            office_id, "orchestrator", state="reading_kg", station="cabinet", bubble="Organizing the file cabinets..."
+            office_id, "orchestrator", state="reading_kg", station="cabinet", bubble="Tidying up the file cabinets..."
         )
         stats = index_office_workspace(self.store, office_id, office["workspace_path"])
         self.store.set_agent_presence(
@@ -48,29 +53,32 @@ class OfficeOrchestrator:
         planner_agent: str,
         objective: str,
         mode: str,
-        effort: str,
-        allow_high_cost: bool,
+        settings: dict[str, Any],
     ) -> list[dict[str, Any]] | None:
-        """Optionally let local Qwen or low-effort Gemini decompose a complex goal into 1-3 sub-agent tasks."""
         oid = office["office_id"]
+        enabled_provs = [p for p, cfg in settings["providers"].items() if cfg.get("enabled")]
+        if not enabled_provs or planner_agent not in enabled_provs:
+            return None
+        route = resolve_route(settings, task_type="analysis", explicit_provider=planner_agent)
         kg_pkt = build_context_packet(self.store, oid, objective, max_chars=1400)
         planner_prompt = (
-            "You are Pip, the office orchestrator. Decompose the user's goal into 1 to 3 minimal, bounded tasks.\n"
-            "Rules: Prefer local free 'qwen' for coding/analysis; add a read-only 'gemini' or 'codex' reviewer only if verification is genuinely needed.\n"
-            "Return ONLY a JSON array of objects with keys: title, prompt, agent ('qwen'|'codex'|'gemini'), mode ('read-only'|'edit'), depends_on_prev (bool).\n\n"
+            "You are Pip, the office orchestrator. Decompose the Boss's goal into 1 to 3 minimal, bounded tasks.\n"
+            f"ONLY assign agents from this allowed list: {enabled_provs}. NEVER assign any disabled agent.\n"
+            "Return ONLY a JSON array of objects with keys: title, prompt, task_type ('coding'|'analysis'|'review'|'architecture'), mode ('read-only'|'edit'), depends_on_prev (bool).\n\n"
             f"{kg_pkt['packet']}\n\nGOAL: {objective}"
         )
         self.store.set_agent_presence(
-            oid, "orchestrator", state="coding", station="boss_desk", bubble=f"Planning DAG with {planner_agent}..."
+            oid, "orchestrator", state="coding", station="boss_desk", bubble=f"Sketching a team plan with {planner_agent}..."
         )
         res = self.runner.execute(
-            agent=planner_agent,
+            agent=route["provider"],
             prompt=planner_prompt,
             cwd=Path(office["workspace_path"]),
             mode="read-only",
-            effort=effort,
+            model=route["model"],
+            effort=route["effort"],
             timeout_s=90,
-            allow_high_cost=allow_high_cost,
+            allow_high_cost=settings["tuning"]["allow_high_cost"],
         )
         if not res.ok:
             return None
@@ -88,14 +96,16 @@ class OfficeOrchestrator:
         for item in items[:3]:
             if not isinstance(item, dict):
                 continue
-            ag = str(item.get("agent") or "qwen").lower()
-            if ag not in ("qwen", "codex", "gemini"):
-                ag = "qwen"
-            validate_cost_policy(ag, effort, allow_high_cost)
+            ttype = str(item.get("task_type") or "coding").lower()
+            if ttype not in ("coding", "analysis", "review", "architecture"):
+                ttype = "coding"
+            r = resolve_route(settings, task_type=ttype)
             cleaned.append({
                 "title": str(item.get("title") or objective)[:80],
                 "prompt": str(item.get("prompt") or objective),
-                "agent": ag,
+                "provider": r["provider"],
+                "model": r["model"],
+                "effort": r["effort"],
                 "mode": "edit" if (mode == "edit" and item.get("mode") == "edit") else "read-only",
                 "depends_on_prev": bool(item.get("depends_on_prev", False)),
             })
@@ -108,164 +118,139 @@ class OfficeOrchestrator:
         objective: str,
         strategy: str = "auto",
         mode: str = "read-only",
-        effort: str = "low",
-        allow_high_cost: bool = False,
+        effort: str | None = None,
+        model: str | None = None,
+        task_type: str | None = None,
+        allow_high_cost: bool | None = None,
         lease_paths: list[str] | None = None,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        """Create a Run and minimal Task DAG (deterministic 0-token by default, or LLM-planned if configured)."""
+        """Deterministically plan a Run + Task DAG strictly honoring disabled agents & per-task model/effort policy."""
         office = self.store.get_office(office_id)
         if not office:
             raise KeyError(f"Unknown office: {office_id}")
+        settings = office["settings"]
         strategy_key = strategy.strip().lower()
         orch_mode = office.get("orchestrator_mode") or "deterministic"
+        inferred_type = task_type or classify_task_type(objective)
         run = self.store.create_run(office_id, objective, strategy=strategy_key)
         run_id = run["run_id"]
         leases = list(lease_paths or [])
 
-        # Optional LLM-assisted decomposition when Pip is set to llm-qwen or llm-gemini
+        # Helper storing exact resolved model/effort inside task prompt metadata prefix? Better: attach to task + store route!
+        def make_task(title: str, prompt: str, route: dict[str, str], t_mode: str, deps: list[str] | None = None) -> dict[str, Any]:
+            # Encode model/effort cleanly in lease metadata? No, keep task clean and resolve via settings/overrides or embed header
+            tagged_title = f"{title} [{route['model']}/{route['effort']}]" if route["effort"] != "local" else title
+            return self.store.create_task(
+                run_id=run_id,
+                office_id=office_id,
+                title=tagged_title[:100],
+                prompt=prompt,
+                assigned_agent=f"{route['provider']}|{route['model']}|{route['effort']}",
+                mode=t_mode,
+                deps=deps,
+                lease_paths=leases if t_mode != "read-only" else [],
+            )
+
         if strategy_key == "auto" and orch_mode in ("llm-qwen", "llm-gemini"):
             planner = "qwen" if orch_mode == "llm-qwen" else "gemini"
             planned = self._llm_decompose_tasks(
-                office=office,
-                planner_agent=planner,
-                objective=objective,
-                mode=mode,
-                effort=effort,
-                allow_high_cost=allow_high_cost,
+                office=office, planner_agent=planner, objective=objective, mode=mode, settings=settings
             )
             if planned:
                 tasks: list[dict[str, Any]] = []
                 prev_id: str | None = None
                 for spec in planned:
                     deps = [prev_id] if (spec["depends_on_prev"] and prev_id) else []
-                    t = self.store.create_task(
-                        run_id=run_id,
-                        office_id=office_id,
-                        title=spec["title"],
-                        prompt=spec["prompt"],
-                        assigned_agent=spec["agent"],
-                        mode=spec["mode"],
+                    t = make_task(
+                        spec["title"],
+                        spec["prompt"],
+                        {"provider": spec["provider"], "model": spec["model"], "effort": spec["effort"]},
+                        spec["mode"],
                         deps=deps,
-                        lease_paths=leases if spec["mode"] != "read-only" else [],
                     )
                     tasks.append(t)
                     prev_id = t["task_id"]
                 return run, tasks
 
-        if strategy_key == "auto":
-            lower = objective.lower()
-            if any(k in lower for k in ("review", "verify", "double-check", "audit", "second opinion")):
-                strategy_key = "qwen-then-gemini"
-            elif any(k in lower for k in ("architect", "refactor", "complex", "multi-file")):
-                strategy_key = "qwen-then-codex"
-            else:
-                strategy_key = "qwen-only"
-
         tasks = []
-        if strategy_key in ("qwen-only", "qwen"):
-            tasks.append(
-                self.store.create_task(
-                    run_id=run_id,
-                    office_id=office_id,
-                    title=objective[:80],
-                    prompt=objective,
-                    assigned_agent="qwen",
-                    mode=mode,
-                    lease_paths=leases,
-                )
+        if strategy_key == "auto":
+            primary = resolve_route(
+                settings,
+                task_type=inferred_type,
+                model_override=model,
+                effort_override=effort,
+                allow_high_cost=allow_high_cost,
             )
-        elif strategy_key in ("codex-only", "codex"):
-            validate_cost_policy("codex", effort, allow_high_cost)
-            tasks.append(
-                self.store.create_task(
-                    run_id=run_id,
-                    office_id=office_id,
-                    title=objective[:80],
-                    prompt=objective,
-                    assigned_agent="codex",
-                    mode=mode,
-                    lease_paths=leases,
-                )
+            if inferred_type == "review":
+                # Do a free local pass if qwen is enabled and different from reviewer, then review!
+                if settings["providers"]["qwen"]["enabled"] and primary["provider"] != "qwen":
+                    first = resolve_route(settings, task_type="analysis", explicit_provider="qwen")
+                    t1 = make_task(f"First look: {objective[:52]}", objective, first, mode)
+                    t2 = make_task(
+                        f"Review: {objective[:52]}",
+                        f"Review the primary findings for accuracy, edge cases, and missing evidence on: {objective}",
+                        primary,
+                        "read-only",
+                        deps=[t1["task_id"]],
+                    )
+                    tasks.extend([t1, t2])
+                else:
+                    tasks.append(make_task(objective[:72], objective, primary, mode))
+            else:
+                tasks.append(make_task(objective[:72], objective, primary, mode))
+
+        elif strategy_key in ("qwen-only", "qwen", "codex-only", "codex", "gemini-only", "gemini"):
+            explicit = strategy_key.replace("-only", "")
+            route = resolve_route(
+                settings,
+                task_type=inferred_type,
+                explicit_provider=explicit,
+                model_override=model,
+                effort_override=effort,
+                allow_high_cost=allow_high_cost,
             )
-        elif strategy_key in ("gemini-only", "gemini"):
-            validate_cost_policy("gemini", effort, allow_high_cost)
-            tasks.append(
-                self.store.create_task(
-                    run_id=run_id,
-                    office_id=office_id,
-                    title=objective[:80],
-                    prompt=objective,
-                    assigned_agent="gemini",
-                    mode=mode,
-                    lease_paths=leases,
-                )
-            )
+            tasks.append(make_task(objective[:72], objective, route, mode))
+
         elif strategy_key in ("qwen-then-gemini", "qwen-then-codex"):
-            reviewer = "gemini" if strategy_key.endswith("gemini") else "codex"
-            validate_cost_policy(reviewer, effort, allow_high_cost)
-            t1 = self.store.create_task(
-                run_id=run_id,
-                office_id=office_id,
-                title=f"Primary pass: {objective[:60]}",
-                prompt=objective,
-                assigned_agent="qwen",
-                mode=mode,
-                lease_paths=leases,
+            reviewer_prov = "gemini" if strategy_key.endswith("gemini") else "codex"
+            first = resolve_route(settings, task_type="coding", explicit_provider="qwen")
+            second = resolve_route(
+                settings,
+                task_type="review",
+                explicit_provider=reviewer_prov,
+                model_override=model,
+                effort_override=effort,
+                allow_high_cost=allow_high_cost,
             )
-            t2 = self.store.create_task(
-                run_id=run_id,
-                office_id=office_id,
-                title=f"Independent review ({CREW_BY_ID[reviewer].creature_name})",
-                prompt=f"Review the primary worker output for accuracy, risks, and missing evidence on: {objective}",
-                assigned_agent=reviewer,
-                mode="read-only",
+            t1 = make_task(f"Primary pass: {objective[:52]}", objective, first, mode)
+            t2 = make_task(
+                f"Review pass: {objective[:52]}",
+                f"Review the primary output for accuracy, risks, and missing evidence on: {objective}",
+                second,
+                "read-only",
                 deps=[t1["task_id"]],
             )
             tasks.extend([t1, t2])
-        elif strategy_key == "parallel-team":
-            validate_cost_policy("gemini", effort, allow_high_cost)
-            t1 = self.store.create_task(
-                run_id=run_id,
-                office_id=office_id,
-                title=f"Local analysis: {objective[:50]}",
-                prompt=objective,
-                assigned_agent="qwen",
-                mode="read-only",
+
+        elif strategy_key in ("parallel-team", "spawn-subagents"):
+            # Fan out across up to 2 enabled providers (or 2 sub-agents on the enabled provider!)
+            enabled = [p for p in ("qwen", "gemini", "codex") if settings["providers"][p]["enabled"]]
+            if not enabled:
+                raise ValueError("All agents are disabled in this office. Enable at least one in the Pip tab.")
+            r1 = resolve_route(settings, task_type="analysis", explicit_provider=enabled[0])
+            r2 = resolve_route(
+                settings,
+                task_type="review",
+                explicit_provider=enabled[1] if len(enabled) > 1 else enabled[0],
+                model_override=model,
+                effort_override=effort,
+                allow_high_cost=allow_high_cost,
             )
-            t2 = self.store.create_task(
-                run_id=run_id,
-                office_id=office_id,
-                title=f"Parallel verification: {objective[:50]}",
-                prompt=f"Independently verify architecture and edge cases for: {objective}",
-                assigned_agent="gemini",
-                mode="read-only",
-            )
-            tasks.extend([t1, t2])
-        elif strategy_key == "spawn-subagents":
-            # Explicitly spawn 2 distinct sub-agent critters working in parallel (read-only)
-            validate_cost_policy("gemini", effort, allow_high_cost)
-            t1 = self.store.create_task(
-                run_id=run_id,
-                office_id=office_id,
-                title=f"Sub-agent explore: {objective[:46]}",
-                prompt=f"Explore relevant modules and summarize findings for: {objective}",
-                assigned_agent="qwen",
-                mode="read-only",
-            )
-            t2 = self.store.create_task(
-                run_id=run_id,
-                office_id=office_id,
-                title=f"Sub-agent risks: {objective[:46]}",
-                prompt=f"Check edge cases, dependencies, and test gaps for: {objective}",
-                assigned_agent="gemini",
-                mode="read-only",
-            )
+            t1 = make_task(f"Explore code: {objective[:46]}", f"Explore relevant modules and summarize findings for: {objective}", r1, "read-only")
+            t2 = make_task(f"Check risks: {objective[:46]}", f"Check edge cases, dependencies, and test gaps for: {objective}", r2, "read-only")
             tasks.extend([t1, t2])
         else:
-            raise ValueError(
-                f"Unknown strategy {strategy!r}. Use: auto, qwen-only, gemini-only, codex-only, "
-                "qwen-then-gemini, qwen-then-codex, parallel-team, spawn-subagents."
-            )
+            raise ValueError(f"Unknown strategy {strategy!r}.")
 
         return run, tasks
 
@@ -276,17 +261,25 @@ class OfficeOrchestrator:
         objective: str,
         strategy: str = "auto",
         mode: str = "read-only",
-        effort: str = "low",
-        allow_high_cost: bool = False,
-        timeout_s: int = 180,
+        effort: str | None = None,
+        model: str | None = None,
+        task_type: str | None = None,
+        allow_high_cost: bool | None = None,
+        timeout_s: int | None = None,
         spawn_as_subagents: bool = False,
     ) -> dict[str, Any]:
+        office = self.store.get_office(office_id)
+        if not office:
+            raise KeyError(f"Unknown office: {office_id}")
+        eff_timeout = timeout_s or office["settings"]["tuning"]["task_timeout_s"]
         run, tasks = self.plan_tasks(
             office_id=office_id,
             objective=objective,
             strategy=strategy,
             mode=mode,
             effort=effort,
+            model=model,
+            task_type=task_type,
             allow_high_cost=allow_high_cost,
         )
         use_subagents = spawn_as_subagents or strategy.strip().lower() == "spawn-subagents"
@@ -295,9 +288,8 @@ class OfficeOrchestrator:
             kwargs={
                 "office_id": office_id,
                 "run_id": run["run_id"],
-                "effort": effort,
                 "allow_high_cost": allow_high_cost,
-                "timeout_s": timeout_s,
+                "timeout_s": eff_timeout,
                 "spawn_as_subagents": use_subagents,
             },
             daemon=True,
@@ -307,39 +299,53 @@ class OfficeOrchestrator:
         self._bg_threads.append(t)
         return {"run": run, "tasks": tasks}
 
+    @staticmethod
+    def _unpack_assignment(assigned_agent: str, settings: dict[str, Any]) -> tuple[str, str, str]:
+        parts = assigned_agent.split("|")
+        provider = normalize_agent(parts[0])
+        p_cfg = settings["providers"].get(provider, {})
+        model = parts[1] if len(parts) > 1 and parts[1] else p_cfg.get("model", "")
+        effort = parts[2] if len(parts) > 2 and parts[2] else p_cfg.get("effort", "low")
+        return provider, model, effort
+
     def execute_run(
         self,
         *,
         office_id: str,
         run_id: str,
-        effort: str = "low",
-        allow_high_cost: bool = False,
-        timeout_s: int = 180,
+        effort: str | None = None,
+        allow_high_cost: bool | None = None,
+        timeout_s: int | None = None,
         spawn_as_subagents: bool = False,
     ) -> dict[str, Any]:
-        """Execute a Run's Task DAG, spawning distinct sub-agent critters whenever extra workers are needed."""
         office = self.store.get_office(office_id)
         if not office:
             raise KeyError(f"Unknown office: {office_id}")
+        settings = office["settings"]
+        eff_timeout = timeout_s or settings["tuning"]["task_timeout_s"]
+        high_ok = settings["tuning"]["allow_high_cost"] if allow_high_cost is None else allow_high_cost
         workspace = Path(office["workspace_path"])
 
         self.store.set_agent_presence(
-            office_id, "orchestrator", state="waking", station="boss_desk", bubble="Got Boss's prompt! Checking files..."
+            office_id, "orchestrator", state="waking", station="boss_desk", bubble="Got your note, Boss! Checking the map..."
         )
+        # Warm human-style Boss prompt + Pip acknowledgement in groupchat
+        run_row = self.store.conn.execute("SELECT objective FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        objective_text = run_row["objective"] if run_row else run_id
         self.store.post_message(
             office_id=office_id,
             run_id=run_id,
-            sender="boss",
-            recipient="orchestrator",
-            msg_type="dispatch",
-            subject="New directive",
-            body=f"Starting run {run_id}",
+            sender="Boss",
+            recipient="Pip",
+            msg_type="boss",
+            subject="Directive",
+            body=objective_text,
         )
 
         index_office_workspace(self.store, office_id, workspace)
 
         all_succeeded = True
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="critter-worker") as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=5, thread_name_prefix="critter-worker") as pool:
             while True:
                 tasks = self.store.list_tasks(office_id, run_id=run_id)
                 by_id = {t["task_id"]: t for t in tasks}
@@ -362,37 +368,44 @@ class OfficeOrchestrator:
                 if not ready_batch:
                     break
 
-                # Determine whether each task uses a permanent crew member or spawns its own new sub-agent critter!
                 presence_by_id = {p["agent_id"]: p for p in self.store.get_office_presence(office_id)}
                 claimed_permanent: set[str] = set()
                 wave_assignments: list[tuple[dict[str, Any], str, bool]] = []
                 woken_labels: list[str] = []
 
                 for task in ready_batch:
-                    provider = normalize_agent(task["assigned_agent"])
+                    provider, model_name, eff_name = self._unpack_assignment(task["assigned_agent"], settings)
                     perm = presence_by_id.get(provider)
                     perm_busy = (perm is not None and perm["state"] != "sleeping") or (provider in claimed_permanent)
                     if spawn_as_subagents or perm_busy:
                         sub_prof = self.store.spawn_subagent(
                             office_id,
                             provider=provider,
-                            role_label=f"Sub-agent ({provider})",
+                            role_label=f"{provider} ({model_name})",
                             active_task_id=task["task_id"],
-                            bubble=f"Hi! I'm {provider} sub-agent on '{task['title'][:22]}'!",
+                            bubble="Just walked in! Grabbing a laptop!",
                         )
                         wave_assignments.append((task, sub_prof.agent_id, True))
-                        woken_labels.append(sub_prof.creature_name)
+                        woken_labels.append(f"{sub_prof.creature_name} ({model_name})")
                     else:
                         claimed_permanent.add(provider)
                         wave_assignments.append((task, provider, False))
-                        woken_labels.append(CREW_BY_ID[provider].creature_name)
+                        woken_labels.append(f"{CREW_BY_ID[provider].creature_name} ({model_name})")
 
                 self.store.set_agent_presence(
                     office_id,
                     "orchestrator",
                     state="chatting",
                     station="lounge",
-                    bubble=f"Waking {', '.join(woken_labels)}! Others keep napping.",
+                    bubble=f"Hey {', '.join(woken_labels)}, can you grab this one?",
+                )
+                self.store.post_message(
+                    office_id=office_id,
+                    run_id=run_id,
+                    sender="Pip",
+                    recipient="all",
+                    msg_type="chat",
+                    body=f"Hey team! Boss has a job for us — waking {', '.join(woken_labels)}. Everyone else can keep napping 🌙",
                 )
 
                 futures = [
@@ -404,9 +417,10 @@ class OfficeOrchestrator:
                         presence_id=presence_id,
                         is_ephemeral=is_ephemeral,
                         by_id=by_id,
-                        effort=effort,
-                        allow_high_cost=allow_high_cost,
-                        timeout_s=timeout_s,
+                        settings=settings,
+                        effort_override=effort,
+                        allow_high_cost=high_ok,
+                        timeout_s=eff_timeout,
                     )
                     for task, presence_id, is_ephemeral in wave_assignments
                 ]
@@ -419,13 +433,13 @@ class OfficeOrchestrator:
         if all_succeeded:
             self.store.add_milestone(
                 office_id,
-                f"Completed run {run_id}",
+                f"Completed: {objective_text[:54]}",
                 kind="milestone",
                 status="done",
-                details=f"Finished {len(self.store.list_tasks(office_id, run_id=run_id))} task(s) cleanly.",
+                details=f"Run {run_id} finished {len(self.store.list_tasks(office_id, run_id=run_id))} task(s).",
             )
             self.store.set_agent_presence(
-                office_id, "orchestrator", state="celebrating", station="whiteboard", bubble="All done! Updated the milestone board!"
+                office_id, "orchestrator", state="celebrating", station="whiteboard", bubble="Pinned it on the milestone board!"
             )
             time.sleep(0.15)
         self.store.set_agent_presence(
@@ -433,68 +447,65 @@ class OfficeOrchestrator:
             "orchestrator",
             state="sleeping",
             station="boss_desk",
-            bubble="Ready for orders!" if all_succeeded else "Run had a blocker — check groupchat.",
+            bubble="All wrapped up! Ready whenever you are." if all_succeeded else "Hit a snag — check chat!",
         )
         return {"run_id": run_id, "status": final_status, "tasks": self.store.list_tasks(office_id, run_id=run_id)}
 
     def run_office_demo_async(self, office_id: str) -> dict[str, Any]:
-        """Run a 0-token visual choreography preview spawning 2 sub-agent critters through the doorway."""
+        """0-token lively studio demo spawning 4 sub-agent critters (showing pop-up laptops for overflow seats!)."""
         def _demo() -> None:
             self.store.set_agent_presence(
-                office_id, "orchestrator", state="waking", station="boss_desk", bubble="Demo time! Calling two sub-agents..."
-            )
-            time.sleep(0.8)
-            sub1 = self.store.spawn_subagent(
-                office_id, provider="qwen", role_label="KG Scout (qwen)", bubble="Just arrived! Heading to cabinets!"
-            )
-            sub2 = self.store.spawn_subagent(
-                office_id, provider="gemini", role_label="Test Reviewer (gemini)", bubble="Popped in! Ready to review!"
+                office_id, "orchestrator", state="waking", station="boss_desk", bubble="Big sprint! Calling 4 critters in!"
             )
             self.store.post_message(
                 office_id=office_id,
-                sender="orchestrator",
+                sender="Pip",
                 recipient="all",
                 msg_type="chat",
-                body=f"Pip welcomed {sub1.creature_name} & {sub2.creature_name} into the office! (0-token visual demo)",
+                body="Morning everyone! ☕ Calling in 4 extra helpers for a quick studio showcase — popping out an extra folding laptop too!",
             )
+            time.sleep(0.7)
+            sub1 = self.store.spawn_subagent(office_id, provider="qwen", role_label="KG Scout", bubble="Morning! Checking the cabinets!")
+            sub2 = self.store.spawn_subagent(office_id, provider="gemini", role_label="Test Verifier", bubble="Heya! Grabbing a desk!")
+            sub3 = self.store.spawn_subagent(office_id, provider="codex", role_label="API Architect", bubble="Here to help design!")
+            sub4 = self.store.spawn_subagent(office_id, provider="qwen", role_label="Docs Helper", bubble="Setting up my folding laptop!")
             time.sleep(1.1)
-            self.store.set_agent_presence(
-                office_id, sub1.agent_id, state="reading_kg", station="cabinet", bubble="Pulling compact KG slice (~180 tok)..."
+            self.store.set_agent_presence(office_id, sub1.agent_id, state="reading_kg", station="cabinet", bubble="Grabbed a 180-tok slice from KG!")
+            self.store.set_agent_presence(office_id, sub2.agent_id, state="coding", station="desk_gemini", bubble="Running quick unit checks...")
+            self.store.set_agent_presence(office_id, sub3.agent_id, state="coding", station="desk_codex", bubble="Sketching clean module edges!")
+            self.store.set_agent_presence(office_id, sub4.agent_id, state="coding", station="desk_qwen", bubble="Cozy pop-up laptop ready!")
+            self.store.post_message(
+                office_id=office_id,
+                sender=sub1.creature_name,
+                recipient=sub3.creature_name,
+                msg_type="chat",
+                body=f"Hey {sub3.creature_name}! Just pulled the blast radius from the file cabinets — only 2 files touch this module.",
             )
-            self.store.set_agent_presence(
-                office_id, sub2.agent_id, state="reading_kg", station="whiteboard", bubble="Checking milestone roadmap..."
+            time.sleep(2.1)
+            self.store.set_agent_presence(office_id, sub1.agent_id, state="coding", station="desk_qwen", bubble="Writing the clean fix now!")
+            self.store.post_message(
+                office_id=office_id,
+                sender=sub3.creature_name,
+                recipient=sub1.creature_name,
+                msg_type="chat",
+                body=f"Nice find, {sub1.creature_name}! No file-lease conflicts either — go ahead, I'll review once you're done.",
             )
-            time.sleep(1.8)
-            self.store.set_agent_presence(
-                office_id, sub1.agent_id, state="coding", station="desk_qwen", bubble="Typing clean patch at desk!"
-            )
-            self.store.set_agent_presence(
-                office_id, sub2.agent_id, state="reviewing", station="desk_gemini", bubble="Verifying blast radius & tests!"
-            )
-            time.sleep(2.0)
-            self.store.set_agent_presence(
-                office_id, sub1.agent_id, state="chatting", station="lounge", bubble="Tea break — handing diff to reviewer!"
-            )
-            self.store.set_agent_presence(
-                office_id, sub2.agent_id, state="chatting", station="lounge", bubble="Looks spotless! VERIFIED!"
-            )
+            time.sleep(1.9)
+            self.store.set_agent_presence(office_id, sub1.agent_id, state="chatting", station="lounge", bubble="Tea break — all green!")
+            self.store.set_agent_presence(office_id, sub2.agent_id, state="chatting", station="lounge", bubble="Verified 100%, nice teamwork!")
             self.store.post_message(
                 office_id=office_id,
                 sender=sub2.creature_name,
-                recipient=sub1.creature_name,
+                recipient="Pip",
                 msg_type="worker_done",
-                body="Demo review passed! Both sub-agents heading out cleanly.",
+                body="Everything checked out cleanly with zero regressions ✨ Packing up our laptops and heading out!",
             )
             time.sleep(1.8)
-            self.store.set_agent_presence(
-                office_id, sub1.agent_id, state="walking", station="door", bubble="Bye everyone!"
-            )
-            self.store.set_agent_presence(
-                office_id, sub2.agent_id, state="walking", station="door", bubble="See you next task!"
-            )
+            for s in (sub1, sub2, sub3, sub4):
+                self.store.set_agent_presence(office_id, s.agent_id, state="walking", station="door", bubble="See ya next sprint!")
             time.sleep(1.1)
-            self.store.despawn_subagent(office_id, sub1.agent_id)
-            self.store.despawn_subagent(office_id, sub2.agent_id)
+            for s in (sub1, sub2, sub3, sub4):
+                self.store.despawn_subagent(office_id, s.agent_id)
             self.store.set_agent_presence(
                 office_id, "orchestrator", state="sleeping", station="boss_desk", bubble="Ready for orders!"
             )
@@ -513,28 +524,32 @@ class OfficeOrchestrator:
         presence_id: str,
         is_ephemeral: bool,
         by_id: dict[str, dict[str, Any]],
-        effort: str,
+        settings: dict[str, Any],
+        effort_override: str | None,
         allow_high_cost: bool,
         timeout_s: int,
     ) -> bool:
         task_id = task["task_id"]
         run_id = task["run_id"]
-        provider = normalize_agent(task["assigned_agent"])
+        provider, model_name, eff_name = self._unpack_assignment(task["assigned_agent"], settings)
+        if effort_override:
+            eff_name = effort_override
+
         presence_rows = {p["agent_id"]: p for p in self.store.get_office_presence(office_id)}
         creature = presence_rows.get(presence_id, {}).get("profile", {}).get("creature_name") or CREW_BY_ID[provider].creature_name
 
         if task["attempts"] >= CIRCUIT_BREAKER_LIMIT:
             self.store.update_task(task_id, status="circuit_broken", error_message="Circuit breaker tripped after 3 attempts.")
-            self.store.set_agent_presence(office_id, presence_id, state="blocked", bubble="Circuit breaker tripped!")
+            self.store.set_agent_presence(office_id, presence_id, state="blocked", bubble="Paused — tried 3 times!")
             return False
 
         lease_paths = task["lease_paths"] if task["mode"] != "read-only" else []
         if lease_paths:
             acquired, conflicts = self.store.acquire_leases(office_id, task_id, presence_id, lease_paths)
             if not acquired:
-                msg = f"Lease conflict on {', '.join(conflicts)} — waiting to avoid stomping files."
+                msg = f"Oops, {', '.join(conflicts)} is currently locked by a teammate — holding off so we don't step on each other!"
                 self.store.post_message(
-                    office_id=office_id, run_id=run_id, sender=creature, recipient="orchestrator", msg_type="escalation", subject="Lease conflict", body=msg
+                    office_id=office_id, run_id=run_id, sender=creature, recipient="Pip", msg_type="escalation", subject="Lease conflict", body=msg
                 )
                 self.store.update_task(task_id, status="failed", error_message=msg)
                 if is_ephemeral:
@@ -547,9 +562,10 @@ class OfficeOrchestrator:
             self.store.update_task(task_id, status="dispatched", increment_attempts=True)
 
             self.store.set_agent_presence(
-                office_id, presence_id, state="reading_kg", station="cabinet", bubble=f"Checking KG: {task['title'][:30]}", active_task_id=task_id
+                office_id, presence_id, state="reading_kg", station="cabinet", bubble=f"Looking up '{task['title'][:24]}' in KG...", active_task_id=task_id
             )
-            kg_packet = build_context_packet(self.store, office_id, task["prompt"], max_chars=2200)
+            kg_budget = int(settings["tuning"]["kg_packet_chars"])
+            kg_packet = build_context_packet(self.store, office_id, task["prompt"], max_chars=kg_budget)
 
             upstream_notes = ""
             if task["deps"]:
@@ -557,9 +573,9 @@ class OfficeOrchestrator:
                 for dep_id in task["deps"]:
                     dep = by_id.get(dep_id)
                     if dep and dep.get("result_summary"):
-                        parts.append(f"[Upstream {dep['assigned_agent']}]: {dep['result_summary'][:1400]}")
+                        parts.append(f"[Teammate handoff]: {dep['result_summary'][:1400]}")
                 if parts:
-                    upstream_notes = "\n\n=== UPSTREAM HANDOFF ===\n" + "\n".join(parts)
+                    upstream_notes = "\n\n=== TEAMMATE HANDOFF ===\n" + "\n".join(parts)
 
             full_prompt = (
                 f"{kg_packet['packet']}{upstream_notes}\n\n"
@@ -572,7 +588,7 @@ class OfficeOrchestrator:
                 office_id,
                 presence_id,
                 state=work_state,
-                bubble=f"Working (~{kg_packet['est_tokens']} tok KG)...",
+                bubble=f"On it! ({model_name} · ~{kg_packet['est_tokens']} tok)",
                 active_task_id=task_id,
             )
             self.store.post_message(
@@ -582,18 +598,19 @@ class OfficeOrchestrator:
                 recipient="all",
                 msg_type="chat",
                 subject=task["title"],
-                body=f"{creature} ({provider}) picked up '{task['title']}' with {kg_packet['matched_count']} KG hits (~{kg_packet['est_tokens']} tokens).",
+                body=f"On it! Checked the file cabinets ({kg_packet['matched_count']} hits, ~{kg_packet['est_tokens']} tok) — working on this with {model_name} ({eff_name}).",
             )
 
             dispatch_id = self.store.record_dispatch_start(
-                task_id=task_id, run_id=run_id, office_id=office_id, agent_id=provider, model="", effort=effort
+                task_id=task_id, run_id=run_id, office_id=office_id, agent_id=provider, model=model_name, effort=eff_name
             )
             result: RunResult = self.runner.execute(
                 agent=provider,
                 prompt=full_prompt,
                 cwd=workspace,
                 mode=task["mode"],
-                effort=effort,
+                model=model_name,
+                effort=eff_name,
                 timeout_s=timeout_s,
                 allow_high_cost=allow_high_cost,
             )
@@ -608,13 +625,13 @@ class OfficeOrchestrator:
             if result.ok:
                 self.store.update_task(task_id, status="completed", result_summary=result.output)
                 self.store.set_agent_presence(
-                    office_id, presence_id, state="chatting", station="lounge", bubble="Done! Sharing report in chat.", active_task_id=task_id
+                    office_id, presence_id, state="chatting", station="lounge", bubble="Finished! Dropping my notes in chat ✨", active_task_id=task_id
                 )
                 self.store.post_message(
                     office_id=office_id,
                     run_id=run_id,
                     sender=creature,
-                    recipient="orchestrator",
+                    recipient="Pip",
                     msg_type="worker_done",
                     subject=f"Done: {task['title']}",
                     body=result.output[:2000],
@@ -633,10 +650,10 @@ class OfficeOrchestrator:
                 office_id=office_id,
                 run_id=run_id,
                 sender=creature,
-                recipient="orchestrator",
+                recipient="Pip",
                 msg_type="escalation",
-                subject=f"Failed: {task['title']}",
-                body=err[:1000],
+                subject=f"Blocked: {task['title']}",
+                body=f"Ran into a snag here: {err[:900]}",
             )
             if is_ephemeral:
                 self.store.despawn_subagent(office_id, presence_id)

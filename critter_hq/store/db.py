@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from critter_hq.core.models import CREW_BY_ID, DEFAULT_CREW, ORCHESTRATOR_MODES, CreatureProfile, allocate_subagent_profile
-from critter_hq.core.policy import station_for_state
+from critter_hq.core.policy import merge_office_settings, station_for_state
 
 SCHEMA_SQL = """
 PRAGMA journal_mode = WAL;
@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS offices (
     building_type TEXT NOT NULL DEFAULT 'office',
     description TEXT NOT NULL DEFAULT '',
     orchestrator_mode TEXT NOT NULL DEFAULT 'deterministic',
+    settings_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL
 );
 
@@ -229,6 +230,8 @@ class CritterStore:
         office_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(offices)").fetchall()}
         if "orchestrator_mode" not in office_cols:
             self._conn.execute("ALTER TABLE offices ADD COLUMN orchestrator_mode TEXT NOT NULL DEFAULT 'deterministic'")
+        if "settings_json" not in office_cols:
+            self._conn.execute("ALTER TABLE offices ADD COLUMN settings_json TEXT NOT NULL DEFAULT '{}'")
 
         pres_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(agent_presence)").fetchall()}
         additions = [
@@ -353,7 +356,92 @@ class CritterStore:
     def get_office(self, office_id: str) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute("SELECT * FROM offices WHERE office_id = ?", (office_id,)).fetchone()
-            return dict(row) if row else None
+            if not row:
+                return None
+            d = dict(row)
+            raw_settings = d.pop("settings_json", "{}")
+            try:
+                parsed = json.loads(raw_settings) if raw_settings else {}
+            except json.JSONDecodeError:
+                parsed = {}
+            d["settings"] = merge_office_settings(parsed)
+            return d
+
+    def get_office_settings(self, office_id: str) -> dict[str, Any]:
+        office = self.get_office(office_id)
+        if not office:
+            raise KeyError(f"Unknown office: {office_id}")
+        return office["settings"]
+
+    def update_office_settings(self, office_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+        current = self.get_office_settings(office_id)
+        # Apply nested patch cleanly
+        updated = merge_office_settings(current)
+        for section in ("providers", "routing"):
+            if isinstance(patch.get(section), dict):
+                for k, val in patch[section].items():
+                    if k in updated[section] and isinstance(val, dict):
+                        updated[section][k].update(val)
+        if isinstance(patch.get("tuning"), dict):
+            updated["tuning"].update(patch["tuning"])
+        updated = merge_office_settings(updated)
+        with self._lock:
+            self._conn.execute(
+                "UPDATE offices SET settings_json = ? WHERE office_id = ?",
+                (json.dumps(updated, ensure_ascii=False), office_id),
+            )
+            self._append_event_unlocked(office_id, "settings_updated", "orchestrator", {"settings": updated}, utc_now())
+            self._conn.commit()
+            return updated
+
+    def get_usage_summary(self, office_id: str | None = None, window_hours: int = 5) -> dict[str, Any]:
+        """Compute rolling 5-hour and all-time agent dispatch & estimated token usage."""
+        cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=window_hours)).isoformat()
+        with self._lock:
+            if office_id:
+                rows = self._conn.execute(
+                    "SELECT agent_id, model, effort, status, duration_s, LENGTH(output_text) AS out_chars, started_at FROM dispatches WHERE office_id = ?",
+                    (office_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT agent_id, model, effort, status, duration_s, LENGTH(output_text) AS out_chars, started_at FROM dispatches"
+                ).fetchall()
+
+        per_agent: dict[str, dict[str, Any]] = {}
+        for prov in ("qwen", "codex", "gemini"):
+            per_agent[prov] = {
+                "runs_5h": 0,
+                "runs_total": 0,
+                "succeeded": 0,
+                "failed": 0,
+                "est_output_tokens_5h": 0,
+                "avg_duration_s": 0.0,
+                "_dur_sum": 0.0,
+            }
+        for r in rows:
+            ag = r["agent_id"]
+            if ag not in per_agent:
+                continue
+            slot = per_agent[ag]
+            slot["runs_total"] += 1
+            slot["_dur_sum"] += float(r["duration_s"] or 0.0)
+            if r["status"] == "succeeded":
+                slot["succeeded"] += 1
+            elif r["status"] == "failed":
+                slot["failed"] += 1
+            if (r["started_at"] or "") >= cutoff:
+                slot["runs_5h"] += 1
+                slot["est_output_tokens_5h"] += max(0, int(r["out_chars"] or 0) // 4)
+
+        for slot in per_agent.values():
+            tot = slot["runs_total"]
+            slot["avg_duration_s"] = round(slot.pop("_dur_sum") / tot, 2) if tot else 0.0
+
+        return {
+            "window_hours": window_hours,
+            "agents": per_agent,
+        }
 
     # --- Permanent Crew & Dynamic Sub-Agent Workers ---
 

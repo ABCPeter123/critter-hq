@@ -83,6 +83,22 @@ class TestServerE2E(unittest.TestCase):
         self.assertEqual(orch_res["office"]["orchestrator_mode"], "llm-qwen")
         self._post(f"/api/offices/{oid}/orchestrator", {"mode": "deterministic"})
 
+        # 2d. Disable Codex via settings API and confirm deterministic block + telemetry API
+        code, set_res = self._post(f"/api/offices/{oid}/settings", {"providers": {"codex": {"enabled": False}}})
+        self.assertEqual(code, 200)
+        self.assertFalse(set_res["settings"]["providers"]["codex"]["enabled"])
+        with self.assertRaises(Exception):
+            self._post(f"/api/offices/{oid}/prompt", {"objective": "Use codex", "strategy": "codex-only"})
+
+        _, tel_raw = self._get(f"/api/offices/{oid}/telemetry")
+        tel = json.loads(tel_raw)
+        self.assertTrue(tel["ok"])
+        self.assertIn("cpu", tel)
+        self.assertIn("ram", tel)
+        self.assertIn("gpu", tel)
+        self.assertIn("qwen_server", tel)
+        self.assertIn("usage", tel)
+
         # 3. Search KG cabinet
         _, kg_raw = self._get(f"/api/offices/{oid}/kg/search?q=start_mic")
         kg_data = json.loads(kg_raw)

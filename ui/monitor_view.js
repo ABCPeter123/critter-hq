@@ -1,0 +1,172 @@
+/* Studio Gauge — Cozy Artistic System Monitor & Dev Tuning Panel */
+window.CritterMonitorView = (() => {
+  let activeOfficeId = null;
+  let pollTimer = null;
+  let saveTimer = null;
+
+  function gaugeSvg(percent, color, centerText) {
+    const pct = Math.max(0, Math.min(100, Number(percent) || 0));
+    const r = 40;
+    const circ = 2 * Math.PI * r;
+    const dash = (pct / 100) * circ;
+    return `
+      <svg width="106" height="106" viewBox="0 0 106 106" aria-hidden="true">
+        <circle cx="53" cy="53" r="${r}" fill="none" stroke="#efe4d4" stroke-width="10" />
+        <circle cx="53" cy="53" r="${r}" fill="none" stroke="${color}" stroke-width="10"
+          stroke-linecap="round" stroke-dasharray="${dash.toFixed(1)} ${circ.toFixed(1)}"
+          transform="rotate(-90 53 53)" />
+        <text x="53" y="57" text-anchor="middle" font-size="16" font-weight="700" fill="#3c2f24">${centerText}</text>
+      </svg>`;
+  }
+
+  function renderTelemetry(data, doctor, settings) {
+    const cpu = data.cpu || {};
+    const ram = data.ram || {};
+    const gpu = data.gpu || {};
+    const qwen = data.qwen_server || {};
+    const usage = (data.usage && data.usage.agents) || {};
+
+    const cpuTemp = cpu.temp_c != null ? `${cpu.temp_c}°C` : "Temp: N/A (OS sensor)";
+    const gpuTemp = gpu.temp_c != null ? `${gpu.temp_c}°C` : "Temp N/A";
+
+    document.getElementById("gaugeRow").innerHTML = `
+      <div class="gauge-card">
+        ${gaugeSvg(cpu.percent, "#e69d3e", `${Math.round(cpu.percent || 0)}%`)}
+        <h4>⚡ CPU Load</h4>
+        <div class="gauge-sub">${cpu.cores || 1} cores · ${cpuTemp}</div>
+      </div>
+      <div class="gauge-card">
+        ${gaugeSvg(ram.percent, "#5c916d", `${ram.percent || 0}%`)}
+        <h4>🧠 System RAM</h4>
+        <div class="gauge-sub">${ram.used_gb || 0} / ${ram.total_gb || 0} GB</div>
+      </div>
+      <div class="gauge-card">
+        ${gaugeSvg(gpu.util_percent, "#4e9db3", gpu.available ? `${gpu.util_percent}%` : "N/A")}
+        <h4>🎮 GPU Load</h4>
+        <div class="gauge-sub">${gpu.available ? `${gpu.name} · ${gpuTemp}` : "No NVIDIA GPU"}</div>
+      </div>
+      <div class="gauge-card">
+        ${gaugeSvg(gpu.vram_percent, "#de7a93", gpu.available ? `${Math.round(gpu.vram_percent)}%` : "N/A")}
+        <h4>🎨 GPU VRAM</h4>
+        <div class="gauge-sub">${gpu.available ? `${gpu.vram_used_mb} / ${gpu.vram_total_mb} MiB` : "N/A"}</div>
+      </div>
+    `;
+
+    // Local Qwen Context Bar
+    const pill = document.getElementById("qwenStatePill");
+    const bar = document.getElementById("qwenCtxBar");
+    const meta = document.getElementById("qwenCtxMeta");
+    const modelMeta = document.getElementById("qwenModelMeta");
+    if (qwen.reachable) {
+      pill.textContent = qwen.is_processing ? "🔥 Generating..." : "🟢 Online · Idle";
+      bar.style.width = `${Math.min(100, qwen.context_percent || 0)}%`;
+      meta.textContent = `${(qwen.prompt_tokens || 0).toLocaleString()} / ${(qwen.n_ctx || 0).toLocaleString()} tokens (${qwen.context_percent || 0}%)`;
+      modelMeta.textContent = `Model: ${qwen.model_file || qwen.model_alias} (${qwen.quant || "local"}) · ${qwen.total_slots || 1} slot on 127.0.0.1:8081`;
+    } else {
+      pill.textContent = "⚪ Offline";
+      bar.style.width = "0%";
+      meta.textContent = "Local Qwen server at 127.0.0.1:8081 is not running.";
+      modelMeta.textContent = "Start your shared Qwen launcher to enable free local Mochi runs.";
+    }
+
+    // 5-Hour Rolling Agent Usage Cards
+    const providers = [
+      { id: "qwen", title: "🐹 Mochi (Qwen)", tier: "Free Local GPU", color: "#f497a9" },
+      { id: "codex", title: "🦊 Bolt (Codex)", tier: "5h Rolling Quota", color: "#6ec4db" },
+      { id: "gemini", title: "🐰 Nova (Gemini)", tier: "5h Rolling Quota", color: "#b592e8" },
+    ];
+    const provSettings = (settings && settings.providers) || {};
+    document.getElementById("usageGrid").innerHTML = providers.map((p) => {
+      const u = usage[p.id] || {};
+      const cfg = provSettings[p.id] || {};
+      const enabledLabel = cfg.enabled === false ? "⛔ Disabled" : `✅ ${cfg.model || "auto"} (${cfg.effort || "low"})`;
+      return `
+        <div class="usage-card" style="border-top: 3px solid ${p.color}">
+          <div class="usage-top"><span>${p.title}</span><span class="soft-chip">${p.tier}</span></div>
+          <div class="helper-text">${enabledLabel}</div>
+          <div class="usage-stats">
+            <div><strong>${u.runs_5h || 0}</strong>Runs (last 5h)</div>
+            <div><strong>${(u.est_output_tokens_5h || 0).toLocaleString()}</strong>Est. out tok (5h)</div>
+            <div><strong>${u.runs_total || 0}</strong>Total runs</div>
+            <div><strong>${u.avg_duration_s || 0}s</strong>Avg duration</div>
+          </div>
+        </div>`;
+    }).join("");
+
+    if (doctor && doctor.clis) {
+      const summary = Object.entries(doctor.clis).map(([k, v]) => `${k}: ${v.available ? "OK" : "Missing"}`).join(" · ");
+      document.getElementById("doctorSummaryLine").textContent = `CLIs: ${summary}`;
+    }
+
+    // Sync tuning controls
+    if (settings && settings.tuning) {
+      const t = settings.tuning;
+      const rngKg = document.getElementById("rngKgChars");
+      const rngTo = document.getElementById("rngTimeout");
+      const chkHi = document.getElementById("chkHighCost");
+      if (document.activeElement !== rngKg) rngKg.value = t.kg_packet_chars;
+      if (document.activeElement !== rngTo) rngTo.value = t.task_timeout_s;
+      chkHi.checked = Boolean(t.allow_high_cost);
+      document.getElementById("lblKgChars").textContent = t.kg_packet_chars;
+      document.getElementById("lblTimeout").textContent = t.task_timeout_s;
+    }
+
+    document.getElementById("monitorUpdatedChip").textContent = `Updated ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}`;
+  }
+
+  async function refresh() {
+    if (!activeOfficeId) return;
+    const [telRes, docRes, setRes] = await Promise.all([
+      fetch(`/api/offices/${activeOfficeId}/telemetry`),
+      fetch("/api/doctor"),
+      fetch(`/api/offices/${activeOfficeId}/settings`),
+    ]);
+    const [tel, doc, set] = await Promise.all([telRes.json(), docRes.json(), setRes.json()]);
+    if (tel.ok) renderTelemetry(tel, doc, set.settings);
+  }
+
+  function scheduleSaveTuning() {
+    if (!activeOfficeId) return;
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(async () => {
+      const payload = {
+        tuning: {
+          kg_packet_chars: Number(document.getElementById("rngKgChars").value),
+          task_timeout_s: Number(document.getElementById("rngTimeout").value),
+          allow_high_cost: document.getElementById("chkHighCost").checked,
+        },
+      };
+      await fetch(`/api/offices/${activeOfficeId}/settings`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    }, 220);
+  }
+
+  function init() {
+    const rngKg = document.getElementById("rngKgChars");
+    const rngTo = document.getElementById("rngTimeout");
+    const chkHi = document.getElementById("chkHighCost");
+    rngKg.addEventListener("input", () => { document.getElementById("lblKgChars").textContent = rngKg.value; scheduleSaveTuning(); });
+    rngTo.addEventListener("input", () => { document.getElementById("lblTimeout").textContent = rngTo.value; scheduleSaveTuning(); });
+    chkHi.addEventListener("change", scheduleSaveTuning);
+    document.getElementById("btnRefreshMonitor").addEventListener("click", refresh);
+  }
+
+  function open(officeId) {
+    activeOfficeId = officeId;
+    document.getElementById("monitorOverlay").classList.remove("hidden");
+    refresh();
+    clearInterval(pollTimer);
+    pollTimer = setInterval(refresh, 3000);
+  }
+
+  function close() {
+    document.getElementById("monitorOverlay").classList.add("hidden");
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+
+  return { init, open, close, refresh };
+})();

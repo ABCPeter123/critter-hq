@@ -22,7 +22,8 @@
         <select id="officeSelect" aria-label="Select Office"></select>
       </div>
       <button id="btnVisualKG" class="btn btn-sage" title="Open Visual Knowledge Graph Explorer">🕸️ Visual KG</button>
-      <button id="btnDemo" class="btn btn-soft" title="Watch sub-agents spawn and walk around (0 tokens)">✨ Demo Crew</button>
+      <button id="btnMonitor" class="btn btn-cream" title="Open System Monitor & Dev Tuning Panel">📊 Monitor</button>
+      <button id="btnDemo" class="btn btn-soft" title="Watch 4 sub-agents spawn with extra folding laptops (0 tokens)">✨ Demo Crew</button>
       <button id="btnReindex" class="btn btn-soft" title="Refresh SSD Knowledge Graph">↻ Sync</button>
       <button id="btnAddOffice" class="btn btn-soft" title="Open a new project office">+ Office</button>
     </div>
@@ -43,89 +44,111 @@
         </div>
       </div>
 
-      <!-- Chill Floating Boss Command Pill -->
+      <!-- Chill Floating Boss Command Pill (with optional model/effort override!) -->
       <form id="bossForm" class="boss-pill">
-        <select id="strategySelect" class="chip-select" title="Choose how Pip delegates">
-          <option value="auto">🦉 Auto</option>
-          <option value="qwen-only">🐹 Mochi (Free)</option>
+        <select id="strategySelect" class="chip-select" title="Who Pip should wake up">
+          <option value="auto">🦉 Auto Route</option>
+          <option value="qwen-only">🐹 Mochi (Qwen)</option>
+          <option value="gemini-only">🐰 Nova (Gemini)</option>
+          <option value="codex-only">🦊 Bolt (Codex)</option>
           <option value="qwen-then-gemini">🐹→🐰 Mochi + Nova</option>
           <option value="qwen-then-codex">🐹→🦊 Mochi + Bolt</option>
-          <option value="spawn-subagents">✨ Spawn 2 Sub-Agents</option>
-          <option value="gemini-only">🐰 Nova (Low)</option>
+          <option value="spawn-subagents">✨ Spawn Sub-Agents</option>
         </select>
-        <select id="modeSelect" class="chip-select" title="Permission mode">
-          <option value="read-only">🔒 Read-only</option>
+        <select id="promptModelSelect" class="chip-select" title="Optional model override (defaults to Pip's rule)">
+          <option value="">Model: Auto</option>
+        </select>
+        <select id="promptEffortSelect" class="chip-select" title="Effort level">
+          <option value="">Effort: Auto</option>
+          <option value="low">Low</option>
+          <option value="medium">Medium</option>
+          <option value="high">High</option>
+        </select>
+        <select id="modeSelect" class="chip-select" title="File permission mode">
+          <option value="read-only">🔒 Read</option>
           <option value="edit">✏️ Edit</option>
         </select>
-        <input id="promptInput" type="text" placeholder="Tell Pip what the office should work on..." autocomplete="off" />
-        <button type="submit" class="btn btn-warm">Send to Pip ↵</button>
+        <input id="promptInput" type="text" placeholder="Message Pip & your office crew..." autocomplete="off" />
+        <button type="submit" class="btn btn-warm">Send ↵</button>
       </form>
     </section>
 
-    <!-- Right: Clean Breathing Inspector Panel -->
+    <!-- Right: Cozy Illustrated Side Panel -->
     <aside class="side-pane">
       <nav class="seg-tabs" role="tablist">
-        <button class="seg-tab active" data-tab="chat">💬 Chat</button>
-        <button class="seg-tab" data-tab="board">📋 Board</button>
-        <button class="seg-tab" data-tab="orch">🦉 Pip</button>
+        <button class="seg-tab active" data-tab="chat">💬 Lounge Chat</button>
+        <button class="seg-tab" data-tab="board">📋 Corkboard</button>
+        <button class="seg-tab" data-tab="orch">🦉 Pip &amp; Crew</button>
       </nav>
 
-      <!-- Tab 1: Office Groupchat & Active Critters -->
+      <!-- Tab 1: Human Cozy Groupchat -->
       <div class="panel active" id="panel-chat">
+        <div class="chat-banner">
+          <div class="banner-art">☕</div>
+          <div>
+            <strong>#office-lounge</strong>
+            <span>Your crew chats, shares KG notes &amp; hands off work here</span>
+          </div>
+        </div>
         <div class="roster-bar" id="crewStrip"></div>
         <div class="chat-feed" id="chatFeed"></div>
+        <div id="typingRow" class="typing-row hidden"></div>
       </div>
 
-      <!-- Tab 2: Task Board, Leases & Milestones -->
+      <!-- Tab 2: Illustrated Corkboard -->
       <div class="panel" id="panel-board">
+        <div class="cork-banner">
+          <div class="banner-art">📌</div>
+          <div>
+            <strong>Studio Corkboard</strong>
+            <span>Live tasks, file-edit locks &amp; milestones</span>
+          </div>
+        </div>
         <div class="card-block">
-          <div class="block-title">Active File Leases</div>
+          <div class="block-title">🔒 Active File Leases</div>
           <div id="leaseList" class="chip-wrap"></div>
         </div>
         <div class="card-block flex-grow">
-          <div class="block-title">Tasks</div>
+          <div class="block-title">📝 Sticky-Note Tasks</div>
           <div id="taskList" class="scroll-list"></div>
         </div>
         <div class="card-block flex-grow">
-          <div class="block-title">Milestones &amp; Future Directions</div>
+          <div class="block-title">🏆 Milestones &amp; Future Directions</div>
           <form id="milestoneForm" class="mini-form">
-            <input id="milestoneInput" type="text" placeholder="Add milestone or future goal..." />
-            <button type="submit" class="btn btn-soft">Add</button>
+            <input id="milestoneInput" type="text" placeholder="Pin a milestone or future goal..." />
+            <button type="submit" class="btn btn-warm btn-xs">Pin</button>
           </form>
           <div id="milestoneList" class="scroll-list"></div>
         </div>
       </div>
 
-      <!-- Tab 3: Who is Pip? (Orchestrator Config & Doctor) -->
+      <!-- Tab 3: Pip's Deterministic Crew Access & Task-Type Routing -->
       <div class="panel" id="panel-orch">
-        <div class="card-block">
-          <div class="block-title">Who is the Orchestrator (Pip)?</div>
-          <p class="helper-text">
-            Pip manages the Task DAG, KG context packets, file leases, and dynamic sub-agent critters.
-            Choose whether Pip routes with fast zero-token Python rules or asks an LLM to decompose complex tasks:
-          </p>
-          <div class="mode-cards" id="orchModeGroup">
-            <button type="button" class="mode-card" data-mode="deterministic">
-              <strong>⚡ Deterministic Python Engine</strong>
-              <span>0 tokens · ~1 ms routing · fastest &amp; free (default)</span>
-            </button>
-            <button type="button" class="mode-card" data-mode="llm-qwen">
-              <strong>🐹 AI Planner — Local Qwen</strong>
-              <span>Free local GPU · dynamically plans 1–3 sub-agent tasks</span>
-            </button>
-            <button type="button" class="mode-card" data-mode="llm-gemini">
-              <strong>🐰 AI Planner — Gemini (Low)</strong>
-              <span>Low-effort smart planner for complex multi-step goals</span>
-            </button>
+        <div class="pip-banner">
+          <div class="banner-art">🦉</div>
+          <div>
+            <strong>Pip's Routing Desk</strong>
+            <span>Toggle agents ON/OFF and assign exact models per job</span>
           </div>
         </div>
 
         <div class="card-block">
-          <div class="block-head">
-            <span class="block-title">Local Crew Health (Doctor)</span>
-            <button type="button" class="btn btn-soft btn-xs" id="btnRefreshDoctor">Check</button>
+          <div class="block-title">1. Allowed Crew &amp; Default Models</div>
+          <div id="providerRulesBox" class="rules-stack"></div>
+        </div>
+
+        <div class="card-block">
+          <div class="block-title">2. Deterministic Job Routing</div>
+          <div id="taskRoutingBox" class="rules-stack"></div>
+        </div>
+
+        <div class="card-block">
+          <div class="block-title">3. Orchestrator Brain</div>
+          <div class="mode-pills" id="orchModeGroup">
+            <button type="button" class="mode-pill" data-mode="deterministic">⚡ 0-Token Rules</button>
+            <button type="button" class="mode-pill" data-mode="llm-qwen">🐹 Qwen Planner</button>
+            <button type="button" class="mode-pill" data-mode="llm-gemini">🐰 Gemini Planner</button>
           </div>
-          <div id="doctorBox" class="doctor-grid">Checking local CLIs...</div>
         </div>
       </div>
     </aside>
@@ -145,7 +168,6 @@
         </form>
         <button id="btnCloseKG" class="btn btn-soft">✕ Close</button>
       </div>
-
       <div class="kg-body">
         <div class="kg-canvas-wrap">
           <canvas id="kgCanvas" width="900" height="580"></canvas>
@@ -164,11 +186,75 @@
     </div>
   </div>
 
+  <!-- Full-Screen Cozy System Monitor & Dev Tuning Panel -->
+  <div class="kg-overlay hidden" id="monitorOverlay" role="dialog" aria-label="Studio System Monitor and Dev Panel">
+    <div class="monitor-modal">
+      <div class="kg-header">
+        <div>
+          <h2>📊 Studio Gauge — System Monitor &amp; Dev Tuning</h2>
+          <span class="kg-sub" id="monitorSub">Live hardware vitals, local Qwen 32k context window, 5h agent usage &amp; tuning</span>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center">
+          <span class="soft-chip" id="monitorUpdatedChip">Live · 3s refresh</span>
+          <button id="btnRefreshMonitor" class="btn btn-soft">↻ Refresh</button>
+          <button id="btnCloseMonitor" class="btn btn-soft">✕ Close</button>
+        </div>
+      </div>
+
+      <div class="monitor-body">
+        <!-- Row 1: 4 Handcrafted Radial Gauges -->
+        <section class="gauge-row" id="gaugeRow"></section>
+
+        <!-- Row 2: Qwen Context Meter + Dev Tuning -->
+        <section class="monitor-mid">
+          <div class="mon-card">
+            <div class="block-head">
+              <span class="block-title">🐹 Local Qwen Context Window &amp; Slot</span>
+              <span id="qwenStatePill" class="soft-chip">Checking...</span>
+            </div>
+            <div class="ctx-bar-wrap">
+              <div class="ctx-bar-fill" id="qwenCtxBar" style="width:0%"></div>
+            </div>
+            <div class="ctx-meta" id="qwenCtxMeta">0 / 0 tokens (0%)</div>
+            <div class="helper-text" id="qwenModelMeta" style="margin-top:6px"></div>
+          </div>
+
+          <div class="mon-card">
+            <div class="block-title">🛠️ Dev Tuning &amp; Guardrails</div>
+            <div class="tuning-grid">
+              <label class="tune-row">
+                <span>KG Context Packet Budget: <strong id="lblKgChars">2200</strong> chars</span>
+                <input id="rngKgChars" type="range" min="800" max="6000" step="200" value="2200" />
+              </label>
+              <label class="tune-row">
+                <span>Per-Task Timeout: <strong id="lblTimeout">180</strong>s</span>
+                <input id="rngTimeout" type="range" min="30" max="600" step="30" value="180" />
+              </label>
+              <label class="toggle-line">
+                <input id="chkHighCost" type="checkbox" />
+                <span>Allow High-Cost Reasoning Effort (unlocks <code>high</code> on Codex / Gemini)</span>
+              </label>
+            </div>
+          </div>
+        </section>
+
+        <!-- Row 3: Agent 5-Hour Usage & Credits Board -->
+        <section class="mon-card">
+          <div class="block-head">
+            <span class="block-title">✨ Agent Runs &amp; 5-Hour Rolling Usage Tracker</span>
+            <span class="helper-text" id="doctorSummaryLine"></span>
+          </div>
+          <div class="usage-grid" id="usageGrid"></div>
+        </section>
+      </div>
+    </div>
+  </div>
+
   <!-- Add New Office Modal -->
   <dialog id="addOfficeDialog" class="modal">
     <form method="dialog" id="addOfficeForm">
       <h3>🏡 Open a New Office</h3>
-      <p class="helper-text">Each project gets its own cozy office, SQLite Knowledge Graph, and crew.</p>
+      <p class="helper-text">Each project gets its own cozy office, SQLite Knowledge Graph, and crew rules.</p>
       <label>Office Name <input id="newOfficeName" required placeholder="e.g. Trading Sim" /></label>
       <label>Project Folder Path <input id="newOfficePath" required placeholder="e.g. E:\workspace\my-project" /></label>
       <label>District <input id="newOfficeDistrict" value="engineering" placeholder="engineering / research / life" /></label>
@@ -180,6 +266,7 @@
   </dialog>
 
   <script src="/kg_view.js"></script>
+  <script src="/monitor_view.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

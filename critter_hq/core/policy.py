@@ -1,5 +1,8 @@
-"""Deterministic cost guardrails, secret redaction, and activity-to-station mapping."""
+"""Deterministic cost guardrails, crew access policy, task routing, secret redaction, and station mapping."""
 from __future__ import annotations
+
+import copy
+from typing import Any
 
 from critter_hq.core.models import CREW_BY_ID, PROVIDER_DESK
 
@@ -11,6 +14,48 @@ DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
 HIGH_COST_EFFORTS = frozenset({"high", "xhigh", "max", "ultra", "persistent"})
 VALID_MODES = ("read-only", "edit", "full")
 CIRCUIT_BREAKER_LIMIT = 3
+
+TASK_TYPES = ("coding", "analysis", "review", "architecture")
+
+MODEL_CATALOG: dict[str, dict[str, Any]] = {
+    "qwen": {
+        "label": "Mochi (Local Qwen)",
+        "cost_tier": "Free (Local GPU)",
+        "models": ["local-agent"],
+        "efforts": ["local"],
+    },
+    "codex": {
+        "label": "Bolt (Codex)",
+        "cost_tier": "Paid (5h rolling quota)",
+        "models": ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"],
+        "efforts": ["low", "medium", "high"],
+    },
+    "gemini": {
+        "label": "Nova (Gemini / Antigravity)",
+        "cost_tier": "Paid (5h rolling quota)",
+        "models": ["gemini-4-hydrogen", "gemini-helium", "gemini-4-carbon", "gemini-4-neon"],
+        "efforts": ["low", "medium", "high"],
+    },
+}
+
+DEFAULT_OFFICE_SETTINGS: dict[str, Any] = {
+    "providers": {
+        "qwen": {"enabled": True, "model": DEFAULT_QWEN_MODEL, "effort": "local", "max_parallel": 1},
+        "codex": {"enabled": True, "model": DEFAULT_CODEX_MODEL, "effort": "low", "max_parallel": 2},
+        "gemini": {"enabled": True, "model": DEFAULT_GEMINI_MODEL, "effort": "low", "max_parallel": 2},
+    },
+    "routing": {
+        "coding": {"provider": "qwen", "model": DEFAULT_QWEN_MODEL, "effort": "local"},
+        "analysis": {"provider": "qwen", "model": DEFAULT_QWEN_MODEL, "effort": "local"},
+        "review": {"provider": "gemini", "model": DEFAULT_GEMINI_MODEL, "effort": "low"},
+        "architecture": {"provider": "codex", "model": DEFAULT_CODEX_MODEL, "effort": "low"},
+    },
+    "tuning": {
+        "kg_packet_chars": 2200,
+        "task_timeout_s": 180,
+        "allow_high_cost": False,
+    },
+}
 
 AGENT_ALIASES: dict[str, str] = {
     "qwen": "qwen",
@@ -34,14 +79,96 @@ def normalize_agent(name: str) -> str:
     return AGENT_ALIASES[key]
 
 
+def merge_office_settings(saved: dict[str, Any] | None) -> dict[str, Any]:
+    """Deep-merge saved office settings with defaults so all keys exist deterministically."""
+    merged = copy.deepcopy(DEFAULT_OFFICE_SETTINGS)
+    if not isinstance(saved, dict):
+        return merged
+    for section in ("providers", "routing"):
+        src = saved.get(section)
+        if isinstance(src, dict):
+            for k, val in src.items():
+                if k in merged[section] and isinstance(val, dict):
+                    merged[section][k].update(val)
+    tuning = saved.get("tuning")
+    if isinstance(tuning, dict):
+        if "kg_packet_chars" in tuning:
+            merged["tuning"]["kg_packet_chars"] = max(600, min(8000, int(tuning["kg_packet_chars"])))
+        if "task_timeout_s" in tuning:
+            merged["tuning"]["task_timeout_s"] = max(20, min(600, int(tuning["task_timeout_s"])))
+        if "allow_high_cost" in tuning:
+            merged["tuning"]["allow_high_cost"] = bool(tuning["allow_high_cost"])
+    return merged
+
+
 def validate_cost_policy(agent: str, effort: str, allow_high_cost: bool = False) -> None:
     """Block high-spend reasoning efforts on paid agents unless explicitly opted in."""
     norm = normalize_agent(agent)
     if norm in ("codex", "gemini") and effort.strip().lower() in HIGH_COST_EFFORTS and not allow_high_cost:
         raise ValueError(
             f"Effort {effort!r} for paid agent {norm!r} is blocked by cost policy. "
-            "Use effort='low' or pass allow_high_cost=True explicitly."
+            "Use effort='low' (or enable 'Allow High-Cost Effort' in Monitor / Pip settings)."
         )
+
+
+def classify_task_type(objective: str) -> str:
+    """Fast 0-token deterministic task classifier: coding | analysis | review | architecture."""
+    lower = objective.lower()
+    if any(k in lower for k in ("review", "verify", "audit", "double-check", "second opinion", "check pr")):
+        return "review"
+    if any(k in lower for k in ("architect", "design", "refactor", "system plan", "migration", "multi-file")):
+        return "architecture"
+    if any(k in lower for k in ("fix", "implement", "build", "write", "add ", "create ", "patch", "edit", "bug")):
+        return "coding"
+    return "analysis"
+
+
+def resolve_route(
+    settings: dict[str, Any],
+    *,
+    task_type: str = "coding",
+    explicit_provider: str | None = None,
+    model_override: str | None = None,
+    effort_override: str | None = None,
+    allow_high_cost: bool | None = None,
+) -> dict[str, str]:
+    """Deterministically resolve (provider, model, effort) honoring disabled providers and cost guardrails."""
+    cfg = merge_office_settings(settings)
+    providers = cfg["providers"]
+    routing = cfg["routing"]
+    high_ok = cfg["tuning"]["allow_high_cost"] if allow_high_cost is None else allow_high_cost
+
+    if explicit_provider:
+        prov = normalize_agent(explicit_provider)
+        if not providers.get(prov, {}).get("enabled", False):
+            raise ValueError(
+                f"Agent '{prov}' is disabled in this office's Pip Access Rules. "
+                "Enable it in the Pip tab or choose another enabled agent."
+            )
+        p_cfg = providers[prov]
+        model = (model_override or p_cfg["model"]).strip()
+        effort = (effort_override or p_cfg["effort"]).strip()
+        validate_cost_policy(prov, effort, allow_high_cost=high_ok)
+        return {"provider": prov, "model": model, "effort": effort, "task_type": task_type}
+
+    rule = routing.get(task_type) or routing["coding"]
+    chosen_prov = normalize_agent(rule["provider"])
+    if providers.get(chosen_prov, {}).get("enabled", False):
+        model = (model_override or rule.get("model") or providers[chosen_prov]["model"]).strip()
+        effort = (effort_override or rule.get("effort") or providers[chosen_prov]["effort"]).strip()
+        validate_cost_policy(chosen_prov, effort, allow_high_cost=high_ok)
+        return {"provider": chosen_prov, "model": model, "effort": effort, "task_type": task_type}
+
+    # Deterministic fallback across ONLY enabled providers (prefers local free Qwen first!)
+    for fallback in ("qwen", "gemini", "codex"):
+        if providers.get(fallback, {}).get("enabled", False):
+            p_cfg = providers[fallback]
+            model = (model_override or p_cfg["model"]).strip()
+            effort = (effort_override or p_cfg["effort"]).strip()
+            validate_cost_policy(fallback, effort, allow_high_cost=high_ok)
+            return {"provider": fallback, "model": model, "effort": effort, "task_type": task_type}
+
+    raise ValueError("All agents (Qwen, Codex, Gemini) are disabled in this office. Enable at least one in the Pip tab.")
 
 
 def redact_secrets(text: str, secrets_to_hide: list[str]) -> str:
@@ -53,7 +180,6 @@ def redact_secrets(text: str, secrets_to_hide: list[str]) -> str:
 
 
 def station_for_state(agent_id: str, state: str, provider: str | None = None) -> str:
-    """Map an agent or dynamic sub-agent worker's activity to its visual Office station."""
     if agent_id in CREW_BY_ID:
         profile = CREW_BY_ID[agent_id]
         desk = profile.home_desk
