@@ -18,9 +18,6 @@
   const taskRoutingBox = document.getElementById("taskRoutingBox");
   const kgOverlay = document.getElementById("kgOverlay");
   const kgPacketBox = document.getElementById("kgPacketBox");
-  const strategySelect = document.getElementById("strategySelect");
-  const promptModelSelect = document.getElementById("promptModelSelect");
-  const promptEffortSelect = document.getElementById("promptEffortSelect");
 
   const bgImg = new Image();
   let bgReady = false;
@@ -219,6 +216,8 @@
       }
 
       let sp = sprites.get(p.agent_id);
+      const isWorking = ["coding", "reading_kg", "reviewing", "waking"].includes(p.state);
+      const updatedMs = p.updated_at ? Date.parse(p.updated_at) : Date.now();
       if (!sp) {
         const startX = prof.is_ephemeral ? ZONES.door.nx * canvas.width : tx;
         const startY = prof.is_ephemeral ? ZONES.door.ny * canvas.height : ty;
@@ -232,10 +231,19 @@
           accessory: prof.accessory || "",
           isEphemeral: Boolean(prof.is_ephemeral),
           popupLaptop,
+          workStartMs: isWorking ? (Number.isFinite(updatedMs) ? updatedMs : Date.now()) : 0,
+          activeTaskId: p.active_task_id || null,
           spawnPulse: prof.is_ephemeral ? 1.0 : 0.0,
         };
         sprites.set(p.agent_id, sp);
       } else {
+        const wasWorking = ["coding", "reading_kg", "reviewing", "waking"].includes(sp.state);
+        if (isWorking && (!wasWorking || (p.active_task_id && p.active_task_id !== sp.activeTaskId))) {
+          sp.workStartMs = Date.now();
+        } else if (!isWorking) {
+          sp.workStartMs = 0;
+        }
+        sp.activeTaskId = p.active_task_id || null;
         sp.tx = tx; sp.ty = ty; sp.state = p.state; sp.station = p.station;
         sp.bubble = p.bubble || (p.state === "sleeping" ? "Zzz..." : "Working...");
         sp.name = prof.creature_name || sp.name;
@@ -246,28 +254,6 @@
       if (!seen.has(id)) sprites.delete(id);
     }
   }
-
-  function updatePromptModelDropdown() {
-    if (!modelCatalog) return;
-    const strat = strategySelect.value;
-    let prov = null;
-    if (strat.includes("codex")) prov = "codex";
-    else if (strat.includes("gemini")) prov = "gemini";
-    else if (strat.includes("qwen")) prov = "qwen";
-
-    const opts = ['<option value="">Model: Auto</option>'];
-    const list = prov ? [prov] : ["qwen", "gemini", "codex"];
-    for (const p of list) {
-      if (currentSettings && currentSettings.providers[p] && !currentSettings.providers[p].enabled) continue;
-      for (const m of (modelCatalog[p]?.models || [])) {
-        opts.push(`<option value="${m}">${m}</option>`);
-      }
-    }
-    const prev = promptModelSelect.value;
-    promptModelSelect.innerHTML = opts.join("");
-    if ([...promptModelSelect.options].some((o) => o.value === prev)) promptModelSelect.value = prev;
-  }
-  strategySelect.addEventListener("change", updatePromptModelDropdown);
 
   async function saveSettingsPatch(patch) {
     if (!currentOfficeId) return;
@@ -280,7 +266,6 @@
     if (data.ok) {
       currentSettings = data.settings;
       renderPipControls();
-      updatePromptModelDropdown();
     }
   }
 
@@ -413,7 +398,6 @@
 
     document.querySelectorAll(".mode-pill").forEach((c) => c.classList.toggle("active", c.dataset.mode === orchMode));
     renderPipControls();
-    updatePromptModelDropdown();
     syncSprites(data.presence);
 
     const awakeList = (data.presence || []).filter((p) => p.state !== "sleeping");
@@ -625,10 +609,10 @@
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         objective,
-        strategy: strategySelect.value,
+        strategy: "auto",
         mode: document.getElementById("modeSelect").value,
-        model: promptModelSelect.value || null,
-        effort: promptEffortSelect.value || null,
+        model: null,
+        effort: null,
       }),
     });
     const out = await res.json();
@@ -852,16 +836,22 @@
 
   function drawBubble(sp) {
     if (sp.state === "sleeping" && !sp.isEphemeral && sp.id !== "orchestrator") return;
-    const text = sp.bubble.length > 38 ? sp.bubble.slice(0, 37) + "…" : sp.bubble;
+    let baseText = sp.bubble.length > 34 ? sp.bubble.slice(0, 33) + "…" : sp.bubble;
+    if (sp.workStartMs && ["coding", "reading_kg", "reviewing", "waking"].includes(sp.state)) {
+      const sec = Math.max(0, Math.floor((Date.now() - sp.workStartMs) / 1000));
+      const mm = Math.floor(sec / 60);
+      const ss = String(sec % 60).padStart(2, "0");
+      baseText = `${baseText} · ${mm}:${ss}`;
+    }
     ctx.font = "600 12px Segoe UI, sans-serif";
-    const tw = Math.min(280, Math.max(64, ctx.measureText(text).width + 22));
+    const tw = Math.min(310, Math.max(64, ctx.measureText(baseText).width + 22));
     const bx = Math.max(18, Math.min(canvas.width - tw - 18, sp.x - tw / 2));
     const by = Math.max(12, sp.y - (sp.popupLaptop ? 82 : 68));
     const awake = sp.state !== "sleeping";
     drawRoundBox(bx, by, tw, 27, 13, awake ? "rgba(255, 253, 249, 0.97)" : "rgba(255, 251, 244, 0.88)", awake ? sp.color : "#d8c6b0", awake ? 2 : 1.3);
     ctx.fillStyle = "#3c2f24";
     ctx.textAlign = "center";
-    ctx.fillText(text, bx + tw / 2, by + 18);
+    ctx.fillText(baseText, bx + tw / 2, by + 18);
   }
 
   function loop(ms) {

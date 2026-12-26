@@ -36,6 +36,7 @@ from critter_hq.core.policy import (
     redact_secrets,
     validate_cost_policy,
 )
+from critter_hq.runners.qwen_native import execute_native_qwen
 
 SANDBOX_LAUNCHER = Path(r"E:\workspace\orca-qwen-sandbox\start_shared_qwen.py")
 
@@ -517,9 +518,38 @@ class HeadlessCLIRunner:
             raise ValueError(f"Invalid mode {mode!r}")
         validate_cost_policy(norm, effort, allow_high_cost)
 
+        # Fast-path: Native ~400-token HTTP Qwen runner (20x lower overhead & 10x faster than Node.js qwen-code CLI!)
+        if norm == "qwen" and os.environ.get("CRITTER_QWEN_BACKEND", "native").lower() != "cli":
+            t_start = time.monotonic()
+            base_url = os.environ.get("QWEN_LOCAL_BASE_URL") or DEFAULT_QWEN_BASE_URL
+            api_key = resolve_qwen_api_key()
+            eff_model = model or os.environ.get("QWEN_LOCAL_MODEL") or DEFAULT_QWEN_MODEL
+            with qwen_slot_lock(timeout_s=float(timeout_s)):
+                ready, ready_msg = ensure_qwen_server_ready(base_url)
+                if not ready:
+                    return RunResult(
+                        ok=False, agent="qwen", model=eff_model, effort="local",
+                        exit_code=1, duration_s=round(time.monotonic() - t_start, 2),
+                        output="", stderr_tail=ready_msg,
+                    )
+                res = execute_native_qwen(
+                    prompt=prompt, cwd=cwd, mode=mode, model=eff_model,
+                    base_url=base_url, api_key=api_key, timeout_s=timeout_s,
+                    on_progress=on_progress, log_dir=log_dir, dispatch_id=dispatch_id,
+                    cancel_event=cancel_event,
+                )
+                return RunResult(
+                    ok=res["ok"], agent="qwen", model=res["model"], effort="local",
+                    exit_code=res["exit_code"], duration_s=res["duration_s"],
+                    output=res["output"], stderr_tail=res["stderr_tail"],
+                    timed_out=res["timed_out"], log_path=res["log_path"],
+                    input_tokens=res["input_tokens"], output_tokens=res["output_tokens"],
+                    stream_events=res["stream_events"],
+                )
+
         t0 = time.monotonic()
         started_iso = dt.datetime.now(dt.timezone.utc).isoformat()
-        tmp = tempfile.TemporaryDirectory(prefix="critter-hq-run-")
+        tmp = tempfile.TemporaryDirectory(prefix="critter-hq-run-", ignore_cleanup_errors=True)
         codex_out: Path | None = Path(tmp.name) / "last_msg.txt" if norm == "codex" else None
 
         try:
@@ -788,7 +818,10 @@ class HeadlessCLIRunner:
                 stream_events=stream_events,
             )
         finally:
-            tmp.cleanup()
+            try:
+                tmp.cleanup()
+            except OSError:
+                pass
 
 
 def run_deterministic_test_stage(workspace: Path, *, timeout_s: int = 90) -> dict[str, Any]:

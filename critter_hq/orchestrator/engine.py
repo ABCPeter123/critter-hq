@@ -782,8 +782,15 @@ class OfficeOrchestrator:
                     for task, presence_id, is_ephemeral in wave_assignments
                 ]
                 for fut in concurrent.futures.as_completed(futures):
-                    if not fut.result():
+                    try:
+                        if not fut.result():
+                            all_succeeded = False
+                    except Exception as exc:
                         all_succeeded = False
+                        self.store.post_message(
+                            office_id=office_id, run_id=run_id, sender="Pip", recipient="Boss",
+                            msg_type="escalation", body=f"Worker hit an unexpected error: {exc}",
+                        )
 
         final_status = "completed" if all_succeeded else "failed"
         self.store.update_run_status(run_id, office_id, final_status)
@@ -949,14 +956,14 @@ class OfficeOrchestrator:
                     if any(k in tname for k in ("read", "grep", "glob", "search", "list", "view", "find")):
                         self.store.set_agent_presence(
                             office_id, presence_id, state="reading_kg", station="cabinet",
-                            bubble=f"📖 Reading {short_tgt or tname} ({int(elapsed)}s)",
+                            bubble=f"📖 Reading {short_tgt or tname}",
                             active_task_id=task_id, mirror_to_chat=False, run_id=run_id,
                         )
                     else:
                         is_big = any(k in tname for k in ("edit", "write", "patch", "replace", "shell", "bash"))
                         self.store.set_agent_presence(
                             office_id, presence_id, state=work_state,
-                            bubble=f"🛠️ {tname} {short_tgt} ({int(elapsed)}s)".strip(),
+                            bubble=f"🛠️ {tname} {short_tgt}".strip(),
                             active_task_id=task_id, mirror_to_chat=is_big, run_id=run_id,
                         )
                 elif kind == "thinking":
@@ -968,7 +975,7 @@ class OfficeOrchestrator:
                 elif kind == "heartbeat":
                     self.store.set_agent_presence(
                         office_id, presence_id, state=work_state,
-                        bubble=f"⏳ Working ({int(elapsed)}s · PID {ev.get('pid')})",
+                        bubble=f"⏳ Working (PID {ev.get('pid')})",
                         active_task_id=task_id, mirror_to_chat=False, run_id=run_id,
                     )
 
@@ -1228,12 +1235,15 @@ class OfficeOrchestrator:
             upstream_notes = ""
             has_blueprint = False
             if task["deps"]:
+                dep_objs = [by_id[d] for d in task["deps"] if d in by_id and by_id[d].get("result_summary")]
+                # For [edit], if [plan] Blueprint succeeded, prioritize [plan] + [plan] Checks and skip duplicating
+                # raw [search] excerpts so Mochi's context stays super lean and fast!
+                has_plan = any(str(d["title"]).startswith("[plan]") and "Checks:" not in str(d["title"]) for d in dep_objs)
                 parts = []
-                for dep_id in task["deps"]:
-                    dep = by_id.get(dep_id)
-                    if dep and dep.get("result_summary"):
-                        # Keep full blueprints (up to 5,500 chars per upstream dep) so Mochi never loses TARGET/REPLACEMENT blocks!
-                        parts.append(f"[Teammate handoff — {dep['title']}]:\n{dep['result_summary'][:5500]}")
+                for dep in dep_objs:
+                    if stage == "edit" and has_plan and str(dep["title"]).startswith("[search]"):
+                        continue
+                    parts.append(f"[Teammate handoff — {dep['title']}]:\n{dep['result_summary'][:5500]}")
                 if parts:
                     has_blueprint = True
                     upstream_notes = "\n\n=== TEAMMATE HANDOFF ===\n" + "\n\n".join(parts)

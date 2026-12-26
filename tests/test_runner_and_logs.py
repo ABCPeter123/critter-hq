@@ -243,6 +243,30 @@ class TestRunnerAndDiagnostics(unittest.TestCase):
         self.assertNotIn("--mode", argv)
         self.assertIn("NEVER call run_command", argv[-1])
 
+    def test_native_qwen_tools_bounded_read_and_smart_apply_edit(self) -> None:
+        from critter_hq.runners.qwen_native import _tool_apply_edit, _tool_grep_files, _tool_read_lines
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            f = root / "sample.py"
+            f.write_text("\n".join(f"line_{i} = {i}" for i in range(1, 201)) + "\n", encoding="utf-8")
+            # Bounded read caps at 120 lines max
+            out = _tool_read_lines(root, {"path": "sample.py", "start_line": 1, "end_line": 200})
+            self.assertIn("lines 1-120 of 200", out)
+            # Grep finds exact match
+            g = _tool_grep_files(root, {"pattern": "line_42"})
+            self.assertIn("sample.py:42:", g)
+            # Exact edit succeeds
+            edited: set[str] = set()
+            res = _tool_apply_edit(root, {"path": "sample.py", "target": "line_42 = 42", "replacement": "line_42 = 999"}, edited)
+            self.assertTrue(res.startswith("OK:"))
+            self.assertIn("sample.py", edited)
+            self.assertIn("line_42 = 999", f.read_text(encoding="utf-8"))
+            # Mismatch returns nearby actual lines so Mochi self-corrects immediately
+            bad = _tool_apply_edit(root, {"path": "sample.py", "target": "line_42 = WRONG", "replacement": "x"}, edited)
+            self.assertTrue(bad.startswith("ERROR:"))
+            self.assertIn("Nearby actual lines", bad)
+
 
 if __name__ == "__main__":
     unittest.main()
