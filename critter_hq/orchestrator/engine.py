@@ -195,12 +195,15 @@ class OfficeOrchestrator:
         objective: str,
         mode: str,
         settings: dict[str, Any],
+        explicit_model: str | None = None,
     ) -> list[dict[str, Any]] | None:
         oid = office["office_id"]
         enabled_provs = [p for p, cfg in settings["providers"].items() if cfg.get("enabled")]
         if not enabled_provs or planner_agent not in enabled_provs:
             return None
         route = resolve_route(settings, task_type="analysis", explicit_provider=planner_agent)
+        if explicit_model:
+            route["model"] = explicit_model
         kg_pkt = build_context_packet(self.store, oid, objective, max_chars=1400)
         planner_prompt = (
             "You are Pip, the office orchestrator. Decompose the Boss's goal into 1 to 3 minimal, bounded tasks.\n"
@@ -299,10 +302,21 @@ class OfficeOrchestrator:
                 lease_paths=leases if t_mode != "read-only" else [],
             )
 
-        if strategy_key == "auto" and orch_mode in ("llm-qwen", "llm-gemini"):
-            planner = "qwen" if orch_mode == "llm-qwen" else "gemini"
+        if strategy_key == "auto" and orch_mode in ("llm-qwen", "llm-gemini", "llm-terra", "llm-luna"):
+            planner_map = {
+                "llm-qwen": ("qwen", None),
+                "llm-gemini": ("gemini", None),
+                "llm-terra": ("codex", "gpt-6.1-terra"),
+                "llm-luna": ("codex", "gpt-6-luna"),
+            }
+            planner, explicit_model = planner_map[orch_mode]
             planned = self._llm_decompose_tasks(
-                office=office, planner_agent=planner, objective=objective, mode=mode, settings=settings
+                office=office,
+                planner_agent=planner,
+                objective=objective,
+                mode=mode,
+                settings=settings,
+                explicit_model=explicit_model,
             )
             if planned:
                 tasks: list[dict[str, Any]] = []
@@ -357,7 +371,10 @@ class OfficeOrchestrator:
             return (
                 "STAGE 5 [review] — Independent diff-only verification. Do NOT edit files.\n"
                 "Inspect the GIT DIFF and AUTOMATED TEST RESULT below against the Boss objective & acceptance criteria.\n"
-                "Only flag `CHANGES_REQUIRED:` for real functional bugs, missing requirements, security issues, or failing tests — NOT style/docstring nitpicks.\n"
+                "Verify strictly:\n"
+                "1. Every requirement in the Boss objective is genuinely wired end-to-end (backend + API + UI where applicable).\n"
+                "2. No invented/unverified model IDs, config keys, or broken references were introduced.\n"
+                "3. Only flag `CHANGES_REQUIRED:` for real functional bugs, wrong IDs, missing requirements, security issues, or failing tests — NOT style/docstring nitpicks.\n"
                 "Start your very first line with EITHER:\n"
                 "- `APPROVED` — if all requirements are met cleanly with no regressions, followed by 2–3 concise bullets; OR\n"
                 "- `CHANGES_REQUIRED:` — followed by exact concrete blocking defects and exact file/line fixes needed.\n\n"
@@ -804,6 +821,11 @@ class OfficeOrchestrator:
                 details=f"Run {run_id} finished {len(done_tasks)} task(s) for: {objective_text}",
             )
             wrap_msg = "All wrapped up! Pinned it on the milestone board 📌"
+            # If CritterHQ edited its own backend Python files, warn the Boss clearly that a server restart is needed to reload RAM state!
+            diff_after = get_git_diff_summary(workspace, max_chars=400)
+            changed_py = [f for f in diff_after.get("changed_files", []) if f.startswith("critter_hq/") and f.endswith(".py")]
+            if changed_py:
+                wrap_msg += f" (Note: backend Python files changed [{', '.join(changed_py[:4])}] — restart CritterHQ server to load new backend values live!)"
             self.store.set_agent_presence(
                 office_id, "orchestrator", state="celebrating", station="whiteboard", bubble=wrap_msg
             )

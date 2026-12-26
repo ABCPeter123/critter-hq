@@ -270,11 +270,16 @@ def execute_native_qwen(
         sys_prompt = (
             "You are Mochi, a fast, surgical local coding agent. "
             "If the prompt already contains exact TARGET -> REPLACEMENT edits in TEAMMATE HANDOFF, "
-            "call `apply_edit` immediately without re-reading whole files! "
-            "You may issue multiple `apply_edit` calls in a single turn. "
+            "call `apply_edit` directly without re-reading whole files! "
+            "Issue at most 2 `apply_edit` calls per turn so JSON arguments never truncate. "
             "Only use `read_lines`/`grep_files` if an edit fails or lines are missing. "
             "Once all edits succeed, reply concisely with the exact files modified."
         )
+
+    # Borrow JARVIS's Qwen3.5-4B stability settings: disable hidden <think> burn on mechanical edit turns
+    # (prevents max_tokens truncation mid-JSON and speeds up edit execution ~3-4x!)
+    has_blueprint = "TARGET:" in prompt and "REPLACEMENT:" in prompt
+    disable_thinking = (mode in ("edit", "full") and has_blueprint)
 
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": sys_prompt},
@@ -346,6 +351,7 @@ def execute_native_qwen(
     _flush_log(finished=False)
 
     deadline = t0 + timeout_s
+    json_retries = 0
     for turn in range(1, max_turns + 1):
         if cancel_event and cancel_event.is_set():
             cancelled = True
@@ -357,14 +363,17 @@ def execute_native_qwen(
             err_lines.append(f"Timed out after {timeout_s}s.")
             break
 
-        payload = {
+        payload: dict[str, Any] = {
             "model": eff_model,
-            "temperature": 0.1,
-            "max_tokens": 1800,
+            "temperature": 0.0,
+            "max_tokens": 3200,
+            "cache_prompt": True,
             "messages": messages,
             "tools": tools,
             "tool_choice": "auto",
         }
+        if disable_thinking:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
         req = urllib.request.Request(
             url,
             data=json.dumps(payload).encode("utf-8"),
@@ -376,6 +385,16 @@ def execute_native_qwen(
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
         except urllib.error.HTTPError as exc:
             body_err = exc.read().decode("utf-8", errors="replace")[:500]
+            # Auto-recover from llama-server tool-call JSON truncation by asking Mochi to issue 1 edit at a time!
+            if exc.code == 500 and "parse tool call arguments as JSON" in body_err and json_retries < 2:
+                json_retries += 1
+                disable_thinking = True
+                messages.append({
+                    "role": "user",
+                    "content": "Your previous tool call JSON was truncated/malformed. Issue ONLY ONE `apply_edit` tool call in this turn with valid JSON.",
+                })
+                _emit({"kind": "thinking", "summary": f"Retrying malformed tool JSON (1 edit at a time, retry #{json_retries})"})
+                continue
             err_lines.append(f"HTTP {exc.code}: {body_err}")
             break
         except Exception as exc:

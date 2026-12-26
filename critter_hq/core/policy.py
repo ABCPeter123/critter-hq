@@ -28,7 +28,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
     "codex": {
         "label": "Bolt (Codex)",
         "cost_tier": "Paid (5h rolling quota)",
-        "models": ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"],
+        "models": ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra", "gpt-6.1-terra", "gpt-6-luna"],
         "efforts": ["low", "medium", "high"],
     },
     "gemini": {
