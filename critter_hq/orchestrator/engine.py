@@ -6,6 +6,7 @@ import datetime as dt
 import json
 import threading
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -608,10 +609,14 @@ class OfficeOrchestrator:
         allow_high_cost: bool | None = None,
         timeout_s: int | None = None,
         spawn_as_subagents: bool = False,
+        callback_url: str | None = None,
+        callback_token: str | None = None,
     ) -> dict[str, Any]:
         office = self.store.get_office(office_id)
         if not office:
             raise KeyError(f"Unknown office: {office_id}")
+        if callback_url and not self._is_loopback_callback(callback_url):
+            raise ValueError("callback_url must target http://127.0.0.1:<port>/... or http://localhost:<port>/...")
         eff_timeout = timeout_s or office["settings"]["tuning"]["task_timeout_s"]
         run, tasks = self.plan_tasks(
             office_id=office_id,
@@ -632,6 +637,8 @@ class OfficeOrchestrator:
                 "allow_high_cost": allow_high_cost,
                 "timeout_s": eff_timeout,
                 "spawn_as_subagents": use_subagents,
+                "callback_url": callback_url,
+                "callback_token": callback_token,
             },
             daemon=True,
             name=f"critter-run-{run['run_id']}",
@@ -639,6 +646,34 @@ class OfficeOrchestrator:
         t.start()
         self._bg_threads.append(t)
         return {"run": run, "tasks": tasks}
+
+    @staticmethod
+    def _is_loopback_callback(url: str) -> bool:
+        try:
+            p = urllib.parse.urlparse(url)
+            return p.scheme == "http" and p.hostname in ("127.0.0.1", "localhost") and bool(p.port)
+        except Exception:
+            return False
+
+    @classmethod
+    def _notify_callback(cls, url: str | None, token: str | None, payload: dict[str, Any]) -> bool:
+        """Fire a deterministic localhost webhook (e.g. to JARVIS on 127.0.0.1:8765) on run completion."""
+        if not url or not cls._is_loopback_callback(url):
+            return False
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["X-LocalAI-Token"] = token
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                return 200 <= resp.status < 300
+        except Exception:
+            return False
 
     @staticmethod
     def _unpack_assignment(assigned_agent: str, settings: dict[str, Any]) -> tuple[str, str, str]:
@@ -658,7 +693,10 @@ class OfficeOrchestrator:
         allow_high_cost: bool | None = None,
         timeout_s: int | None = None,
         spawn_as_subagents: bool = False,
+        callback_url: str | None = None,
+        callback_token: str | None = None,
     ) -> dict[str, Any]:
+        run_t0 = time.monotonic()
         office = self.store.get_office(office_id)
         if not office:
             raise KeyError(f"Unknown office: {office_id}")
@@ -900,7 +938,24 @@ class OfficeOrchestrator:
             station="boss_desk",
             bubble="All wrapped up! Ready whenever you are." if all_succeeded else "Hit a snag — check chat!",
         )
-        return {"run_id": run_id, "status": final_status, "tasks": done_tasks}
+        completed_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+        if callback_url:
+            self._notify_callback(
+                callback_url,
+                callback_token,
+                {
+                    "event": "run_completed",
+                    "office_id": office_id,
+                    "run_id": run_id,
+                    "status": final_status,
+                    "objective": objective_text,
+                    "completed_at": completed_iso,
+                    "duration_s": round(time.monotonic() - run_t0, 2),
+                    "final_report": final_report,
+                    "tasks_count": len(done_tasks),
+                },
+            )
+        return {"run_id": run_id, "status": final_status, "tasks": done_tasks, "completed_at": completed_iso}
 
     def _compose_pip_final_report(
         self,

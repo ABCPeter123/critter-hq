@@ -195,6 +195,54 @@ class TestOrchestrator(unittest.TestCase):
         self.assertEqual(last_msg["recipient"], "Boss")
         self.assertEqual(last_msg["msg_type"], "final_report")
 
+    def test_deterministic_loopback_callback_fires_on_completion(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import json as _json
+        import threading as _threading
+
+        received: list[dict] = []
+        tokens: list[str] = []
+
+        class _Hook(BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                tokens.append(self.headers.get("X-LocalAI-Token", ""))
+                received.append(_json.loads(self.rfile.read(n).decode("utf-8")))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+            def log_message(self, *a):
+                return
+
+        srv = HTTPServer(("127.0.0.1", 0), _Hook)
+        port = srv.server_address[1]
+        t = _threading.Thread(target=srv.handle_request, daemon=True)
+        t.start()
+        try:
+            orch = OfficeOrchestrator(self.store, runner=FakeRunner())
+            oid = self.office["office_id"]
+            # Non-localhost callback must be rejected (SSRF guard)
+            with self.assertRaises(ValueError):
+                orch.submit_prompt_async(
+                    office_id=oid, objective="hi", callback_url="https://example.com/hook"
+                )
+            run, _ = orch.plan_tasks(office_id=oid, objective="explain app.py", strategy="auto", mode="read-only")
+            res = orch.execute_run(
+                office_id=oid,
+                run_id=run["run_id"],
+                callback_url=f"http://127.0.0.1:{port}/api/critterhq/callback",
+                callback_token="jarvis-test-token",
+            )
+            t.join(timeout=5)
+            self.assertEqual(res["status"], "completed")
+            self.assertEqual(len(received), 1)
+            self.assertEqual(tokens[0], "jarvis-test-token")
+            self.assertEqual(received[0]["event"], "run_completed")
+            self.assertEqual(received[0]["run_id"], run["run_id"])
+            self.assertTrue(bool(received[0]["completed_at"]))
+        finally:
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

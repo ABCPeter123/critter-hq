@@ -394,6 +394,8 @@ def _make_handler(app: CritterApp):
                             allow_high_cost=body.get("allow_high_cost"),
                             timeout_s=int(body["timeout_s"]) if body.get("timeout_s") else None,
                             spawn_as_subagents=bool(body.get("spawn_as_subagents", False)),
+                            callback_url=str(body.get("callback_url") or "").strip() or None,
+                            callback_token=str(body.get("callback_token") or "").strip() or None,
                         )
                     except ValueError as exc:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
