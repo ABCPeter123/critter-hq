@@ -1,4 +1,3 @@
-/* CritterHQ — Cozy Illustrated Office, Overflow Pop-Up Laptops, Human Groupchat & Deterministic Crew Controls */
 (() => {
   const canvas = document.getElementById("officeCanvas");
   const ctx = canvas.getContext("2d");
@@ -37,6 +36,12 @@
   let hoveredZone = null;
   const building = document.getElementById("building");
   const expandedNotes = new Set();
+
+  document.getElementById("exitDoor").onclick = openFloorView;
+  const rooms = document.getElementById("rooms");
+  const slider = document.getElementById("floorSlider");
+  const elevator = document.getElementById("elevator");
+  const floors = new Map();
 
 
   const chatInboxView = document.getElementById("chatInboxView");
@@ -176,10 +181,9 @@
     desk_gemini: { nx: 0.80, ny: 0.60, hit: [0.70, 0.40, 0.89, 0.66], label: "🐰 Coding Desk 3 (Gemini / Workers)", action: () => setActiveTab("chat"), screen: [0.761, 0.417, 0.064, 0.064] },
     lounge:      { nx: 0.23, ny: 0.78, hit: [0.10, 0.69, 0.36, 0.92], label: "💬 Groupchat Lounge — Click for Lounge Chat", action: () => setActiveTab("chat") },
     nap_zone:    { nx: 0.76, ny: 0.78, hit: [0.66, 0.70, 0.93, 0.92], label: "🌙 Cozy Nap Cushions (Sleeping Crew)", action: () => setActiveTab("chat") },
-    door: { nx: .5, ny: .93, hit: [.43,.82,.57,1], label: "Exit to building", action: () => { building.hidden = false; } },
+    door: { nx: 0.5, ny: 0.93, hit: [0.435, 0.835, 0.565, 1.0], label: "🚪 Exit Door — Step out to Floor Hallway", action: () => openFloorView() },
   };
 
-  // Extra cozy pop-up folding laptop spots when >3 critters work at once!
   const OVERFLOW_LAPTOP_SPOTS = [
     { nx: 0.355, ny: 0.54 },
     { nx: 0.645, ny: 0.54 },
@@ -256,7 +260,6 @@
     return String(s || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   }
 
-  // Cute mini SVG critter portrait avatar for the Lounge Groupchat!
   function avatarSvg(senderName) {
     const lower = String(senderName || "").toLowerCase();
     let color = "#f0b65a", accent = "#fff5df", ears = "owl";
@@ -279,7 +282,6 @@
     return `<svg width="32" height="32" viewBox="0 0 32 32">${earSvg}<circle cx="16" cy="18" r="10" fill="${color}" stroke="#4d392b" stroke-width="1.3"/><ellipse cx="16" cy="21" rx="5.5" ry="4" fill="${accent}"/><circle cx="12.5" cy="16" r="1.5" fill="#3c2f24"/><circle cx="19.5" cy="16" r="1.5" fill="#3c2f24"/><circle cx="10" cy="18.5" r="1.6" fill="rgba(235,118,140,0.45)"/><circle cx="22" cy="18.5" r="1.6" fill="rgba(235,118,140,0.45)"/></svg>`;
   }
 
-  // Smart desk & overflow pop-up laptop allocator!
   function syncSprites(presenceList) {
     const seen = new Set();
     const deskUsed = { desk_qwen: false, desk_codex: false, desk_gemini: false };
@@ -513,7 +515,6 @@
     await fetch(`/api/offices/${currentOfficeId}/stop`, { method: "POST" });
   });
 
-  // Tick live elapsed timer every second while any dispatch is actively running!
   setInterval(() => {
     const running = activeDispatches.filter((d) => d.status === "running");
     if (!running.length) {
@@ -564,7 +565,6 @@
       </span>`;
     }).join("");
 
-    // Instagram-Style DM Inbox + Active Group Chat Header
     currentThreads = data.threads || [];
     if (data.active_thread_id) currentThreadId = data.active_thread_id;
     const activeThread = currentThreads.find((t) => t.thread_id === currentThreadId) || currentThreads[0] || {
@@ -583,7 +583,6 @@
     const pInp = document.getElementById("promptInput");
     if (pInp) pInp.placeholder = `Message #${activeThread.title || "General Lounge"}...`;
 
-    // Active Crew Notes strip (Instagram DM top avatars)
     igNotesStrip.innerHTML = (data.presence || []).slice(0, 6).map((p) => {
       const prof = p.profile || {};
       const isAwake = p.state !== "sleeping";
@@ -600,7 +599,6 @@
 
     renderInstagramThreadList();
 
-    // Cozy Human Groupchat (Antigravity-style Markdown & Pip Final Report Cards)
     chatFeed.innerHTML = (data.messages || []).length
       ? data.messages.map((m) => {
           const isBoss = m.sender.toLowerCase() === "boss";
@@ -627,13 +625,11 @@
         </div>`;
     scrollChatToBottom();
 
-    // Leases
     leaseList.innerHTML = (data.leases || []).length
       ? data.leases.map((l) => `<span class="soft-chip">🔒 ${escHtml(l.path_key)} (${escHtml(l.holder_agent)})</span>`).join("")
       : `<span class="soft-chip">All files unlocked — ready for edits</span>`;
 
     lastOfficeState = data;
-    // Sticky-Note Tasks (Click to expand full prompt, output, error & diagnostic log)
     const dispByTask = {};
     (data.dispatches || []).forEach((d) => { if (!dispByTask[d.task_id]) dispByTask[d.task_id] = d; });
 
@@ -679,7 +675,6 @@
         }).join("")
       : `<div class="helper-text">No sticky notes yet — send a task to Pip!</div>`;
 
-    // Milestones (Expandable for full details)
     milestoneList.innerHTML = (data.milestones || []).map((m) => {
       const mKey = `ms_${m.milestone_id}`;
       const open = expandedNotes.has(mKey);
@@ -698,27 +693,49 @@
     }).join("");
   }
 
+  function showFloor(key) {
+    const offices = floors.get(key);
+    const number = [...floors.keys()].indexOf(key) + 1;
+    document.getElementById("floorBadge").textContent = 'Floor ' + number + ' ? ' + key;
+    rooms.innerHTML = offices.map(o =>
+      `<button value="${escHtml(o.office_id)}">?? ${escHtml(o.name)}</button>`
+    ).join("");
+    building.classList.remove("hidden");
+    rooms.scrollTop = slider.value = 0;
+    slider.disabled = rooms.scrollHeight <= rooms.clientHeight;
+    elevator.innerHTML = [...floors.keys()].map((name, i) =>
+      `<button class="btn btn-cream" ${name === key ? "disabled" : ""}>${i+1} ? ${escHtml(name)}</button>`
+    ).join("");
+    Array.from(elevator.children).forEach((button, i) => {
+      button.onclick = () => {
+        elevator.close();
+        showFloor([...floors.keys()][i]);
+        rooms.animate([{transform:"translateY(40%)", opacity:0}, {transform:"none", opacity:1}], 450);
+      };
+    });
+  }
+
+  function openFloorView() {
+    for (const [key, offices] of floors) {
+      if (offices.some(o => o.office_id === currentOfficeId)) return showFloor(key);
+    }
+  }
+
   async function loadCity(selectId) {
     const res = await fetch("/api/city");
     const data = await res.json();
     modelCatalog = data.model_catalog;
-    const floors = new Map();
     const offices = data.offices || [];
+    floors.clear();
     for (const o of offices) {
       const key = o.district || "engineering";
       if (!floors.has(key)) floors.set(key, []);
       floors.get(key).push(o);
     }
-    building.innerHTML = [...floors].map(([floor, rooms], i) => `
-      <section>Floor ${i + 1} · ${escHtml(floor)}
-        <div>${rooms.map(o => `
-          <button class="btn btn-cream" value="${escHtml(o.office_id)}">🚪 ${escHtml(o.name)}</button>
-        `).join("")}</div>
-      </section>
-    `).reverse().join("");
     officeSelect.innerHTML = offices.map(o =>
       `<option value="${o.office_id}">${escHtml(o.name)} (${o.kg_symbols} sym)</option>`
     ).join("");
+    if (currentOfficeId) officeSelect.value = currentOfficeId;
     const target = selectId || currentOfficeId || offices[0]?.office_id;
     if (target) {
       await selectOffice(target);
@@ -766,7 +783,7 @@
 
   async function selectOffice(officeId) {
     currentOfficeId = officeId;
-    building.hidden = true;
+    building.classList.add('hidden');
     officeSelect.value = officeId;
     currentThreadId = "general";
     sprites.clear();
@@ -784,7 +801,6 @@
     });
   }
 
-  // One-click Copy for Antigravity-style Markdown code blocks
   [chatFeed, taskList].forEach((el) => {
     el.addEventListener("click", async (e) => {
       const btn = e.target.closest(".md-copy-btn");
@@ -829,7 +845,6 @@
     });
   });
 
-  // Instagram DM Group Chat Picker interactions
   document.getElementById("btnBackInbox").addEventListener("click", () => setChatView("inbox"));
   document.getElementById("activeThreadHeaderClick").addEventListener("click", () => setChatView("inbox"));
   igThreadSearch.addEventListener("input", () => {
@@ -889,10 +904,13 @@
   });
 
   officeSelect.addEventListener("change", () => selectOffice(officeSelect.value));
-  building.onclick = e => {
-    const room = e.target.closest("button");
-    if (room) selectOffice(room.value);
-  };
+  document.getElementById("btnBackToRoom").onclick = () => building.classList.add("hidden");
+  document.getElementById("btnOpenElevator").onclick = () => elevator.showModal();
+  elevator.onclick = e => { if (e.target === elevator) elevator.close(); };
+  rooms.onclick = e => { if (e.target.value) selectOffice(e.target.value); };
+  slider.oninput = () => rooms.scrollTop = slider.value * (rooms.scrollHeight - rooms.clientHeight) / 100;
+  rooms.onscroll = () => slider.value = 100 * rooms.scrollTop / (rooms.scrollHeight - rooms.clientHeight);
+
   document.getElementById("btnReindex").addEventListener("click", async () => {
     if (!currentOfficeId) return;
     await fetch(`/api/offices/${currentOfficeId}/index`, { method: "POST" });
@@ -1063,7 +1081,6 @@
     await loadCity(data.office.office_id);
   });
 
-  // --- Cozy Illustrated Office Canvas Renderer ---
   function drawRoundBox(x, y, w, h, r, fill, stroke, lw = 1.6) {
     ctx.beginPath();
     ctx.roundRect(x, y, w, h, r);
@@ -1071,11 +1088,9 @@
     if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw; ctx.stroke(); }
   }
 
-  // Draws a cute wooden folding table + glowing pastel laptop for 4th+ overflow sub-agents!
   function drawPopupLaptop(sp, t) {
     const lx = sp.tx;
     const ly = sp.ty - 32;
-    // Soft floor cushion under critter
     ctx.fillStyle = sp.accent;
     ctx.strokeStyle = "#8a6d52";
     ctx.lineWidth = 1.8;
@@ -1083,13 +1098,10 @@
     ctx.ellipse(sp.tx, sp.ty + 10, 30, 14, 0, 0, Math.PI * 2);
     ctx.fill(); ctx.stroke();
 
-    // Cute tiny wooden folding lap-desk
     drawRoundBox(lx - 34, ly - 6, 68, 26, 7, "#dfb888", "#6d4f33", 1.8);
-    // Laptop lid + glowing screen
     const glow = 0.65 + 0.25 * Math.sin(t * 6);
     drawRoundBox(lx - 18, ly - 24, 36, 22, 4, "#f4eee4", "#594433", 1.6);
     drawRoundBox(lx - 15, ly - 21, 30, 16, 2, `rgba(126, 224, 178, ${glow})`, null);
-    // Tiny keyboard base
     drawRoundBox(lx - 20, ly - 2, 40, 8, 2, "#e8dfd2", "#594433", 1.2);
   }
 
@@ -1099,7 +1111,6 @@
     if (bgReady) ctx.drawImage(bgImg, 0, 0, canvas.width, canvas.height);
     else { ctx.fillStyle = "#f4e8d6"; ctx.fillRect(0, 0, canvas.width, canvas.height); }
 
-    // Monitor glow on permanent desks when occupied
     for (const [zid, z] of Object.entries(ZONES)) {
       if (!z.screen) continue;
       const workingHere = Array.from(sprites.values()).some(
@@ -1112,23 +1123,14 @@
       }
     }
 
-    // Hover highlight
     if (hoveredZone) {
       const [x1, y1, x2, y2] = hoveredZone.hit;
       drawRoundBox(x1 * canvas.width, y1 * canvas.height, (x2 - x1) * canvas.width, (y2 - y1) * canvas.height, 16, "rgba(255, 248, 226, 0.16)", "rgba(230, 157, 62, 0.72)", 2.2);
     }
 
-    const x = canvas.width / 2;
-    const y = canvas.height - 80;
-    drawRoundBox(x - 42, y, 84, 80, 6, "#925b36", "#482c19", 5);
-    drawRoundBox(x + 24, y + 40, 10, 10, 5, "#ffd569");
-    ctx.fillStyle = "white";
-    ctx.font = "bold 20px sans-serif";
-    ctx.textAlign = "center";
-    ctx.fillText("EXIT", x, y + 30);
+
 
     const ordered = Array.from(sprites.values()).sort((a, b) => a.y - b.y);
-    // Draw pop-up folding laptops behind their assigned overflow critters!
     for (const sp of ordered) {
       if (sp.popupLaptop) drawPopupLaptop(sp, t);
     }
@@ -1270,7 +1272,7 @@
       sp.x += (sp.tx - sp.x) * 0.1;
       sp.y += (sp.ty - sp.y) * 0.1;
     }
-    if (building.hidden) drawScene(t);
+    if (building.classList.contains('hidden')) drawScene(t);
     requestAnimationFrame(loop);
   }
 

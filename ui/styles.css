@@ -90,7 +90,6 @@ body {
   padding: 5px 11px; border-radius: 999px; white-space: nowrap;
 }
 
-/* Main Studio Shell */
 .studio-shell {
   flex: 1;
   display: grid;
@@ -151,19 +150,56 @@ body {
   padding: 2px 7px; font-size: 10.5px; font-weight: 700; cursor: pointer;
 }
 .stop-mini-btn:hover { background: #f8c6ce; }
+#exitDoor {
+  position:absolute;
+  bottom:0;
+  left:46%;
+  width:8%;
+  height:15%;
+  background:linear-gradient(90deg,#ab633b,#dc9860);
+  color:white;
+  border:5px ridge #814325;
+  border-radius:45% 45% 0 0;
+  cursor:pointer;
+  transition:.2s;
+}
+#exitDoor:hover { transform:perspective(90px) rotateY(25deg); }
 #building {
-  position: absolute;
-  inset: 0;
-  overflow: auto;
-  background: #805d42;
-  padding: 14px;
+  position:absolute;
+  inset:0;
+  background:#f6dfbc;
+  padding:54px 36px 8px 10px;
+  z-index:5;
 }
-#building section {
-  background: #fff5df;
-  padding: 14px;
-  border-bottom: 10px solid #bf9466;
+#rooms {
+  height:100%;
+  overflow:auto;
+  display:grid;
+  grid-template-columns:repeat(2,1fr);
+  gap:10px;
+  align-content:start;
 }
-#building button { margin: 8px 6px 0 0; }
+#rooms button {
+  background:#ffeaca url(assets/office-bg.jpg) center top / 100% auto no-repeat;
+  padding:56% 4px 6px;
+  border:4px solid #a66c42;
+  border-radius:16px;
+  font-weight:bold;
+  cursor:pointer;
+}
+#rooms button:hover { border-color:#ed9934; }
+#floorSlider {
+  position:absolute;
+  right:6px;
+  top:54px;
+  height:80%;
+  writing-mode:vertical-lr;
+  accent-color:#ac6737;
+}
+#elevator {
+  background:#ffefd4;
+}
+#elevator button { display:block; width:100%; margin:6px auto; }
 
 .diag-log-list { display: flex; flex-direction: column; gap: 6px; max-height: 170px; overflow-y: auto; }
 .diag-row {
@@ -177,7 +213,6 @@ body {
   margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border);
 }
 
-/* Cozy PowerShell Studio Workbench */
 .term-body {
   flex: 1; display: grid; grid-template-columns: minmax(0, 1.75fr) minmax(300px, 0.9fr);
   min-height: 0; background: var(--paper);
@@ -254,7 +289,6 @@ body {
   pointer-events: none;
 }
 
-/* Boss Command Pill */
 .boss-pill {
   display: flex; align-items: center; gap: 6px; flex-wrap: nowrap;
   background: var(--paper); border: 1px solid var(--border);
@@ -296,7 +330,6 @@ body {
 }
 #promptInput::placeholder { color: #a1917f; }
 
-/* Right Side Pane */
 .side-pane {
   background: var(--paper); border: 1px solid var(--border);
   border-radius: 22px; box-shadow: var(--shadow);
@@ -322,7 +355,6 @@ body {
 }
 .panel.active { display: flex; }
 
-/* Cozy Illustrated Section Banners */
 .chat-banner, .cork-banner, .pip-banner {
   display: flex; align-items: center; gap: 10px;
   padding: 10px 12px; border-radius: 14px; border: 1px solid var(--border);
@@ -337,7 +369,6 @@ body {
 .chat-banner strong, .cork-banner strong, .pip-banner strong { display: block; font-size: 13px; }
 .chat-banner span, .cork-banner span, .pip-banner span { font-size: 11px; color: var(--muted); }
 
-/* Crew Roster Chips */
 .roster-bar { display: flex; flex-wrap: wrap; gap: 5px; }
 .crew-chip {
   display: inline-flex; align-items: center; gap: 5px;
@@ -349,7 +380,6 @@ body {
 .crew-chip .tag { font-size: 10px; color: var(--muted); font-weight: 500; }
 .crew-chip.awake { background: var(--sage-soft); border-color: #b7d7c2; }
 
-/* Human Groupchat Bubbles with Illustrated Critter Avatars & Antigravity-Style Markdown */
 .chat-feed {
   flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 11px; padding-right: 4px;
 }
@@ -389,7 +419,6 @@ body {
   box-shadow: 0 4px 14px rgba(82, 58, 34, 0.07);
 }
 
-/* Antigravity-Inspired Markdown Typography & Code Blocks */
 .md-body { display: flex; flex-direction: column; gap: 6px; }
 .md-p { margin: 0; }
 .md-h1, .md-h2, .md-h3 { font-weight: 800; color: var(--ink); letter-spacing: -0.01em; margin: 4px 0 1px; }
@@ -436,7 +465,6 @@ body {
   padding: 4px 10px; background: var(--sage-soft); border-radius: 999px; align-self: flex-start;
 }
 
-/* Sticky Note Corkboard Cards */
 .card-block {
   background: #faf5ed; border: 1px solid var(--border); border-radius: 14px;
   padding: 10px 12px; display: flex; flex-direction: column; gap: 8px;
@@ -491,7 +519,6 @@ body {
   padding: 4px 10px; border-radius: 999px; color: var(--muted);
 }
 
-/* Pip Routing Matrix & Provider Toggles */
 .rules-stack { display: flex; flex-direction: column; gap: 7px; }
 .rule-row {
   background: var(--paper); border: 1px solid var(--border); border-radius: 12px;
@@ -516,7 +543,6 @@ body {
 }
 .mode-pill.active { border-color: var(--warm); background: #fff8eb; color: var(--ink); }
 
-/* Shared Full-Screen Overlays (Visual KG + System Monitor) */
 .kg-overlay {
   position: fixed; inset: 0; background: rgba(45, 34, 24, 0.48);
   backdrop-filter: blur(6px); display: flex; align-items: center; justify-content: center;
@@ -574,7 +600,6 @@ body {
   white-space: pre-wrap; overflow-y: auto; line-height: 1.45;
 }
 
-/* Cozy Studio System Monitor Dashboard */
 .monitor-body {
   flex: 1; overflow-y: auto; padding: 16px 20px;
   background: radial-gradient(circle at top right, #fffbf4 0%, #f5ece0 100%);
@@ -630,7 +655,6 @@ body {
 .usage-stats { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; font-size: 11.5px; color: var(--muted); }
 .usage-stats strong { display: block; font-size: 14px; color: var(--ink); }
 
-/* Dialog Modal */
 .modal {
   background: var(--paper); color: var(--ink); border: 1px solid var(--border);
   border-radius: 20px; padding: 20px; width: 420px; max-width: 92vw;
@@ -647,7 +671,6 @@ body {
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
 .hidden { display: none !important; }
 
-/* Instagram-Style Direct Messages Group Chat Picker & Thread Header */
 .ig-view { display: flex; flex-direction: column; gap: 8px; flex: 1; min-height: 0; }
 .ig-top {
   display: flex; align-items: center; justify-content: space-between;
