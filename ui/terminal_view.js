@@ -1,5 +1,6 @@
 /* Cozy PowerShell Studio Workbench with Smart AI-Assisted Coding */
 window.CritterTerminalView = (() => {
+  const byId = id => document.getElementById(id);
   let activeOfficeId = null;
   let cmdHistory = [];
   let histIdx = -1;
@@ -11,8 +12,8 @@ window.CritterTerminalView = (() => {
   }
 
   function renderHistory(cwd, history) {
-    document.getElementById("shellCwdLabel").textContent = `PS ${cwd}>`;
-    const feed = document.getElementById("shellOutputFeed");
+    byId("shellCwdLabel").textContent = `PS ${cwd}>`;
+    const feed = byId("shellOutputFeed");
     if (!history || !history.length) {
       feed.innerHTML = `<div class="term-welcome">☕ Welcome to the Cozy PowerShell Workbench!<br><span>Run commands directly in <b>${escHtml(cwd)}</b>, or ask Mochi on the right to write &amp; fix PowerShell commands with Knowledge Graph awareness.</span></div>`;
       return;
@@ -60,8 +61,8 @@ window.CritterTerminalView = (() => {
   async function runCommand(cmdText) {
     if (!activeOfficeId || !cmdText.trim() || running) return;
     running = true;
-    const runBtn = document.getElementById("btnShellRun");
-    const stopBtn = document.getElementById("btnShellStop");
+    const runBtn = byId("btnShellRun");
+    const stopBtn = byId("btnShellStop");
     runBtn.disabled = true;
     runBtn.textContent = "Running...";
     stopBtn.classList.remove("hidden");
@@ -85,8 +86,8 @@ window.CritterTerminalView = (() => {
 
   async function requestAssist(intent, lastCmd = "", lastErr = "") {
     if (!activeOfficeId || !intent.trim()) return;
-    const card = document.getElementById("aiSuggestCard");
-    const btn = document.getElementById("btnAiShellAsk");
+    const card = byId("aiSuggestCard");
+    const btn = byId("btnAiShellAsk");
     btn.disabled = true;
     btn.textContent = "Thinking...";
     card.classList.remove("hidden");
@@ -120,16 +121,16 @@ window.CritterTerminalView = (() => {
           <button type="button" id="btnHandOffPip" class="btn btn-sage btn-xs">🦉 Ask Pip to Edit</button>
         </div>
       `;
-      document.getElementById("btnRunSuggested").addEventListener("click", () => {
-        runCommand(document.getElementById("aiSuggestedCmd").value);
+      byId("btnRunSuggested").addEventListener("click", () => {
+        runCommand(byId("aiSuggestedCmd").value);
       });
-      document.getElementById("btnCopySuggested").addEventListener("click", () => {
-        const inp = document.getElementById("shellCmdInput");
-        inp.value = document.getElementById("aiSuggestedCmd").value.trim();
+      byId("btnCopySuggested").addEventListener("click", () => {
+        const inp = byId("shellCmdInput");
+        inp.value = byId("aiSuggestedCmd").value.trim();
         inp.focus();
       });
-      document.getElementById("btnHandOffPip").addEventListener("click", async () => {
-        const taskPrompt = `${intent}. Context command: ${document.getElementById("aiSuggestedCmd").value.trim()}`;
+      byId("btnHandOffPip").addEventListener("click", async () => {
+        const taskPrompt = `${intent}. Context command: ${byId("aiSuggestedCmd").value.trim()}`;
         await fetch(`/api/offices/${activeOfficeId}/prompt`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -144,8 +145,8 @@ window.CritterTerminalView = (() => {
   }
 
   function init() {
-    const form = document.getElementById("shellForm");
-    const input = document.getElementById("shellCmdInput");
+    const form = byId("shellForm");
+    const input = byId("shellCmdInput");
     form.addEventListener("submit", (e) => {
       e.preventDefault();
       const cmd = input.value.trim();
@@ -166,12 +167,12 @@ window.CritterTerminalView = (() => {
       }
     });
 
-    document.getElementById("btnShellStop").addEventListener("click", async () => {
+    byId("btnShellStop").addEventListener("click", async () => {
       if (!activeOfficeId) return;
       await fetch(`/api/offices/${activeOfficeId}/shell/stop`, { method: "POST" });
     });
 
-    document.getElementById("btnShellClear").addEventListener("click", async () => {
+    byId("btnShellClear").addEventListener("click", async () => {
       if (!activeOfficeId) return;
       await fetch(`/api/offices/${activeOfficeId}/shell/clear`, { method: "POST" });
       await refresh();
@@ -181,9 +182,9 @@ window.CritterTerminalView = (() => {
       btn.addEventListener("click", () => runCommand(btn.dataset.quickCmd));
     });
 
-    document.getElementById("aiShellForm").addEventListener("submit", (e) => {
+    byId("aiShellForm").addEventListener("submit", (e) => {
       e.preventDefault();
-      const inp = document.getElementById("aiShellInput");
+      const inp = byId("aiShellInput");
       const intent = inp.value.trim();
       if (!intent) return;
       requestAssist(intent);
@@ -192,13 +193,13 @@ window.CritterTerminalView = (() => {
 
   function open(officeId) {
     activeOfficeId = officeId;
-    document.getElementById("terminalOverlay").classList.remove("hidden");
+    byId("terminalOverlay").classList.remove("hidden");
     refresh();
-    setTimeout(() => document.getElementById("shellCmdInput").focus(), 60);
+    setTimeout(() => byId("shellCmdInput").focus(), 60);
   }
 
   function close() {
-    document.getElementById("terminalOverlay").classList.add("hidden");
+    byId("terminalOverlay").classList.add("hidden");
   }
 
   return { init, open, close, refresh };

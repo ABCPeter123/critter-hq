@@ -1,22 +1,23 @@
 (() => {
-  const canvas = document.getElementById("officeCanvas");
+  const byId = id => document.getElementById(id);
+  const canvas = byId("officeCanvas");
   const ctx = canvas.getContext("2d");
-  const hoverPill = document.getElementById("hoverPill");
-  const officeSelect = document.getElementById("officeSelect");
-  const officeSubtitle = document.getElementById("officeSubtitle");
-  const kgStatsPill = document.getElementById("kgStatsPill");
-  const orchBadge = document.getElementById("orchBadge");
-  const awakeCount = document.getElementById("awakeCount");
-  const crewStrip = document.getElementById("crewStrip");
-  const chatFeed = document.getElementById("chatFeed");
-  const typingRow = document.getElementById("typingRow");
-  const taskList = document.getElementById("taskList");
-  const milestoneList = document.getElementById("milestoneList");
-  const leaseList = document.getElementById("leaseList");
-  const providerRulesBox = document.getElementById("providerRulesBox");
-  const taskRoutingBox = document.getElementById("taskRoutingBox");
-  const kgOverlay = document.getElementById("kgOverlay");
-  const kgPacketBox = document.getElementById("kgPacketBox");
+  const hoverPill = byId("hoverPill");
+  const officeSelect = byId("officeSelect");
+  const officeSubtitle = byId("officeSubtitle");
+  const kgStatsPill = byId("kgStatsPill");
+  const orchBadge = byId("orchBadge");
+  const awakeCount = byId("awakeCount");
+  const crewStrip = byId("crewStrip");
+  const chatFeed = byId("chatFeed");
+  const typingRow = byId("typingRow");
+  const taskList = byId("taskList");
+  const milestoneList = byId("milestoneList");
+  const leaseList = byId("leaseList");
+  const providerRulesBox = byId("providerRulesBox");
+  const taskRoutingBox = byId("taskRoutingBox");
+  const kgOverlay = byId("kgOverlay");
+  const kgPacketBox = byId("kgPacketBox");
 
   const bgImg = new Image();
   let bgReady = false;
@@ -34,26 +35,26 @@
   let modelCatalog = null;
   let sse = null;
   let hoveredZone = null;
-  const building = document.getElementById("building");
+  const building = byId("building");
   const expandedNotes = new Set();
 
-  document.getElementById("exitDoor").onclick = openFloorView;
-  const rooms = document.getElementById("rooms");
-  const slider = document.getElementById("floorSlider");
-  const elevator = document.getElementById("elevator");
+  const rooms = byId("rooms");
+  const elevator = byId("elevator");
   const floors = new Map();
+  const MAX_OFFICES_PER_FLOOR = 4;
+  let doorHoverProgress = 0;
 
 
-  const chatInboxView = document.getElementById("chatInboxView");
-  const chatThreadView = document.getElementById("chatThreadView");
-  const igOfficeHandle = document.getElementById("igOfficeHandle");
-  const igThreadSearch = document.getElementById("igThreadSearch");
-  const igNotesStrip = document.getElementById("igNotesStrip");
-  const igThreadCount = document.getElementById("igThreadCount");
-  const igThreadList = document.getElementById("igThreadList");
-  const activeThreadAvatar = document.getElementById("activeThreadAvatar");
-  const activeThreadTitle = document.getElementById("activeThreadTitle");
-  const activeThreadSub = document.getElementById("activeThreadSub");
+  const chatInboxView = byId("chatInboxView");
+  const chatThreadView = byId("chatThreadView");
+  const igOfficeHandle = byId("igOfficeHandle");
+  const igThreadSearch = byId("igThreadSearch");
+  const igNotesStrip = byId("igNotesStrip");
+  const igThreadCount = byId("igThreadCount");
+  const igThreadList = byId("igThreadList");
+  const activeThreadAvatar = byId("activeThreadAvatar");
+  const activeThreadTitle = byId("activeThreadTitle");
+  const activeThreadSub = byId("activeThreadSub");
 
   function scrollChatToBottom() {
     if (!chatFeed) return;
@@ -181,7 +182,7 @@
     desk_gemini: { nx: 0.80, ny: 0.60, hit: [0.70, 0.40, 0.89, 0.66], label: "🐰 Coding Desk 3 (Gemini / Workers)", action: () => setActiveTab("chat"), screen: [0.761, 0.417, 0.064, 0.064] },
     lounge:      { nx: 0.23, ny: 0.78, hit: [0.10, 0.69, 0.36, 0.92], label: "💬 Groupchat Lounge — Click for Lounge Chat", action: () => setActiveTab("chat") },
     nap_zone:    { nx: 0.76, ny: 0.78, hit: [0.66, 0.70, 0.93, 0.92], label: "🌙 Cozy Nap Cushions (Sleeping Crew)", action: () => setActiveTab("chat") },
-    door: { nx: 0.5, ny: 0.93, hit: [0.435, 0.835, 0.565, 1.0], label: "🚪 Exit Door — Step out to Floor Hallway", action: () => openFloorView() },
+    door: { nx: 0.5, ny: 0.93, hit: [0.435, 0.85, 0.565, 1.0], label: "🚪 Exit Door — Step out to Floor Hallway", action: () => openFloorView() },
   };
 
   const OVERFLOW_LAPTOP_SPOTS = [
@@ -218,23 +219,23 @@
     kgOverlay.classList.remove("hidden");
     window.CritterKGView.loadGraph(currentOfficeId);
   }
-  document.getElementById("btnVisualKG").addEventListener("click", openVisualKG);
-  document.getElementById("btnCloseKG").addEventListener("click", () => kgOverlay.classList.add("hidden"));
+  byId("btnVisualKG").addEventListener("click", openVisualKG);
+  byId("btnCloseKG").addEventListener("click", () => kgOverlay.classList.add("hidden"));
   kgOverlay.addEventListener("click", (e) => { if (e.target === kgOverlay) kgOverlay.classList.add("hidden"); });
 
-  document.getElementById("btnMonitor").addEventListener("click", () => {
+  byId("btnMonitor").addEventListener("click", () => {
     if (currentOfficeId) window.CritterMonitorView.open(currentOfficeId);
   });
-  document.getElementById("btnCloseMonitor").addEventListener("click", () => window.CritterMonitorView.close());
-  document.getElementById("monitorOverlay").addEventListener("click", (e) => {
+  byId("btnCloseMonitor").addEventListener("click", () => window.CritterMonitorView.close());
+  byId("monitorOverlay").addEventListener("click", (e) => {
     if (e.target.id === "monitorOverlay") window.CritterMonitorView.close();
   });
 
-  document.getElementById("btnTerminal").addEventListener("click", () => {
+  byId("btnTerminal").addEventListener("click", () => {
     if (currentOfficeId) window.CritterTerminalView.open(currentOfficeId);
   });
-  document.getElementById("btnCloseTerminal").addEventListener("click", () => window.CritterTerminalView.close());
-  document.getElementById("terminalOverlay").addEventListener("click", (e) => {
+  byId("btnCloseTerminal").addEventListener("click", () => window.CritterTerminalView.close());
+  byId("terminalOverlay").addEventListener("click", (e) => {
     if (e.target.id === "terminalOverlay") window.CritterTerminalView.close();
   });
 
@@ -250,10 +251,11 @@
       if (nx >= x1 && nx <= x2 && ny >= y1 && ny <= y2) { found = { id, ...z }; break; }
     }
     hoveredZone = found;
+    canvas.style.cursor = found ? "pointer" : "default";
     if (found) { hoverPill.textContent = found.label; hoverPill.classList.remove("hidden"); }
     else hoverPill.classList.add("hidden");
   });
-  canvas.addEventListener("mouseleave", () => { hoveredZone = null; hoverPill.classList.add("hidden"); });
+  canvas.addEventListener("mouseleave", () => { hoveredZone = null; canvas.style.cursor = "default"; hoverPill.classList.add("hidden"); });
   canvas.addEventListener("click", () => { if (hoveredZone && hoveredZone.action) hoveredZone.action(); });
 
   function escHtml(s) {
@@ -271,15 +273,20 @@
     else if (lower.includes("pebble") || lower.includes("sprout")) { color = "#8bd3a8"; accent = "#ebf9f0"; ears = "frog"; }
     else if (lower.includes("yuzu") || lower.includes("boba")) { color = "#ee9b7a"; accent = "#fff1ea"; ears = "round"; }
 
-    const earSvg = ears === "bunny"
-      ? `<ellipse cx="11" cy="6" rx="2.5" ry="6" fill="${color}" stroke="#4d392b" stroke-width="1.2"/><ellipse cx="21" cy="6" rx="2.5" ry="6" fill="${color}" stroke="#4d392b" stroke-width="1.2"/>`
-      : ears === "pointy"
-      ? `<polygon points="7,12 9,3 14,10" fill="${color}" stroke="#4d392b" stroke-width="1.2"/><polygon points="25,12 23,3 18,10" fill="${color}" stroke="#4d392b" stroke-width="1.2"/>`
-      : ears === "crown"
-      ? `<polygon points="10,9 12,4 16,7 20,4 22,9" fill="#f7d060" stroke="#7a5418" stroke-width="1"/>`
-      : `<circle cx="9" cy="9" r="3.8" fill="${color}" stroke="#4d392b" stroke-width="1.2"/><circle cx="23" cy="9" r="3.8" fill="${color}" stroke="#4d392b" stroke-width="1.2"/>`;
-
-    return `<svg width="32" height="32" viewBox="0 0 32 32">${earSvg}<circle cx="16" cy="18" r="10" fill="${color}" stroke="#4d392b" stroke-width="1.3"/><ellipse cx="16" cy="21" rx="5.5" ry="4" fill="${accent}"/><circle cx="12.5" cy="16" r="1.5" fill="#3c2f24"/><circle cx="19.5" cy="16" r="1.5" fill="#3c2f24"/><circle cx="10" cy="18.5" r="1.6" fill="rgba(235,118,140,0.45)"/><circle cx="22" cy="18.5" r="1.6" fill="rgba(235,118,140,0.45)"/></svg>`;
+    const pair = shape => shape + `<g transform="translate(32) scale(-1 1)">${shape}</g>`;
+    const ear = {
+      bunny: '<ellipse cx="11" cy="6" rx="2.5" ry="6"/>',
+      pointy: '<polygon points="7,12 9,3 14,10"/>',
+      crown: '<polygon points="10,9 12,4 16,7 20,4 22,9" fill="#f7d060"/>',
+    };
+    return `<svg width="32" height="32" viewBox="0 0 32 32">
+      <g fill="${color}" stroke="#4d392b" stroke-width="1.2">
+        ${ears === "crown" ? ear.crown : pair(ear[ears] || '<circle cx="9" cy="9" r="3.8"/>')}
+        <circle cx="16" cy="18" r="10"/>
+      </g>
+      <ellipse cx="16" cy="21" rx="5.5" ry="4" fill="${accent}"/>
+      ${pair('<circle cx="12.5" cy="16" r="1.5" fill="#3c2f24"/><circle cx="10" cy="18.5" r="1.6" fill="#eb768c" opacity=".45"/>')}
+    </svg>`;
   }
 
   function syncSprites(presenceList) {
@@ -443,7 +450,7 @@
         </div>`;
     }).join("");
 
-    const adaptEl = document.getElementById("pipAdaptiveToggle");
+    const adaptEl = byId("pipAdaptiveToggle");
     if (adaptEl) {
       adaptEl.addEventListener("change", () => saveSettingsPatch({ tuning: { adaptive_effort: adaptEl.checked } }));
     }
@@ -505,9 +512,9 @@
     catch { return ""; }
   }
 
-  const liveRunChip = document.getElementById("liveRunChip");
-  const liveRunText = document.getElementById("liveRunText");
-  const btnStopRun = document.getElementById("btnStopRun");
+  const liveRunChip = byId("liveRunChip");
+  const liveRunText = byId("liveRunText");
+  const btnStopRun = byId("btnStopRun");
   let activeDispatches = [];
 
   btnStopRun.addEventListener("click", async () => {
@@ -580,7 +587,7 @@
     activeThreadSub.textContent = activeThread.topic && activeThread.message_count > 0
       ? `${activeThread.topic} · ${ctxNote}`
       : ctxNote;
-    const pInp = document.getElementById("promptInput");
+    const pInp = byId("promptInput");
     if (pInp) pInp.placeholder = `Message #${activeThread.title || "General Lounge"}...`;
 
     igNotesStrip.innerHTML = (data.presence || []).slice(0, 6).map((p) => {
@@ -694,31 +701,33 @@
   }
 
   function showFloor(key) {
-    const offices = floors.get(key);
-    const number = [...floors.keys()].indexOf(key) + 1;
-    document.getElementById("floorBadge").textContent = 'Floor ' + number + ' ? ' + key;
+    const { district, offices } = floors.get(key);
+    const keys = [...floors.keys()];
+    byId("floorBadge").textContent = `Floor ${key + 1} · ${district} (${offices.length}/${MAX_OFFICES_PER_FLOOR})`;
+    const actors = ["Pip","Mochi","Bolt","Nova","Sage"].map((name,i) =>
+      `<span style="--delay:-${i*2}s">${avatarSvg(name)}</span>`
+    ).join("");
     rooms.innerHTML = offices.map(o =>
-      `<button value="${escHtml(o.office_id)}">?? ${escHtml(o.name)}</button>`
+      `<button data-office-id="${escHtml(o.office_id)}">
+        <div class="room-stage">${actors}</div>
+        <div class="room-label">${escHtml(o.name)} · ${o.kg_symbols || 0} sym</div>
+      </button>`
     ).join("");
+    for (let i = offices.length; i < MAX_OFFICES_PER_FLOOR; i++) {
+      rooms.insertAdjacentHTML("beforeend", `<button data-add-slot="${escHtml(district)}">+ Open Office</button>`);
+    }
     building.classList.remove("hidden");
-    rooms.scrollTop = slider.value = 0;
-    slider.disabled = rooms.scrollHeight <= rooms.clientHeight;
-    elevator.innerHTML = [...floors.keys()].map((name, i) =>
-      `<button class="btn btn-cream" ${name === key ? "disabled" : ""}>${i+1} ? ${escHtml(name)}</button>`
+    elevator.innerHTML = keys.map(k =>
+      `<button class="btn btn-cream" value="${k}" ${k === key ? "disabled" : ""}>Floor ${k+1} · ${escHtml(floors.get(k).district)}</button>`
     ).join("");
-    Array.from(elevator.children).forEach((button, i) => {
-      button.onclick = () => {
-        elevator.close();
-        showFloor([...floors.keys()][i]);
-        rooms.animate([{transform:"translateY(40%)", opacity:0}, {transform:"none", opacity:1}], 450);
-      };
-    });
   }
 
   function openFloorView() {
-    for (const [key, offices] of floors) {
-      if (offices.some(o => o.office_id === currentOfficeId)) return showFloor(key);
+    for (const [key, floor] of floors) {
+      if (floor.offices.some((o) => o.office_id === currentOfficeId)) return showFloor(key);
     }
+    const firstKey = floors.keys().next().value;
+    if (firstKey !== undefined) showFloor(firstKey);
   }
 
   async function loadCity(selectId) {
@@ -727,10 +736,16 @@
     modelCatalog = data.model_catalog;
     const offices = data.offices || [];
     floors.clear();
+    const pages = new Map();
     for (const o of offices) {
-      const key = o.district || "engineering";
-      if (!floors.has(key)) floors.set(key, []);
-      floors.get(key).push(o);
+      const dist = o.district || "engineering";
+      let floor = pages.get(dist);
+      if (!floor || floor.offices.length === MAX_OFFICES_PER_FLOOR) {
+        floor = { district: dist, offices: [] };
+        pages.set(dist, floor);
+        floors.set(floors.size, floor);
+      }
+      floor.offices.push(o);
     }
     officeSelect.innerHTML = offices.map(o =>
       `<option value="${o.office_id}">${escHtml(o.name)} (${o.kg_symbols} sym)</option>`
@@ -783,7 +798,7 @@
 
   async function selectOffice(officeId) {
     currentOfficeId = officeId;
-    building.classList.add('hidden');
+    showOffice();
     officeSelect.value = officeId;
     currentThreadId = "general";
     sprites.clear();
@@ -836,7 +851,7 @@
     });
   });
 
-  document.getElementById("btnClearChat").addEventListener("click", async () => {
+  byId("btnClearChat").addEventListener("click", async () => {
     if (!currentOfficeId) return;
     await fetch(`/api/offices/${currentOfficeId}/clear-chat`, {
       method: "POST",
@@ -845,8 +860,8 @@
     });
   });
 
-  document.getElementById("btnBackInbox").addEventListener("click", () => setChatView("inbox"));
-  document.getElementById("activeThreadHeaderClick").addEventListener("click", () => setChatView("inbox"));
+  byId("btnBackInbox").addEventListener("click", () => setChatView("inbox"));
+  byId("activeThreadHeaderClick").addEventListener("click", () => setChatView("inbox"));
   igThreadSearch.addEventListener("input", () => {
     threadSearchQuery = igThreadSearch.value || "";
     renderInstagramThreadList();
@@ -869,26 +884,26 @@
     await refreshOfficeState(currentOfficeId);
   });
 
-  const newThreadDlg = document.getElementById("newThreadDialog");
+  const newThreadDlg = byId("newThreadDialog");
   const openNewThreadDlg = () => {
-    document.getElementById("newThreadTitle").value = "";
-    document.getElementById("newThreadTopic").value = "";
+    byId("newThreadTitle").value = "";
+    byId("newThreadTopic").value = "";
     newThreadDlg.showModal();
   };
-  document.getElementById("btnNewThread").addEventListener("click", openNewThreadDlg);
-  document.getElementById("btnQuickNewThread").addEventListener("click", openNewThreadDlg);
-  document.getElementById("btnCancelThread").addEventListener("click", () => newThreadDlg.close());
-  document.getElementById("igEmojiPicker").addEventListener("click", (e) => {
+  byId("btnNewThread").addEventListener("click", openNewThreadDlg);
+  byId("btnQuickNewThread").addEventListener("click", openNewThreadDlg);
+  byId("btnCancelThread").addEventListener("click", () => newThreadDlg.close());
+  byId("igEmojiPicker").addEventListener("click", (e) => {
     const btn = e.target.closest(".ig-emoji-opt");
     if (!btn) return;
     selectedNewEmoji = btn.dataset.emoji || "💬";
     document.querySelectorAll(".ig-emoji-opt").forEach((b) => b.classList.toggle("active", b === btn));
   });
-  document.getElementById("newThreadForm").addEventListener("submit", async (e) => {
+  byId("newThreadForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!currentOfficeId) return;
-    const title = document.getElementById("newThreadTitle").value.trim();
-    const topic = document.getElementById("newThreadTopic").value.trim();
+    const title = byId("newThreadTitle").value.trim();
+    const topic = byId("newThreadTopic").value.trim();
     if (!title) return;
     const res = await fetch(`/api/offices/${currentOfficeId}/threads`, {
       method: "POST",
@@ -904,23 +919,30 @@
   });
 
   officeSelect.addEventListener("change", () => selectOffice(officeSelect.value));
-  document.getElementById("btnBackToRoom").onclick = () => building.classList.add("hidden");
-  document.getElementById("btnOpenElevator").onclick = () => elevator.showModal();
-  elevator.onclick = e => { if (e.target === elevator) elevator.close(); };
-  rooms.onclick = e => { if (e.target.value) selectOffice(e.target.value); };
-  slider.oninput = () => rooms.scrollTop = slider.value * (rooms.scrollHeight - rooms.clientHeight) / 100;
-  rooms.onscroll = () => slider.value = 100 * rooms.scrollTop / (rooms.scrollHeight - rooms.clientHeight);
+  byId("btnBackToRoom").onclick = showOffice;
+  byId("btnOpenElevator").onclick = () => elevator.showModal();
+  elevator.onclick = e => { if (e.target === elevator || e.target.matches("button")) elevator.close();
+    if (e.target.matches("button")) showFloor(Number(e.target.value)); };
+  rooms.onclick = (e) => {
+    const card = e.target.closest("button[data-office-id]");
+    if (card) { selectOffice(card.dataset.officeId); return; }
+    const emptySlot = e.target.closest("button[data-add-slot]");
+    if (emptySlot) {
+      byId("newOfficeDistrict").value = emptySlot.dataset.addSlot || "engineering";
+      dlg.showModal();
+    }
+  };
 
-  document.getElementById("btnReindex").addEventListener("click", async () => {
+  byId("btnReindex").addEventListener("click", async () => {
     if (!currentOfficeId) return;
     await fetch(`/api/offices/${currentOfficeId}/index`, { method: "POST" });
     await selectOffice(currentOfficeId);
   });
-  document.getElementById("btnDemo").addEventListener("click", async () => {
+  byId("btnDemo").addEventListener("click", async () => {
     if (!currentOfficeId) return;
     await fetch(`/api/offices/${currentOfficeId}/demo`, { method: "POST" });
   });
-  document.getElementById("btnPowerOff").addEventListener("click", async () => {
+  byId("btnPowerOff").addEventListener("click", async () => {
     if (!confirm("Stop all CritterHQ tasks, close the local Qwen model, and shut down CritterHQ?")) return;
     try {
       await fetch("/api/system/shutdown", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ stop_qwen: true }) });
@@ -942,11 +964,11 @@
   });
 
   let pendingImage = null;
-  const imageUploadInput = document.getElementById("imageUploadInput");
-  const btnAttachImage = document.getElementById("btnAttachImage");
-  const imagePreviewChip = document.getElementById("imagePreviewChip");
-  const bossForm = document.getElementById("bossForm");
-  const promptInputEl = document.getElementById("promptInput");
+  const imageUploadInput = byId("imageUploadInput");
+  const btnAttachImage = byId("btnAttachImage");
+  const imagePreviewChip = byId("imagePreviewChip");
+  const bossForm = byId("bossForm");
+  const promptInputEl = byId("promptInput");
 
   function clearPendingImage() {
     pendingImage = null;
@@ -970,7 +992,7 @@
       pendingImage = { name: file.name || "image.png", dataUrl };
       imagePreviewChip.innerHTML = `<img src="${escHtml(dataUrl)}" alt="preview" /><span>${escHtml(pendingImage.name)}</span><button type="button" id="btnRemoveImage" title="Remove image">✕</button>`;
       imagePreviewChip.classList.remove("hidden");
-      document.getElementById("btnRemoveImage")?.addEventListener("click", clearPendingImage);
+      byId("btnRemoveImage")?.addEventListener("click", clearPendingImage);
     };
     reader.readAsDataURL(file);
   }
@@ -1024,7 +1046,7 @@
       body: JSON.stringify({
         objective,
         strategy: "auto",
-        mode: document.getElementById("modeSelect").value,
+        mode: byId("modeSelect").value,
         thread_id: currentThreadId,
         model: null,
         effort: null,
@@ -1034,10 +1056,10 @@
     if (!out.ok) alert(out.error || "Pip blocked this dispatch — check Crew Rules or Effort Guardrails.");
   });
 
-  document.getElementById("kgSearchForm").addEventListener("submit", async (e) => {
+  byId("kgSearchForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!currentOfficeId) return;
-    const q = document.getElementById("kgSearchInput").value.trim();
+    const q = byId("kgSearchInput").value.trim();
     if (!q) return;
     const res = await fetch(`/api/offices/${currentOfficeId}/kg/search?q=${encodeURIComponent(q)}`);
     const data = await res.json();
@@ -1045,10 +1067,10 @@
     window.CritterKGView.highlightFiles(data.context_packet.matched_files);
   });
 
-  document.getElementById("milestoneForm").addEventListener("submit", async (e) => {
+  byId("milestoneForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!currentOfficeId) return;
-    const input = document.getElementById("milestoneInput");
+    const input = byId("milestoneInput");
     const title = input.value.trim();
     if (!title) return;
     input.value = "";
@@ -1059,17 +1081,17 @@
     });
   });
 
-  const dlg = document.getElementById("addOfficeDialog");
-  document.getElementById("btnAddOffice").addEventListener("click", () => {
-    document.getElementById("newOfficeDistrict").value = "engineering";
+  const dlg = byId("addOfficeDialog");
+  byId("btnAddOffice").addEventListener("click", () => {
+    byId("newOfficeDistrict").value = "engineering";
     dlg.showModal();
   });
-  document.getElementById("btnCancelOffice").addEventListener("click", () => dlg.close());
-  document.getElementById("addOfficeForm").addEventListener("submit", async (e) => {
+  byId("btnCancelOffice").addEventListener("click", () => dlg.close());
+  byId("addOfficeForm").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const name = document.getElementById("newOfficeName").value.trim();
-    const workspace_path = document.getElementById("newOfficePath").value.trim();
-    const district = document.getElementById("newOfficeDistrict").value.trim() || "engineering";
+    const name = byId("newOfficeName").value.trim();
+    const workspace_path = byId("newOfficePath").value.trim();
+    const district = byId("newOfficeDistrict").value.trim() || "engineering";
     const res = await fetch("/api/offices", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1106,6 +1128,18 @@
   }
 
 
+  function drawDoor() {
+    const x = canvas.width / 2;
+    const y = canvas.height;
+    const width = 104 - 80 * doorHoverProgress;
+    drawRoundBox(x-74, y-34, 148, 30, 9, "#e6c391", "#8c613b");
+    drawRoundBox(x-63, y-104, 126, 115, 18, "#edc28a", "#80532f", 4);
+    drawRoundBox(x-52, y-94, 104, 104, 10, "#fff2c4", "#80532f");
+    drawRoundBox(x-52, y-94, width, 104, 9, "#bc7646", "#78452b", 3);
+    drawRoundBox(x-46, y-85, width-12, 56, 6, "#d8955b", "#985832");
+    drawRoundBox(x+width-68, y-48, 10, 10, 5, "#ffda72", "#80532f");
+  }
+
   function drawScene(t) {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     if (bgReady) ctx.drawImage(bgImg, 0, 0, canvas.width, canvas.height);
@@ -1123,7 +1157,9 @@
       }
     }
 
-    if (hoveredZone) {
+    drawDoor();
+
+    if (hoveredZone && hoveredZone.id !== "door") {
       const [x1, y1, x2, y2] = hoveredZone.hit;
       drawRoundBox(x1 * canvas.width, y1 * canvas.height, (x2 - x1) * canvas.width, (y2 - y1) * canvas.height, 16, "rgba(255, 248, 226, 0.16)", "rgba(230, 157, 62, 0.72)", 2.2);
     }
@@ -1136,6 +1172,17 @@
     }
     for (const sp of ordered) drawCritter(sp, t);
     for (const sp of ordered) drawBubble(sp, t);
+  }
+
+  function oval(x, y, rx, ry, outline) {
+    ctx.beginPath();
+    ctx.ellipse(x, y, rx, ry, 0, 0, Math.PI * 2);
+    ctx.fill();
+    if (outline) ctx.stroke();
+  }
+
+  function circle(x, y, radius, outline) {
+    oval(x, y, radius, radius, outline);
   }
 
   function drawCritter(sp, t) {
@@ -1173,25 +1220,25 @@
         ctx.beginPath(); ctx.moveTo(cx + dir * 18, cy - 10); ctx.lineTo(cx + dir * 13, cy - R - 11); ctx.lineTo(cx + dir * 3, cy - 17); ctx.closePath(); ctx.fill(); ctx.stroke();
       });
     } else if (sp.species === "frog") {
-      [-11, 11].forEach((dx) => { ctx.beginPath(); ctx.arc(cx + dx, cy - R + 5, 9, 0, Math.PI * 2); ctx.fill(); ctx.stroke(); });
+      [-11, 11].forEach((dx) => { circle(cx + dx, cy - R + 5, 9, true); });
     } else if (sp.species === "owl") {
       [-1, 1].forEach((dir) => {
         ctx.beginPath(); ctx.moveTo(cx + dir * 16, cy - 14); ctx.lineTo(cx + dir * 22, cy - R - 6); ctx.lineTo(cx + dir * 6, cy - 19); ctx.closePath(); ctx.fill(); ctx.stroke();
       });
     } else {
-      [-16, 16].forEach((dx) => { ctx.beginPath(); ctx.arc(cx + dx, cy - 17, 8, 0, Math.PI * 2); ctx.fill(); ctx.stroke(); });
+      [-16, 16].forEach((dx) => { circle(cx + dx, cy - 17, 8, true); });
     }
 
     ctx.fillStyle = sp.color;
-    ctx.beginPath(); ctx.ellipse(cx, cy, R, R * 0.92, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    oval(cx, cy, R, R * 0.92, true);
 
     ctx.fillStyle = sp.accent;
-    ctx.beginPath(); ctx.ellipse(cx, cy + 7, R * 0.56, R * 0.44, 0, 0, Math.PI * 2); ctx.fill();
+    oval(cx, cy + 7, R * 0.56, R * 0.44);
 
     const pawLift = (sp.state === "coding" || sp.state === "reviewing") ? Math.sin(t * 18) * 3 : 0;
     ctx.fillStyle = sp.accent;
-    ctx.beginPath(); ctx.arc(cx - 12, cy + 12 + pawLift, 5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-    ctx.beginPath(); ctx.arc(cx + 12, cy + 12 - pawLift, 5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    circle(cx - 12, cy + 12 + pawLift, 5, true);
+    circle(cx + 12, cy + 12 - pawLift, 5, true);
 
     ctx.strokeStyle = "#3c2f24"; ctx.fillStyle = "#3c2f24"; ctx.lineWidth = 2.1;
     const blink = !sleeping && Math.sin(t * 0.9 + cx) > 0.985;
@@ -1199,22 +1246,22 @@
       [-8, 8].forEach((dx) => { ctx.beginPath(); ctx.arc(cx + dx, cy - 4, 4, 0.1 * Math.PI, 0.9 * Math.PI); ctx.stroke(); });
     } else {
       [-8, 8].forEach((dx) => {
-        ctx.beginPath(); ctx.arc(cx + dx, cy - 4, 3.4, 0, Math.PI * 2); ctx.fill();
-        ctx.fillStyle = "#ffffff"; ctx.beginPath(); ctx.arc(cx + dx - 1.1, cy - 5.2, 1.2, 0, Math.PI * 2); ctx.fill();
+        circle(cx + dx, cy - 4, 3.4);
+        ctx.fillStyle = "#ffffff"; circle(cx + dx - 1.1, cy - 5.2, 1.2);
         ctx.fillStyle = "#3c2f24";
       });
     }
 
     ctx.fillStyle = "rgba(235, 118, 140, 0.42)";
-    ctx.beginPath(); ctx.ellipse(cx - 14, cy + 1, 4.2, 2.6, 0, 0, Math.PI * 2); ctx.fill();
-    ctx.beginPath(); ctx.ellipse(cx + 14, cy + 1, 4.2, 2.6, 0, 0, Math.PI * 2); ctx.fill();
+    oval(cx - 14, cy + 1, 4.2, 2.6);
+    oval(cx + 14, cy + 1, 4.2, 2.6);
 
     if (sp.species === "owl" || sp.species === "penguin") {
       ctx.fillStyle = "#e69d3e";
       ctx.beginPath(); ctx.moveTo(cx - 3.5, cy - 1); ctx.lineTo(cx + 3.5, cy - 1); ctx.lineTo(cx, cy + 4); ctx.closePath(); ctx.fill();
     } else {
       ctx.fillStyle = "#5c4333";
-      ctx.beginPath(); ctx.ellipse(cx, cy, 2.4, 1.8, 0, 0, Math.PI * 2); ctx.fill();
+      oval(cx, cy, 2.4, 1.8);
     }
 
     if (sp.accessory === "glasses") {
@@ -1227,7 +1274,7 @@
       ctx.beginPath(); ctx.ellipse(cx + 4, cy - R - 2, 7, 3.5, -0.5, 0, Math.PI * 2); ctx.fill();
     } else if (sp.accessory === "star") {
       ctx.fillStyle = "#f4c44e";
-      ctx.beginPath(); ctx.arc(cx + 13, cy - 16, 4.5, 0, Math.PI * 2); ctx.fill();
+      circle(cx + 13, cy - 16, 4.5);
     }
 
     if (sleeping) {
@@ -1266,19 +1313,31 @@
     ctx.fillText(baseText, bx + tw / 2, by + 18);
   }
 
+  let frame = requestAnimationFrame(loop);
+
+  function showOffice() {
+    building.classList.add("hidden");
+    if (frame === null) frame = requestAnimationFrame(loop);
+  }
+
   function loop(ms) {
+    if (!building.classList.contains("hidden")) {
+      frame = null;
+      return;
+    }
     const t = ms / 1000;
+    const targetDoor = hoveredZone?.id === "door" ? 1 : 0;
+    doorHoverProgress += (targetDoor - doorHoverProgress) * 0.18;
     for (const sp of sprites.values()) {
       sp.x += (sp.tx - sp.x) * 0.1;
       sp.y += (sp.ty - sp.y) * 0.1;
     }
-    if (building.classList.contains('hidden')) drawScene(t);
-    requestAnimationFrame(loop);
+    drawScene(t);
+    frame = requestAnimationFrame(loop);
   }
 
   window.CritterKGView.init();
   window.CritterMonitorView.init();
   window.CritterTerminalView.init();
-  requestAnimationFrame(loop);
   loadCity();
 })();

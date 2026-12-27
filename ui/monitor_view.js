@@ -1,5 +1,6 @@
 /* Studio Gauge — Cozy Artistic System Monitor & Dev Tuning Panel */
 window.CritterMonitorView = (() => {
+  const byId = id => document.getElementById(id);
   let activeOfficeId = null;
   let pollTimer = null;
   let saveTimer = null;
@@ -29,7 +30,7 @@ window.CritterMonitorView = (() => {
     const cpuTemp = cpu.temp_c != null ? `${cpu.temp_c}°C` : "Temp: N/A (OS sensor)";
     const gpuTemp = gpu.temp_c != null ? `${gpu.temp_c}°C` : "Temp N/A";
 
-    document.getElementById("gaugeRow").innerHTML = `
+    byId("gaugeRow").innerHTML = `
       <div class="gauge-card">
         ${gaugeSvg(cpu.percent, "#e69d3e", `${Math.round(cpu.percent || 0)}%`)}
         <h4>⚡ CPU Load</h4>
@@ -53,10 +54,10 @@ window.CritterMonitorView = (() => {
     `;
 
     // Local Qwen Context Bar
-    const pill = document.getElementById("qwenStatePill");
-    const bar = document.getElementById("qwenCtxBar");
-    const meta = document.getElementById("qwenCtxMeta");
-    const modelMeta = document.getElementById("qwenModelMeta");
+    const pill = byId("qwenStatePill");
+    const bar = byId("qwenCtxBar");
+    const meta = byId("qwenCtxMeta");
+    const modelMeta = byId("qwenModelMeta");
     if (qwen.reachable) {
       const safeLimit = Math.floor((qwen.n_ctx || 0) * 0.78);
       pill.textContent = qwen.is_processing ? "🔥 Generating..." : "🟢 Online · Idle";
@@ -98,7 +99,7 @@ window.CritterMonitorView = (() => {
         </div>`;
     }
 
-    document.getElementById("usageGrid").innerHTML = providers.map((p) => {
+    byId("usageGrid").innerHTML = providers.map((p) => {
       const u = usage[p.id] || {};
       const cfg = provSettings[p.id] || {};
       const q = quotas[p.id];
@@ -136,27 +137,27 @@ window.CritterMonitorView = (() => {
 
     if (doctor && doctor.clis) {
       const summary = Object.entries(doctor.clis).map(([k, v]) => `${k}: ${v.available ? "OK" : "Missing"}`).join(" · ");
-      document.getElementById("doctorSummaryLine").textContent = `CLIs: ${summary}`;
+      byId("doctorSummaryLine").textContent = `CLIs: ${summary}`;
     }
 
     // Sync tuning controls
     if (settings && settings.tuning) {
       const t = settings.tuning;
-      const rngKg = document.getElementById("rngKgChars");
-      const rngTo = document.getElementById("rngTimeout");
-      const chkAd = document.getElementById("chkAdaptiveEffort");
-      const chkHi = document.getElementById("chkHighCost");
-      const chkGit = document.getElementById("chkAutoGitPush");
+      const rngKg = byId("rngKgChars");
+      const rngTo = byId("rngTimeout");
+      const chkAd = byId("chkAdaptiveEffort");
+      const chkHi = byId("chkHighCost");
+      const chkGit = byId("chkAutoGitPush");
       if (document.activeElement !== rngKg) rngKg.value = t.kg_packet_chars;
       if (document.activeElement !== rngTo) rngTo.value = t.task_timeout_s;
       if (chkAd) chkAd.checked = t.adaptive_effort !== false;
       chkHi.checked = Boolean(t.allow_high_cost);
       if (chkGit) chkGit.checked = t.auto_git_push !== false;
-      document.getElementById("lblKgChars").textContent = t.kg_packet_chars;
-      document.getElementById("lblTimeout").textContent = t.task_timeout_s;
+      byId("lblKgChars").textContent = t.kg_packet_chars;
+      byId("lblTimeout").textContent = t.task_timeout_s;
     }
 
-    document.getElementById("monitorUpdatedChip").textContent = `Updated ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}`;
+    byId("monitorUpdatedChip").textContent = `Updated ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}`;
   }
 
   async function refresh(forceQuota = false) {
@@ -174,8 +175,8 @@ window.CritterMonitorView = (() => {
   }
 
   function renderLogs(dispatches) {
-    const box = document.getElementById("diagLogList");
-    const viewer = document.getElementById("diagLogViewer");
+    const box = byId("diagLogList");
+    const viewer = byId("diagLogViewer");
     if (!box) return;
     if (!dispatches.length) {
       box.innerHTML = `<div class="helper-text">No dispatches recorded yet in this office.</div>`;
@@ -209,11 +210,11 @@ window.CritterMonitorView = (() => {
     saveTimer = setTimeout(async () => {
       const payload = {
         tuning: {
-          kg_packet_chars: Number(document.getElementById("rngKgChars").value),
-          task_timeout_s: Number(document.getElementById("rngTimeout").value),
-          allow_high_cost: document.getElementById("chkHighCost").checked,
-          adaptive_effort: document.getElementById("chkAdaptiveEffort").checked,
-          auto_git_push: document.getElementById("chkAutoGitPush").checked,
+          kg_packet_chars: Number(byId("rngKgChars").value),
+          task_timeout_s: Number(byId("rngTimeout").value),
+          allow_high_cost: byId("chkHighCost").checked,
+          adaptive_effort: byId("chkAdaptiveEffort").checked,
+          auto_git_push: byId("chkAutoGitPush").checked,
         },
       };
       await fetch(`/api/offices/${activeOfficeId}/settings`, {
@@ -225,8 +226,8 @@ window.CritterMonitorView = (() => {
   }
 
   async function controlQwenServer(action) {
-    const statusEl = document.getElementById("qwenCtrlStatus");
-    const btns = ["btnQwenStart", "btnQwenRestart", "btnQwenStop"].map((id) => document.getElementById(id));
+    const statusEl = byId("qwenCtrlStatus");
+    const btns = ["btnQwenStart", "btnQwenRestart", "btnQwenStop"].map((id) => byId(id));
     btns.forEach((b) => { if (b) b.disabled = true; });
     if (statusEl) statusEl.textContent = action === "restart" ? "Restarting Qwen server..." : action === "start" ? "Starting Qwen server..." : "Stopping Qwen server...";
     try {
@@ -246,32 +247,32 @@ window.CritterMonitorView = (() => {
   }
 
   function init() {
-    const rngKg = document.getElementById("rngKgChars");
-    const rngTo = document.getElementById("rngTimeout");
-    const chkAd = document.getElementById("chkAdaptiveEffort");
-    const chkHi = document.getElementById("chkHighCost");
-    const chkGit = document.getElementById("chkAutoGitPush");
-    rngKg.addEventListener("input", () => { document.getElementById("lblKgChars").textContent = rngKg.value; scheduleSaveTuning(); });
-    rngTo.addEventListener("input", () => { document.getElementById("lblTimeout").textContent = rngTo.value; scheduleSaveTuning(); });
+    const rngKg = byId("rngKgChars");
+    const rngTo = byId("rngTimeout");
+    const chkAd = byId("chkAdaptiveEffort");
+    const chkHi = byId("chkHighCost");
+    const chkGit = byId("chkAutoGitPush");
+    rngKg.addEventListener("input", () => { byId("lblKgChars").textContent = rngKg.value; scheduleSaveTuning(); });
+    rngTo.addEventListener("input", () => { byId("lblTimeout").textContent = rngTo.value; scheduleSaveTuning(); });
     if (chkAd) chkAd.addEventListener("change", scheduleSaveTuning);
     chkHi.addEventListener("change", scheduleSaveTuning);
     if (chkGit) chkGit.addEventListener("change", scheduleSaveTuning);
-    document.getElementById("btnRefreshMonitor").addEventListener("click", () => refresh(true));
-    document.getElementById("btnQwenStart").addEventListener("click", () => controlQwenServer("start"));
-    document.getElementById("btnQwenRestart").addEventListener("click", () => controlQwenServer("restart"));
-    document.getElementById("btnQwenStop").addEventListener("click", () => controlQwenServer("stop"));
+    byId("btnRefreshMonitor").addEventListener("click", () => refresh(true));
+    byId("btnQwenStart").addEventListener("click", () => controlQwenServer("start"));
+    byId("btnQwenRestart").addEventListener("click", () => controlQwenServer("restart"));
+    byId("btnQwenStop").addEventListener("click", () => controlQwenServer("stop"));
   }
 
   function open(officeId) {
     activeOfficeId = officeId;
-    document.getElementById("monitorOverlay").classList.remove("hidden");
+    byId("monitorOverlay").classList.remove("hidden");
     refresh();
     clearInterval(pollTimer);
     pollTimer = setInterval(refresh, 3000);
   }
 
   function close() {
-    document.getElementById("monitorOverlay").classList.add("hidden");
+    byId("monitorOverlay").classList.add("hidden");
     clearInterval(pollTimer);
     pollTimer = null;
   }
@@ -279,7 +280,7 @@ window.CritterMonitorView = (() => {
   async function openLog(officeId, logFile) {
     open(officeId);
     if (!logFile) return;
-    const viewer = document.getElementById("diagLogViewer");
+    const viewer = byId("diagLogViewer");
     const res = await fetch(`/api/logs/${encodeURIComponent(logFile)}`);
     const data = await res.json();
     if (viewer) {

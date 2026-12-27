@@ -1,5 +1,6 @@
 /* Interactive Visual Knowledge Graph Explorer (Force-Directed Canvas + Blast Radius Highlight) */
 window.CritterKGView = (() => {
+  const byId = id => document.getElementById(id);
   const PALETTE = ["#5c916d", "#e69d3e", "#4e9db3", "#de7a93", "#8c6ec9", "#c97b54", "#6e88b8", "#b3944c"];
   let canvas, ctx, legendEl, detailEl;
   let nodes = [];
@@ -13,10 +14,10 @@ window.CritterKGView = (() => {
   let activeOfficeId = null;
 
   function init() {
-    canvas = document.getElementById("kgCanvas");
+    canvas = byId("kgCanvas");
     ctx = canvas.getContext("2d");
-    legendEl = document.getElementById("kgLegend");
-    detailEl = document.getElementById("kgNodeDetail");
+    legendEl = byId("kgLegend");
+    detailEl = byId("kgNodeDetail");
 
     canvas.addEventListener("mousedown", onDown);
     window.addEventListener("mousemove", onMove);
@@ -80,7 +81,7 @@ window.CritterKGView = (() => {
       `<span class="legend-chip"><span class="crew-dot" style="background:${col}"></span>${g}</span>`
     ).join("");
 
-    document.getElementById("kgModalSub").textContent =
+    byId("kgModalSub").textContent =
       `Showing top ${data.node_count} connected files & ${data.edge_count} import edges (SQLite WAL on SSD)`;
 
     if (!rafId) loop();
@@ -180,7 +181,7 @@ window.CritterKGView = (() => {
   }
 
   function loop() {
-    const overlay = document.getElementById("kgOverlay");
+    const overlay = byId("kgOverlay");
     if (overlay && !overlay.classList.contains("hidden")) {
       stepPhysics();
       draw();
