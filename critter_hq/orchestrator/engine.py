@@ -447,9 +447,14 @@ class OfficeOrchestrator:
                 used_wave1_provs.add("qwen")
 
             # 1b. Implementation Blueprint Planner (lowest enabled paid tier, runs IN PARALLEL with Mochi search!)
+            complexity = classify_task_complexity(obj)
             plan_paid = [c for c in plan_ladder if c["provider"] != "qwen"]
             if plan_paid:
-                p1 = plan_paid[0]
+                p1 = dict(plan_paid[0])
+                if not effort:
+                    p1["effort"] = select_adaptive_effort(
+                        p1["provider"], "plan", complexity, settings, allow_high_cost=allow_high_cost
+                    )
                 t_plan = make_task(f"[plan] {obj[:56]}", _blueprint_prompt(obj), p1, "read-only")
                 dag.append(t_plan)
                 wave1_ids.append(t_plan["task_id"])
@@ -458,14 +463,22 @@ class OfficeOrchestrator:
                 # 1c. When ALL 3 agents are enabled, wake the 3rd critter IN PARALLEL for Acceptance & Risk Checks!
                 p2_list = [c for c in plan_paid if c["provider"] not in used_wave1_provs]
                 if p2_list:
-                    p2 = p2_list[0]
+                    p2 = dict(p2_list[0])
+                    if not effort:
+                        p2["effort"] = select_adaptive_effort(
+                            p2["provider"], "review", complexity, settings, allow_high_cost=allow_high_cost
+                        )
                     t_chk = make_task(f"[plan] Checks: {obj[:48]}", _acceptance_prompt(obj), p2, "read-only")
                     dag.append(t_chk)
                     wave1_ids.append(t_chk["task_id"])
                     used_wave1_provs.add(p2["provider"])
             elif not wave1_ids:
                 # Fallback if only one non-qwen provider is enabled
-                p_only = plan_ladder[0]
+                p_only = dict(plan_ladder[0])
+                if not effort:
+                    p_only["effort"] = select_adaptive_effort(
+                        p_only["provider"], "plan", complexity, settings, allow_high_cost=allow_high_cost
+                    )
                 t_plan = make_task(f"[plan] {obj[:56]}", _blueprint_prompt(obj), p_only, "read-only")
                 dag.append(t_plan)
                 wave1_ids.append(t_plan["task_id"])
@@ -498,7 +511,11 @@ class OfficeOrchestrator:
             rev_ladder = build_stage_escalation_ladder(
                 "review", settings, mode="read-only", exclude_provider=e_route["provider"], allow_high_cost=allow_high_cost
             )
-            r_route = rev_ladder[0]
+            r_route = dict(rev_ladder[0])
+            if not effort:
+                r_route["effort"] = select_adaptive_effort(
+                    r_route["provider"], "review", complexity, settings, allow_high_cost=allow_high_cost
+                )
             t_rev = make_task(
                 f"[review] {obj[:56]}",
                 _review_prompt(obj),
@@ -815,6 +832,7 @@ class OfficeOrchestrator:
         run_context: dict[str, Any] = {
             "objective": objective_text,
             "last_editor_provider": None,
+            "allow_high_override": allow_high_cost,
             "pipeline_state": {
                 "compressed_context": "",
                 "plan": "",
@@ -1748,12 +1766,22 @@ class OfficeOrchestrator:
                             office_id=office_id, run_id=run_id, sender="Pip", recipient="Boss", msg_type="chat",
                             body=f"🛡️ Saved pre-edit git checkpoint `{chk['sha']}` before editing (rollback: `{chk['rollback_cmd']}`).",
                         )
+                raw_allow_high = ctx_bag.get("allow_high_override")
+                auto_high_ok = (
+                    raw_allow_high is not False
+                    and bool(settings["tuning"].get("adaptive_effort", True))
+                    and cur_prov in ("gemini", "codex")
+                    and cur_eff == "high"
+                    and stage in ("edit", "plan")
+                    and classify_task_complexity(ctx_bag.get("objective") or task["prompt"]) == "complex"
+                )
+                eff_allow_high = allow_high_cost or auto_high_ok
                 before_diff = get_git_diff_summary(workspace, max_chars=200) if (stage == "edit" and isinstance(self.runner, HeadlessCLIRunner)) else None
                 result = self._dispatch_once(
                     office_id=office_id, run_id=run_id, task_id=task_id, workspace=workspace,
                     provider=cur_prov, model_name=cur_mod, eff_name=cur_eff, mode=task["mode"],
                     prompt=prompt_text, presence_id=active_presence, creature=active_creature,
-                    work_state=work_state, allow_high_cost=allow_high_cost, timeout_s=timeout_s,
+                    work_state=work_state, allow_high_cost=eff_allow_high, timeout_s=timeout_s,
                     original_task_prompt=task["prompt"],
                 )
                 # Guard: if [edit] claims success on a real repo without modifying ANY file (and didn't prove "already implemented"),

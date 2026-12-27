@@ -229,8 +229,12 @@
                 <input id="rngTimeout" type="range" min="30" max="600" step="30" value="180" />
               </label>
               <label class="toggle-line">
+                <input id="chkAdaptiveEffort" type="checkbox" checked />
+                <span>Auto-Adaptive Effort (<code>low</code> simple · <code>medium</code> normal · <code>high</code> complex)</span>
+              </label>
+              <label class="toggle-line">
                 <input id="chkHighCost" type="checkbox" />
-                <span>Allow High-Cost Reasoning Effort (unlocks <code>high</code> on Codex / Gemini)</span>
+                <span>Allow Manual High-Cost Overrides (unlocks manual <code>high</code>)</span>
               </label>
               <label class="toggle-line">
                 <input id="chkAutoGitPush" type="checkbox" checked />

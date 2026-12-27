@@ -159,8 +159,8 @@ def classify_task_type(objective: str) -> str:
 
 
 _SIMPLE_HINTS = (
-    "typo", "rename ", "comment", "docstring", "label", "text", "color", "font",
-    "readme", "bullet", "css", "padding", "margin", "button", "copy",
+    "typo", "rename ", "comment", "docstring", "label", "color", "font",
+    "readme", "bullet", "css", "padding", "margin", "button",
 )
 _COMPLEX_HINTS = (
     "architect", "refactor", "redesign", "security", "auth", "migration", "multi-file",

@@ -283,6 +283,41 @@ class TestOrchestrator(unittest.TestCase):
         self.assertNotIn("senten…", report)
         self.assertNotIn("sente…", report)
 
+    def test_adaptive_complex_task_passes_cost_policy_end_to_end(self) -> None:
+        from critter_hq.core.policy import validate_cost_policy
+
+        class _PolicyCheckedRunner(FakeRunner):
+            def execute(self, **kwargs):
+                validate_cost_policy(kwargs["agent"], kwargs["effort"], kwargs.get("allow_high_cost", False))
+                return super().execute(**kwargs)
+
+        runner = _PolicyCheckedRunner()
+        orch = OfficeOrchestrator(self.store, runner=runner)
+        oid = self.office["office_id"]
+        # Default office has allow_high_cost=False and adaptive_effort=True
+        run, tasks = orch.plan_tasks(
+            office_id=oid,
+            objective="Investigate performance latency bottleneck and refactor the worker pipeline",
+            strategy="auto",
+            mode="edit",
+        )
+        self.assertTrue(tasks[0]["assigned_agent"].endswith("|high"))
+        self.assertTrue(tasks[2]["assigned_agent"].endswith("|medium"))
+        res = orch.execute_run(office_id=oid, run_id=run["run_id"])
+        self.assertEqual(res["status"], "completed")
+
+        # Explicit allow_high_cost=False must cap adaptive effort at 'medium'
+        run_cap, tasks_cap = orch.plan_tasks(
+            office_id=oid,
+            objective="Investigate performance latency bottleneck and refactor the worker pipeline",
+            strategy="auto",
+            mode="edit",
+            allow_high_cost=False,
+        )
+        self.assertTrue(tasks_cap[0]["assigned_agent"].endswith("|medium"))
+        res_cap = orch.execute_run(office_id=oid, run_id=run_cap["run_id"], allow_high_cost=False)
+        self.assertEqual(res_cap["status"], "completed")
+
 
 if __name__ == "__main__":
     unittest.main()
