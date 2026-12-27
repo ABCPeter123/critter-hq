@@ -872,6 +872,7 @@ class OfficeOrchestrator:
             tasks=done_tasks,
             succeeded=all_succeeded,
             settings=settings,
+            workspace_path=str(workspace),
             vcs_detail=vcs_detail,
             extra_note=extra_note,
         )
@@ -908,6 +909,7 @@ class OfficeOrchestrator:
         tasks: list[dict[str, Any]],
         succeeded: bool,
         settings: dict[str, Any],
+        workspace_path: str = "",
         vcs_detail: str = "",
         extra_note: str = "",
     ) -> str:
@@ -932,6 +934,7 @@ class OfficeOrchestrator:
                 objective=objective,
                 crew_reports=crew_reports,
                 succeeded=succeeded,
+                workspace_path=workspace_path,
                 vcs_note=vcs_detail,
                 extra_note=extra_note,
                 model=qwen_model,

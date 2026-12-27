@@ -344,6 +344,44 @@ class TestRunnerAndDiagnostics(unittest.TestCase):
             self.assertGreaterEqual(len(res["skipped"]), 4)
             self.assertIn("git revert", res["rollback_cmd"])
 
+    def test_native_qwen_breaks_alternating_loop_and_forces_final_answer(self) -> None:
+        import json
+        from unittest.mock import patch
+        from critter_hq.runners.qwen_native import execute_native_qwen
+
+        call_idx = {"n": 0}
+        saw_no_tools = {"val": False}
+
+        class _FakeResp:
+            def __init__(self, body: dict) -> None:
+                self._b = json.dumps(body).encode("utf-8")
+            def read(self) -> bytes:
+                return self._b
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        def fake_urlopen(req, timeout=30):
+            payload = json.loads(req.data.decode("utf-8"))
+            call_idx["n"] += 1
+            if "tools" not in payload:
+                saw_no_tools["val"] = True
+                return _FakeResp({"choices": [{"finish_reason": "stop", "message": {"content": "Final synthesized answer!"}}]})
+            # Alternate between two identical tool calls A -> B -> A -> B -> A -> B
+            if call_idx["n"] % 2 == 1:
+                tc = {"id": f"c{call_idx['n']}", "function": {"name": "list_files", "arguments": "{}"}}
+            else:
+                tc = {"id": f"c{call_idx['n']}", "function": {"name": "grep_files", "arguments": json.dumps({"pattern": "foo"})}}
+            return _FakeResp({"choices": [{"finish_reason": "tool_calls", "message": {"content": "", "tool_calls": [tc]}}]})
+
+        with tempfile.TemporaryDirectory() as td, patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            res = execute_native_qwen(prompt="Explain foo", cwd=Path(td), mode="read-only", timeout_s=30)
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(saw_no_tools["val"])
+        self.assertIn("Final synthesized answer!", res["output"])
+        self.assertLessEqual(call_idx["n"], 7)
+
 
 if __name__ == "__main__":
     unittest.main()

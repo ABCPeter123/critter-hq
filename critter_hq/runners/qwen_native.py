@@ -515,8 +515,9 @@ def execute_native_qwen(
     cancelled = False
     err_lines: list[str] = []
     final_output = ""
-    last_tool_sig = ""
-    repeat_cnt = 0
+    tool_sig_counts: dict[str, int] = {}
+    dup_calls = 0
+    force_final_answer = False
     json_retries = 0
     nudged_no_edit = False
 
@@ -586,16 +587,30 @@ def execute_native_qwen(
             break
 
         _prune_old_tool_messages(messages, keep_recent=6)
+        elapsed_now = time.monotonic() - t0
+        # Never let read-only Q&A burn 180s in endless exploration — force a clean synthesized answer!
+        if not force_final_answer and mode == "read-only" and (turn >= 7 or elapsed_now >= min(70.0, timeout_s * 0.55)):
+            force_final_answer = True
+            messages.append({
+                "role": "user",
+                "content": (
+                    "Stop calling tools now and give your direct, practical final answer to the user based on "
+                    "what you already found. Explain the real-world cause and concrete next steps concisely."
+                ),
+            })
+            _emit({"kind": "thinking", "summary": "Wrapping up research into final answer"})
+
         payload: dict[str, Any] = {
             "model": eff_model,
             "temperature": 0.0,
             "max_tokens": 3200,
             "cache_prompt": True,
             "messages": messages,
-            "tools": tools,
-            "tool_choice": "auto",
         }
-        if disable_thinking or turn >= 3:
+        if not force_final_answer:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+        if disable_thinking or turn >= 3 or force_final_answer:
             payload["chat_template_kwargs"] = {"enable_thinking": False}
 
         req = urllib.request.Request(
@@ -678,16 +693,37 @@ def execute_native_qwen(
                 args = {}
 
             target_lbl = str(args.get("path") or args.get("url") or args.get("query") or args.get("pattern") or args.get("subdir") or "")[:64]
-            sig = f"{tname}|{target_lbl}|{str(args.get('target') or '')[:40]}"
-            if sig == last_tool_sig:
-                repeat_cnt += 1
-                if repeat_cnt >= 4:
-                    err_lines.append(f"Aborted repetitive tool loop: {tname} called {repeat_cnt} times with identical arguments.")
-                    loop_aborted = True
+            try:
+                norm_args = json.dumps(args, sort_keys=True)[:180]
+            except Exception:
+                norm_args = target_lbl
+            sig = f"{tname}|{norm_args}"
+            seen_cnt = tool_sig_counts.get(sig, 0) + 1
+            tool_sig_counts[sig] = seen_cnt
+
+            if seen_cnt >= 2:
+                dup_calls += 1
+                _emit({"kind": "thinking", "summary": f"Skipped duplicate {tname}({target_lbl}) — nudging final answer"})
+                tool_out = (
+                    f"ALREADY RAN `{tname}` WITH THESE EXACT ARGUMENTS EARLIER. "
+                    "Do NOT repeat this call — use what you already read and answer the user directly now."
+                )
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": str(tc.get("id") or f"call_{turn}"),
+                    "content": tool_out,
+                })
+                if dup_calls >= 3:
+                    force_final_answer = True
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            "You repeated earlier tool calls. Stop calling tools now and write your best, direct, "
+                            "practical final answer based on what you found."
+                        ),
+                    })
                     break
-            else:
-                last_tool_sig = sig
-                repeat_cnt = 1
+                continue
 
             _emit({"kind": "tool", "tool": tname, "target": target_lbl, "summary": f"Using {tname}: {target_lbl}"})
             if tname == "list_files":
@@ -743,6 +779,7 @@ def synthesize_pip_report(
     objective: str,
     crew_reports: list[dict[str, str]],
     succeeded: bool,
+    workspace_path: str = "",
     vcs_note: str = "",
     extra_note: str = "",
     model: str | None = None,
@@ -750,7 +787,7 @@ def synthesize_pip_report(
     api_key: str = "local-agent",
     timeout_s: int = 24,
 ) -> str | None:
-    """Ask local Qwen (0 cloud tokens) to turn raw crew notes into a warm, Antigravity-style Pip final report."""
+    """Ask local Qwen (0 cloud tokens) to turn raw crew notes into a sharp, Antigravity-style Pip final report."""
     eff_model = model or os.environ.get("QWEN_LOCAL_MODEL") or DEFAULT_QWEN_MODEL
     eff_base = (base_url or os.environ.get("QWEN_LOCAL_BASE_URL") or DEFAULT_QWEN_BASE_URL).rstrip("/")
     url = f"{eff_base}/chat/completions"
@@ -766,21 +803,25 @@ def synthesize_pip_report(
         report_blocks.append(f"--- {who} ({title}) [{st}] ---\n{body}")
 
     sys_prompt = (
-        "You are Pip the Owl, the friendly, sharp studio lead reporting back to the Boss. "
-        "Your crew just finished working and handed you their notes. Write the FINAL human-readable answer to the Boss.\n"
+        "You are Pip the Owl, a sharp, practical engineering lead reporting directly to the Boss (like Antigravity). "
+        "Your crew just handed you their raw technical notes. Write the FINAL human-readable answer to the Boss.\n"
         "Rules:\n"
-        "- Be warm, clear, direct, and concise — never robotic or wordy.\n"
-        "- Format cleanly in Markdown: use short `###` section headings only when helpful, bullet points, "
-        "inline `code` for file paths/flags, and fenced code blocks with language tags (like ```powershell or ```python) "
-        "for runnable commands or snippets.\n"
-        "- Keep EVERY exact command, path, and verified fact from the crew's notes; NEVER invent commands or files.\n"
-        "- If multiple teammates helped, briefly credit what the crew did in 1 short sentence.\n"
+        "- LEAD WITH THE REAL ANSWER in the first 1-2 sentences! If the Boss asked WHY something broke or HOW to fix it, "
+        "explain the actual real-world cause in plain English (e.g., another local GPU server using VRAM, a port conflict, "
+        "or a missing config) — NEVER just recite 'line X has an if-statement' without explaining what actually caused it.\n"
+        "- Give concrete, actionable next steps or copy-pasteable commands when relevant.\n"
+        "- Format cleanly in Markdown: short `###` headings only when helpful, concise bullet points, inline `code` for "
+        "paths/flags, and fenced code blocks with language tags (```powershell, ```python) for runnable commands.\n"
+        "- Keep EVERY exact command, file path, and verified fact from the crew's notes; NEVER invent commands or files.\n"
+        "- If a crew member FAILED or TIMED OUT, be 100% honest: state plainly WHICH crew member (e.g. Mochi) timed out "
+        "while researching/working — NEVER falsely claim the Boss's own app crashed or timed out!\n"
         "- If a git commit/push or restart note is given, include it cleanly at the end.\n"
         "- Output ONLY the final Markdown report for the Boss (no preamble like 'Here is the report:')."
     )
     user_parts = [
+        f"Active Office Workspace: {workspace_path or '(not specified)'}",
         f"Boss asked: {objective}",
-        f"Run outcome: {'SUCCESS' if succeeded else 'HIT A SNAG'}",
+        f"Run outcome: {'SUCCESS' if succeeded else 'CREW HIT A SNAG'}",
         "Crew reports:\n" + ("\n\n".join(report_blocks) if report_blocks else "(No detailed crew output recorded.)"),
     ]
     if vcs_note:
