@@ -368,22 +368,45 @@
 
   function renderPipControls() {
     if (!currentSettings || !modelCatalog) return;
+    const adaptiveOn = currentSettings.tuning?.adaptive_effort !== false;
     const provMeta = [
-      { id: "qwen", emoji: "🐹", name: "Mochi · Qwen" },
-      { id: "codex", emoji: "🦊", name: "Bolt · Codex" },
-      { id: "gemini", emoji: "🐰", name: "Nova · Gemini" },
-      { id: "claude", emoji: "🐱", name: "Sage · Claude" },
+      { id: "gemini", emoji: "🐰", name: "Nova · Gemini", role: "Primary Editor & Mapper" },
+      { id: "codex", emoji: "🦊", name: "Bolt · Codex", role: "Independent Reviewer & Fixer" },
+      { id: "qwen", emoji: "🐹", name: "Mochi · Qwen", role: "Free Local Q&A & Fallback" },
+      { id: "claude", emoji: "🐱", name: "Sage · Claude", role: "Scarce Reserve Escalation" },
     ];
 
-    providerRulesBox.innerHTML = provMeta.map((pm) => {
+    const adaptiveBar = `
+      <div class="rule-row" style="background:#fff7ea;border-color:#ebd6b5">
+        <div class="rule-top">
+          <strong>⚡ Auto-Adaptive Effort</strong>
+          <label class="switch">
+            <input type="checkbox" id="pipAdaptiveToggle" ${adaptiveOn ? "checked" : ""} />
+            <span>${adaptiveOn ? "ON (Auto)" : "OFF (Manual)"}</span>
+          </label>
+        </div>
+        <div class="helper-text">${adaptiveOn
+          ? "Live: <b>low</b> (simple) · <b>medium</b> (normal) · <b>high</b> (complex). Turn OFF to lock manual effort below."
+          : "Manual mode: using the exact effort dropdowns selected below."
+        }</div>
+      </div>`;
+
+    providerRulesBox.innerHTML = adaptiveBar + provMeta.map((pm) => {
       const cfg = currentSettings.providers[pm.id];
       const cat = modelCatalog[pm.id];
       const modelOpts = (cat.models || []).map((m) => `<option value="${m}" ${cfg.model === m ? "selected" : ""}>${m}</option>`).join("");
-      const effortOpts = (cat.efforts || []).map((ef) => `<option value="${ef}" ${cfg.effort === ef ? "selected" : ""}>Effort: ${ef}</option>`).join("");
+      const autoEffLabel = pm.id === "qwen"
+        ? "local (0 API tok)"
+        : pm.id === "claude"
+        ? "Auto: low / med"
+        : "Auto: low / med / high";
+      const effortCtrl = (adaptiveOn || pm.id === "qwen")
+        ? `<span class="soft-chip" style="justify-self:stretch;text-align:center;font-weight:700" title="${adaptiveOn ? "Controlled by Auto-Adaptive Effort" : "Local GPU"}">${autoEffLabel}</span>`
+        : `<select data-prov-effort="${pm.id}">${(cat.efforts || []).map((ef) => `<option value="${ef}" ${cfg.effort === ef ? "selected" : ""}>Effort: ${ef}</option>`).join("")}</select>`;
       return `
         <div class="rule-row ${cfg.enabled ? "" : "disabled"}">
           <div class="rule-top">
-            <strong>${pm.emoji} ${pm.name}</strong>
+            <div><strong>${pm.emoji} ${pm.name}</strong> <span class="helper-text">· ${pm.role}</span></div>
             <label class="switch">
               <input type="checkbox" data-prov-toggle="${pm.id}" ${cfg.enabled ? "checked" : ""} />
               <span>${cfg.enabled ? "Allowed" : "Blocked"}</span>
@@ -391,11 +414,15 @@
           </div>
           <div class="rule-controls">
             <select data-prov-model="${pm.id}">${modelOpts}</select>
-            <select data-prov-effort="${pm.id}">${effortOpts}</select>
+            ${effortCtrl}
           </div>
         </div>`;
     }).join("");
 
+    const adaptEl = document.getElementById("pipAdaptiveToggle");
+    if (adaptEl) {
+      adaptEl.addEventListener("change", () => saveSettingsPatch({ tuning: { adaptive_effort: adaptEl.checked } }));
+    }
     providerRulesBox.querySelectorAll("[data-prov-toggle]").forEach((el) => {
       el.addEventListener("change", () => saveSettingsPatch({ providers: { [el.dataset.provToggle]: { enabled: el.checked } } }));
     });
@@ -406,51 +433,46 @@
       el.addEventListener("change", () => saveSettingsPatch({ providers: { [el.dataset.provEffort]: { effort: el.value } } }));
     });
 
-    const jobLabels = [
-      { id: "coding", label: "💻 Coding / Fixes" },
-      { id: "analysis", label: "🔎 Exploration / Q&A" },
-      { id: "review", label: "✅ Review / Verify" },
-      { id: "architecture", label: "🏗️ Architecture / Multi-file" },
-    ];
-    taskRoutingBox.innerHTML = jobLabels.map((jl) => {
-      const r = currentSettings.routing[jl.id];
-      const cat = modelCatalog[r.provider] || modelCatalog.qwen;
-      const provOpts = ["qwen", "gemini", "claude", "codex"].map((p) => {
-        const dis = !currentSettings.providers[p].enabled ? " (OFF)" : "";
-        return `<option value="${p}" ${r.provider === p ? "selected" : ""}>${p}${dis}</option>`;
-      }).join("");
-      const modOpts = (cat.models || []).map((m) => `<option value="${m}" ${r.model === m ? "selected" : ""}>${m}</option>`).join("");
-      const effOpts = (cat.efforts || []).map((ef) => `<option value="${ef}" ${r.effort === ef ? "selected" : ""}>${ef}</option>`).join("");
-      return `
-        <div class="rule-row">
-          <div class="rule-top"><strong>${jl.label}</strong></div>
-          <div class="rule-controls triple">
-            <select data-route-prov="${jl.id}">${provOpts}</select>
-            <select data-route-model="${jl.id}">${modOpts}</select>
-            <select data-route-effort="${jl.id}">${effOpts}</select>
-          </div>
-        </div>`;
-    }).join("");
+    // Compute EXACT live runtime routing matching engine.py & policy.py!
+    const P = currentSettings.providers;
+    const isOn = (id) => Boolean(P[id] && P[id].enabled);
+    const labelOf = (id, stage) => {
+      const names = { qwen: "🐹 Mochi", gemini: "🐰 Nova", codex: "🦊 Bolt", claude: "🐱 Sage" };
+      const mod = P[id]?.model || "";
+      const eff = id === "qwen"
+        ? "local"
+        : adaptiveOn
+        ? (stage === "review" ? "low→med" : id === "claude" ? "low→med" : "low/med/high")
+        : (P[id]?.effort || "medium");
+      return `${names[id] || id} · ${mod} (${eff})`;
+    };
+    const editOrder = ["gemini", "codex", "claude", "qwen"].filter(isOn);
+    const primaryEdit = editOrder[0] || null;
+    const reviewOrder = ["codex", "gemini", "claude", "qwen"].filter((p) => isOn(p) && p !== primaryEdit);
+    const primaryReview = reviewOrder[0] || primaryEdit;
+    const qaOrder = ["qwen", "gemini", "codex", "claude"].filter(isOn);
+    const primaryQa = qaOrder[0] || null;
+    const escChain = editOrder.slice(1).map((p) => ({ gemini: "Nova", codex: "Bolt", claude: "Sage", qwen: "Mochi" }[p])).join(" → ") || "None";
 
-    taskRoutingBox.querySelectorAll("[data-route-prov]").forEach((el) => {
-      el.addEventListener("change", () => {
-        const p = el.value;
-        const def = currentSettings.providers[p];
-        saveSettingsPatch({ routing: { [el.dataset.routeProv]: { provider: p, model: def.model, effort: def.effort } } });
-      });
-    });
-    taskRoutingBox.querySelectorAll("[data-route-model]").forEach((el) => {
-      el.addEventListener("change", () => saveSettingsPatch({ routing: { [el.dataset.routeModel]: { model: el.value } } }));
-    });
-    taskRoutingBox.querySelectorAll("[data-route-effort]").forEach((el) => {
-      el.addEventListener("change", () => saveSettingsPatch({ routing: { [el.dataset.routeEffort]: { effort: el.value } } }));
-    });
+    const liveRows = [
+      { title: "💬 Pure Questions (Auto Read-Only)", val: primaryQa ? labelOf(primaryQa, "qa") : "⚠️ All agents blocked" },
+      { title: "✏️ Stage 1 · Edit / Implement", val: primaryEdit ? labelOf(primaryEdit, "edit") : "⚠️ All agents blocked", sub: `Escalation chain: ${escChain}` },
+      { title: "🧪 Stage 2 · Automated Tests", val: "🦉 Pip Deterministic CI (0 LLM tokens)" },
+      { title: "🔍 Stage 3 · Independent Review", val: primaryReview ? labelOf(primaryReview, "review") : "⚠️ All agents blocked" },
+      { title: "🔋 Quota Exhaustion Guard", val: "Auto-reroutes across all 8 paid-out combos → Mochi anchor" },
+    ];
+    taskRoutingBox.innerHTML = liveRows.map((row) => `
+      <div class="rule-row">
+        <div class="rule-top"><strong>${row.title}</strong></div>
+        <div style="font-size:12px;color:var(--ink);font-weight:600">${escHtml(row.val)}</div>
+        ${row.sub ? `<div class="helper-text">${escHtml(row.sub)}</div>` : ""}
+      </div>`).join("");
   }
 
   const ORCH_LABELS = {
     deterministic: "🦉 Pip: Deterministic (0 tok)",
     "llm-qwen": "🦉 Pip: Local Qwen Planner",
-    "llm-gemini": "🦉 Pip: Gemini Low Planner",
+    "llm-gemini": "🦉 Pip: Gemini Planner",
   };
 
   function formatTime(iso) {
