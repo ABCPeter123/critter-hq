@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import mimetypes
+import re
+import secrets
 import time
 import urllib.parse
 from http import HTTPStatus
@@ -26,6 +29,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 UI_DIR = REPO_ROOT / "ui"
 
 
+class PayloadTooLargeError(Exception):
+    """Raised when an HTTP request body exceeds the configured size limit."""
+
+
 class CritterApp:
     """Application container holding the SQLite store, TelemetryCollector, and Pip orchestrator."""
 
@@ -40,6 +47,8 @@ class CritterApp:
             quota_provider=self.telemetry.get_quota_snapshot,
         )
         self.ui_dir = ui_dir or UI_DIR
+        base_data = (REPO_ROOT / ".data") if str(db_path) == ":memory:" else Path(db_path).resolve().parent
+        self.upload_dir = base_data / "uploads"
 
     def close(self) -> None:
         self.store.close()
@@ -61,9 +70,10 @@ def _make_handler(app: CritterApp):
             self.end_headers()
             self.wfile.write(body)
 
-        def _send_file(self, file_path: Path, cache: str = "no-cache") -> None:
+        def _send_file(self, file_path: Path, cache: str = "no-cache", allowed_root: Path | None = None) -> None:
+            root = (allowed_root or app.ui_dir).resolve()
             resolved = file_path.resolve()
-            if not str(resolved).startswith(str(app.ui_dir.resolve())) or not resolved.is_file():
+            if not str(resolved).startswith(str(root)) or not resolved.is_file():
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
                 return
             content = resolved.read_bytes()
@@ -78,11 +88,13 @@ def _make_handler(app: CritterApp):
             self.end_headers()
             self.wfile.write(content)
 
-        def _read_json_body(self) -> dict[str, Any]:
+        def _read_json_body(self, max_bytes: int = 1024 * 1024) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length", "0") or "0")
             if length <= 0:
                 return {}
-            raw = self.rfile.read(min(length, 1024 * 1024))
+            if length > max_bytes:
+                raise PayloadTooLargeError(f"Payload too large (max {max_bytes} bytes)")
+            raw = self.rfile.read(length)
             return json.loads(raw.decode("utf-8"))
 
         def do_GET(self) -> None:  # noqa: N802
@@ -218,6 +230,15 @@ def _make_handler(app: CritterApp):
                     self._send_json(HTTPStatus.OK, {"ok": True, "path": rel, "dependents": deps})
                     return
 
+                if sub.startswith("uploads/"):
+                    fname = sub[len("uploads/"):]
+                    if ".." not in fname and "/" not in fname and "\\" not in fname and fname:
+                        office_uploads = app.upload_dir / office_id
+                        self._send_file(office_uploads / fname, cache="public, max-age=3600", allowed_root=office_uploads)
+                        return
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Upload not found"})
+                    return
+
                 if sub == "events":
                     since = int((qs.get("since") or ["0"])[0] or "0")
                     once = (qs.get("once") or ["0"])[0] == "1"
@@ -254,10 +275,14 @@ def _make_handler(app: CritterApp):
         def do_POST(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
+            max_bytes = 12 * 1024 * 1024 if path.endswith("/uploads") else 1024 * 1024
             try:
-                body = self._read_json_body()
-            except json.JSONDecodeError as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid JSON: {exc}"})
+                body = self._read_json_body(max_bytes=max_bytes)
+            except PayloadTooLargeError as exc:
+                self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": str(exc)})
+                return
+            except (json.JSONDecodeError, ValueError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid request body: {exc}"})
                 return
 
             if path == "/api/qwen-server/start":
@@ -415,6 +440,42 @@ def _make_handler(app: CritterApp):
                     tid = str(body.get("thread_id") or "").strip() or None
                     cleared = app.store.clear_messages(office_id, thread_id=tid)
                     self._send_json(HTTPStatus.OK, {"ok": True, "cleared": cleared})
+                    return
+
+                if action == "uploads":
+                    data_url = str(body.get("data_url") or "").strip()
+                    orig_name = str(body.get("filename") or "image.png").strip()
+                    m = re.match(r"^data:image/(png|jpeg|jpg|gif|webp);base64,([A-Za-z0-9+/=]+)$", data_url, re.IGNORECASE)
+                    if not m:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid image data_url (supported: png, jpeg, gif, webp)."})
+                        return
+                    ext = m.group(1).lower()
+                    if ext == "jpeg":
+                        ext = "jpg"
+                    try:
+                        raw_bytes = base64.b64decode(m.group(2), validate=True)
+                    except Exception:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid base64 image payload."})
+                        return
+                    if not raw_bytes or len(raw_bytes) > 8 * 1024 * 1024:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Image must be between 1 byte and 8 MB."})
+                        return
+                    stem = re.sub(r"[^a-zA-Z0-9_-]+", "_", Path(orig_name).stem).strip("_")[:40] or "image"
+                    safe_name = f"{int(time.time())}_{secrets.token_hex(3)}_{stem}.{ext}"
+                    target_dir = app.upload_dir / office_id
+                    target_dir.mkdir(parents=True, exist_ok=True)
+                    target_path = target_dir / safe_name
+                    target_path.write_bytes(raw_bytes)
+                    self._send_json(
+                        HTTPStatus.CREATED,
+                        {
+                            "ok": True,
+                            "filename": safe_name,
+                            "url": f"/api/offices/{office_id}/uploads/{safe_name}",
+                            "path": str(target_path),
+                            "size": len(raw_bytes),
+                        },
+                    )
                     return
 
                 if action == "milestones":

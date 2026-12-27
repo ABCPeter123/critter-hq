@@ -82,6 +82,15 @@
     return (sp > max * 0.6 ? cut.slice(0, sp) : cut) + "…";
   }
 
+  function renderBossMessage(raw) {
+    const tokens = [];
+    const withImgs = String(raw || "").replace(/!\[([^\]]*)\]\((\/api\/offices\/[^)\s]+\/uploads\/[^)\s]+)\)/g, (_, alt, url) => {
+      tokens.push(`<a class="chat-upload-link" href="${escHtml(url)}" target="_blank" rel="noopener"><img class="chat-upload-img" src="${escHtml(url)}" alt="${escHtml(alt || "Uploaded image")}" /></a>`);
+      return `\u0000I${tokens.length - 1}\u0000`;
+    });
+    return escHtml(withImgs).replace(/\u0000I(\d+)\u0000/g, (_, i) => tokens[Number(i)]);
+  }
+
   function renderInlineMd(raw) {
     const tokens = [];
     let s = escHtml(raw).replace(/`([^`\n]+)`/g, (_, code) => {
@@ -597,7 +606,7 @@
           const cls = isReport ? "report" : m.msg_type === "worker_done" ? "done" : m.msg_type === "escalation" ? "alert" : "";
           const toLabel = m.recipient && m.recipient !== "all" ? ` → ${escHtml(m.recipient)}` : "";
           const badge = isReport ? `<span class="report-badge">✨ Final Report</span>` : "";
-          const bodyHtml = isBoss ? escHtml(m.body) : renderMarkdown(m.body);
+          const bodyHtml = isBoss ? renderBossMessage(m.body) : renderMarkdown(m.body);
           return `
             <div class="msg-row ${isBoss ? "from-boss" : ""} ${isReport ? "is-report" : ""}">
               <div class="msg-avatar">${avatarSvg(m.sender)}</div>
@@ -892,13 +901,82 @@
     });
   });
 
-  document.getElementById("bossForm").addEventListener("submit", async (e) => {
+  let pendingImage = null;
+  const imageUploadInput = document.getElementById("imageUploadInput");
+  const btnAttachImage = document.getElementById("btnAttachImage");
+  const imagePreviewChip = document.getElementById("imagePreviewChip");
+  const bossForm = document.getElementById("bossForm");
+  const promptInputEl = document.getElementById("promptInput");
+
+  function clearPendingImage() {
+    pendingImage = null;
+    if (imageUploadInput) imageUploadInput.value = "";
+    if (imagePreviewChip) {
+      imagePreviewChip.innerHTML = "";
+      imagePreviewChip.classList.add("hidden");
+    }
+  }
+
+  function setPendingImage(file) {
+    if (!file || !file.type || !file.type.startsWith("image/")) return;
+    if (file.size > 8 * 1024 * 1024) {
+      alert("Image must be 8 MB or smaller.");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = String(reader.result || "");
+      if (!dataUrl.startsWith("data:image/")) return;
+      pendingImage = { name: file.name || "image.png", dataUrl };
+      imagePreviewChip.innerHTML = `<img src="${escHtml(dataUrl)}" alt="preview" /><span>${escHtml(pendingImage.name)}</span><button type="button" id="btnRemoveImage" title="Remove image">✕</button>`;
+      imagePreviewChip.classList.remove("hidden");
+      document.getElementById("btnRemoveImage")?.addEventListener("click", clearPendingImage);
+    };
+    reader.readAsDataURL(file);
+  }
+
+  btnAttachImage?.addEventListener("click", () => imageUploadInput?.click());
+  imageUploadInput?.addEventListener("change", () => {
+    const file = imageUploadInput.files && imageUploadInput.files[0];
+    if (file) setPendingImage(file);
+  });
+  promptInputEl?.addEventListener("paste", (e) => {
+    const items = e.clipboardData?.items || [];
+    for (const item of items) {
+      if (item.type && item.type.startsWith("image/")) {
+        const file = item.getAsFile();
+        if (file) { setPendingImage(file); break; }
+      }
+    }
+  });
+  bossForm?.addEventListener("dragover", (e) => { e.preventDefault(); bossForm.classList.add("drag-over"); });
+  bossForm?.addEventListener("dragleave", () => bossForm.classList.remove("drag-over"));
+  bossForm?.addEventListener("drop", (e) => {
+    e.preventDefault();
+    bossForm.classList.remove("drag-over");
+    const file = e.dataTransfer?.files && e.dataTransfer.files[0];
+    if (file) setPendingImage(file);
+  });
+
+  bossForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!currentOfficeId) return;
-    const input = document.getElementById("promptInput");
-    const objective = input.value.trim();
-    if (!objective) return;
-    input.value = "";
+    let objective = promptInputEl.value.trim();
+    if (!objective && !pendingImage) return;
+    const imgToUpload = pendingImage;
+    if (imgToUpload) {
+      const upRes = await fetch(`/api/offices/${currentOfficeId}/uploads`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ filename: imgToUpload.name, data_url: imgToUpload.dataUrl }),
+      });
+      const up = await upRes.json();
+      if (!up.ok) { alert(up.error || "Image upload failed."); return; }
+      const baseText = objective || "Analyze the attached image.";
+      objective = `${baseText}\n[Attached image: ${up.path}]\n![${up.filename}](${up.url})`;
+      clearPendingImage();
+    }
+    promptInputEl.value = "";
     setChatView("thread");
     const res = await fetch(`/api/offices/${currentOfficeId}/prompt`, {
       method: "POST",

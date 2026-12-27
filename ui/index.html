@@ -52,11 +52,14 @@
       </div>
 
       <!-- Chill Floating Boss Command Pill -->
+      <div id="imagePreviewChip" class="img-preview-chip hidden"></div>
       <form id="bossForm" class="boss-pill">
         <select id="modeSelect" class="chip-select" title="Edit mode auto-switches to Read for pure questions">
           <option value="edit" selected>✏️ Edit</option>
           <option value="read-only">🔒 Read</option>
         </select>
+        <input id="imageUploadInput" type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden />
+        <button type="button" id="btnAttachImage" class="attach-btn" title="Attach image (or paste / drop)">📷</button>
         <input id="promptInput" type="text" placeholder="Message Pip & your office crew..." autocomplete="off" />
         <button type="submit" class="btn btn-warm">Send ↵</button>
       </form>
