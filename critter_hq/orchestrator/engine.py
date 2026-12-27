@@ -510,14 +510,17 @@ class OfficeOrchestrator:
         def _build_turbo_edit_dag(obj: str, edit_mode: str) -> list[dict[str, Any]]:
             """Fast 3-wave paid-first pipeline (Edit -> 0-tok CI Test -> Diff-only Review) — 5-10x faster & fewer tokens!"""
             edit_ladder = build_stage_escalation_ladder("edit", settings, mode=edit_mode, allow_high_cost=allow_high_cost)
-            # Prefer fastest low-effort paid agent (Nova/Bolt) when enabled so we skip slow 2-min local search+plan waves!
-            paid_first = [c for c in edit_ladder if c["provider"] != "qwen"]
-            e_route = paid_first[0] if paid_first else edit_ladder[0]
+            # Prefer fastest low-effort paid agent: Nova (gemini, ~15-25s) first, then Bolt (codex), then Mochi (qwen)
+            gem_paid = [c for c in edit_ladder if c["provider"] == "gemini"]
+            other_paid = [c for c in edit_ladder if c["provider"] not in ("qwen", "gemini")]
+            ordered_paid = gem_paid + other_paid
+            e_route = ordered_paid[0] if ordered_paid else edit_ladder[0]
             t_edit = make_task(
                 f"[edit] {obj[:56]}",
                 (
                     f"STAGE 1 [edit] — Using the preloaded Knowledge Graph file slices below, apply the exact, "
                     f"minimal, surgical edits needed to complete: {obj}\n"
+                    "Spend at most 3-4 quick targeted reads, then apply edits immediately. "
                     "Do NOT scan unrelated directories or run slow full test suites (the automated [test] stage runs next). "
                     "Reply concisely with the exact files changed and why."
                 ),
@@ -1626,7 +1629,8 @@ class OfficeOrchestrator:
                     return guarded["prompt"]
                 return f"{kg_text}{up}\n\n=== TASK ({task['mode']}) ===\n{task['prompt']}\n\n{coder_guidance}"
 
-            # Build Escalation Ladder for 5-stage pipeline tasks (starts at assigned tier, escalates ONLY on failure!)
+            # Build Escalation Ladder for pipeline tasks (starts at assigned tier, escalates ONLY on failure!)
+            # If starting on a paid agent (Turbo mode), escalate to OTHER paid agents FIRST before falling back to local Mochi!
             is_5stage_task = stage in ("search", "plan", "edit", "review") and str(task["title"]).startswith("[")
             attempts_plan: list[dict[str, Any]] = [{"provider": provider, "model": model_name, "effort": eff_name}]
             if is_5stage_task:
@@ -1635,6 +1639,8 @@ class OfficeOrchestrator:
                     exclude_provider=ctx_bag.get("last_editor_provider") if stage == "review" else None,
                     allow_high_cost=allow_high_cost,
                 )
+                if provider != "qwen":
+                    ladder = [c for c in ladder if c["provider"] != "qwen"] + [c for c in ladder if c["provider"] == "qwen"]
                 for cand in ladder:
                     if not any(
                         a["provider"] == cand["provider"] and a["model"] == cand["model"] and a["effort"] == cand["effort"]

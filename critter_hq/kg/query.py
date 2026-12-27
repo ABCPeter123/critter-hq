@@ -272,7 +272,7 @@ def build_tier0_search_dossier(
             continue
         seen_t.add(t)
         terms.append(t)
-    terms = terms[:8]
+    terms = terms[:16]
 
     with store.lock:
         indexed_paths = [
@@ -283,11 +283,11 @@ def build_tier0_search_dossier(
             ).fetchall()
         ]
 
-    # Score indexed files by keyword hits (fast pure-Python SSD scan, skips tests unless query asks for test)
+    # Score indexed files by keyword hits + filename match bonus (skips test files unless query asks for test)
     wants_tests = any(t.startswith("test") for t in terms)
     scored: list[tuple[int, str, list[tuple[int, str]]]] = []
     for rel in indexed_paths:
-        if not wants_tests and (rel.startswith("tests/") or "/test_" in rel):
+        if not wants_tests and (rel.startswith("tests/") or rel.startswith("test_") or "/test_" in rel):
             continue
         fp = workspace / rel
         if not fp.is_file():
@@ -298,6 +298,8 @@ def build_tier0_search_dossier(
             continue
         file_hits: list[tuple[int, str]] = []
         matched_terms: set[str] = set()
+        rel_low = rel.lower()
+        name_hits = sum(1 for term in terms if term in rel_low)
         for idx, ln in enumerate(file_lines, start=1):
             low = ln.lower()
             for term in terms:
@@ -306,10 +308,11 @@ def build_tier0_search_dossier(
                     if len(file_hits) < 6:
                         file_hits.append((idx, ln.strip()[:120]))
                     break
-        if matched_terms:
-            # Prefer files matching multiple distinct query terms + UI/core source files
-            score = len(matched_terms) * 10 + min(len(file_hits), 5)
-            scored.append((score, rel, file_hits))
+        if matched_terms or name_hits:
+            # Prefer files matching multiple distinct query terms + strong filename match bonus!
+            is_doc = rel_low.endswith(".md")
+            score = len(matched_terms) * 10 + name_hits * 22 + min(len(file_hits), 5) - (8 if is_doc else 0)
+            scored.append((score, rel, file_hits or [(1, file_lines[0].strip()[:120] if file_lines else "")]))
 
     scored.sort(key=lambda x: (-x[0], x[1]))
     grep_files = [rel for _, rel, _ in scored[:5]]

@@ -599,6 +599,24 @@ def execute_native_qwen(
                 ),
             })
             _emit({"kind": "thinking", "summary": "Wrapping up research into final answer"})
+        elif mode in ("edit", "full") and not edited_files and not nudged_no_edit and (turn >= 6 or elapsed_now >= min(65.0, timeout_s * 0.45)):
+            nudged_no_edit = True
+            disable_thinking = True
+            messages.append({
+                "role": "user",
+                "content": (
+                    "You have spent several turns reading without editing any file. "
+                    "Call `apply_edit` or `write_file` NOW on the target file, or reply concisely if blocked."
+                ),
+            })
+            _emit({"kind": "thinking", "summary": "Nudging Mochi to stop reading and apply edits now"})
+        elif mode in ("edit", "full") and not edited_files and not force_final_answer and (turn >= 9 or elapsed_now >= min(105.0, timeout_s * 0.65)):
+            force_final_answer = True
+            messages.append({
+                "role": "user",
+                "content": "Time budget for reading is up. Summarize what you found and what is blocking the edit so the lead can escalate.",
+            })
+            _emit({"kind": "thinking", "summary": "Wrapping up edit exploration early to avoid timeout"})
 
         payload: dict[str, Any] = {
             "model": eff_model,

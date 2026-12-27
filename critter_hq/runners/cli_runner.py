@@ -204,8 +204,8 @@ def build_headless_invocation(
 
     if norm == "gemini":
         eff_model = model or DEFAULT_GEMINI_MODEL
-        # Note: agy ignores `--mode plan` when `--disable-slash-commands` is set and prints a warning;
-        # omit `--mode` in read-only and instruct read-only file tools explicitly so agy never trips command permission denials.
+        # Note: agy ignores `--mode plan` when `--disable-slash-commands` is set, and in headless `--print` mode
+        # auto-denies `read_file` outside the workspace unless `--dangerously-skip-permissions` is passed.
         if mode == "read-only":
             guarded_prompt = (
                 "[READ-ONLY MODE: Use built-in file tools (view_file, grep_search, find_by_name, list_dir) and web tools "
@@ -215,6 +215,7 @@ def build_headless_invocation(
                 *prefix,
                 "--model", eff_model,
                 "--effort", effort,
+                "--dangerously-skip-permissions",
                 "--output-format", "stream-json",
                 "--disable-slash-commands",
                 "--print", guarded_prompt,
@@ -232,6 +233,7 @@ def build_headless_invocation(
                 "--model", eff_model,
                 "--effort", effort,
                 "--mode", agy_mode,
+                "--dangerously-skip-permissions",
                 "--output-format", "stream-json",
                 "--disable-slash-commands",
                 "--print", guarded_prompt,
