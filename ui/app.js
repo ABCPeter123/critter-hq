@@ -48,10 +48,20 @@
   const activeThreadTitle = document.getElementById("activeThreadTitle");
   const activeThreadSub = document.getElementById("activeThreadSub");
 
+  function scrollChatToBottom() {
+    if (!chatFeed) return;
+    const apply = () => {
+      chatFeed.scrollTop = chatFeed.scrollHeight;
+    };
+    apply();
+    requestAnimationFrame(apply);
+  }
+
   function setChatView(mode) {
     chatViewMode = mode === "inbox" ? "inbox" : "thread";
     chatInboxView.classList.toggle("hidden", chatViewMode !== "inbox");
     chatThreadView.classList.toggle("hidden", chatViewMode === "inbox");
+    if (chatViewMode === "thread") scrollChatToBottom();
   }
 
   function formatAgo(iso) {
@@ -184,6 +194,7 @@
   function setActiveTab(name) {
     document.querySelectorAll(".seg-tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
     document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${name}`));
+    if (name === "chat" && chatViewMode === "thread") scrollChatToBottom();
   }
   document.querySelectorAll(".seg-tab").forEach((b) => b.addEventListener("click", () => setActiveTab(b.dataset.tab)));
 
@@ -603,7 +614,7 @@
             <div class="bubble-box">Welcome to <b>${escHtml(activeThread.title)}</b>! ${escHtml(activeThread.avatar_emoji || "☕")} Every message here builds lightweight context just for this group chat. Click <b>‹</b> above anytime to switch group chats!</div>
           </div>
         </div>`;
-    chatFeed.scrollTop = chatFeed.scrollHeight;
+    scrollChatToBottom();
 
     // Leases
     leaseList.innerHTML = (data.leases || []).length
