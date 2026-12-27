@@ -642,15 +642,20 @@ def execute_native_qwen(
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
         except urllib.error.HTTPError as exc:
             body_err = exc.read().decode("utf-8", errors="replace")[:500]
-            if exc.code == 500 and "parse tool call arguments as JSON" in body_err and json_retries < 2:
-                json_retries += 1
-                disable_thinking = True
-                messages.append({
-                    "role": "user",
-                    "content": "Your previous tool call JSON was malformed/truncated. Issue ONLY ONE tool call in this turn with valid JSON.",
-                })
-                _emit({"kind": "thinking", "summary": f"Retrying malformed tool JSON (1 call at a time, retry #{json_retries})"})
-                continue
+            if exc.code == 500 and "parse tool call arguments as JSON" in body_err:
+                # Hard 1-strike escalation cap in edit mode: never let 4B loop on malformed tool JSON!
+                max_json_retries = 1 if mode in ("edit", "full") else 2
+                if json_retries < max_json_retries:
+                    json_retries += 1
+                    disable_thinking = True
+                    messages.append({
+                        "role": "user",
+                        "content": "Your previous tool call JSON was malformed/truncated. Issue ONLY ONE tool call in this turn with valid JSON.",
+                    })
+                    _emit({"kind": "thinking", "summary": f"Retrying malformed tool JSON (1 call at a time, retry #{json_retries})"})
+                    continue
+                err_lines.append("Malformed tool-call JSON on local 4B model (escalating immediately).")
+                break
             err_lines.append(f"HTTP {exc.code}: {body_err}")
             break
         except Exception as exc:
@@ -731,6 +736,10 @@ def execute_native_qwen(
                     "tool_call_id": str(tc.get("id") or f"call_{turn}"),
                     "content": tool_out,
                 })
+                if mode in ("edit", "full") and not edited_files and dup_calls >= 2:
+                    err_lines.append("Repeated identical tool call in edit mode with 0 edits (1-strike escalation).")
+                    loop_aborted = True
+                    break
                 if dup_calls >= 3:
                     force_final_answer = True
                     messages.append({
@@ -877,3 +886,59 @@ def synthesize_pip_report(
         return redact_secrets(text, [api_key]) if text else None
     except Exception:
         return None
+
+
+def compress_log_with_qwen(
+    *,
+    raw_log: str,
+    objective: str,
+    label: str = "test/error log",
+    model: str | None = None,
+    base_url: str | None = None,
+    api_key: str = "local-agent",
+    timeout_s: int = 12,
+) -> str:
+    """Use free local Qwen (0 cloud tokens) to compress verbose error/test logs into <=10 crisp lines."""
+    trimmed = (raw_log or "").strip()
+    if len(trimmed) <= 700:
+        return trimmed
+    eff_model = model or os.environ.get("QWEN_LOCAL_MODEL") or DEFAULT_QWEN_MODEL
+    eff_base = (base_url or os.environ.get("QWEN_LOCAL_BASE_URL") or DEFAULT_QWEN_BASE_URL).rstrip("/")
+    url = f"{eff_base}/chat/completions"
+    payload = {
+        "model": eff_model,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "Compress the given error/test log into at most 10 crisp bullet lines: exact failing test/file/line, "
+                    "exact exception/error message, and root cause clue. Drop boilerplate/noise. Output ONLY the bullets."
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"Objective: {objective[:200]}\nLog ({label}):\n{trimmed[-5000:]}",
+            },
+        ],
+        "temperature": 0.0,
+        "max_tokens": 360,
+        "cache_prompt": True,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        msg = ((data.get("choices") or [{}])[0]).get("message") or {}
+        text = re.sub(r"<think>.*?</think>", "", str(msg.get("content") or ""), flags=re.DOTALL).strip()
+        if text:
+            return redact_secrets(text, [api_key])
+    except Exception:
+        pass
+    # Deterministic fallback: keep last 20 lines capped at 1800 chars
+    return "\n".join(trimmed.splitlines()[-20:])[-1800:]

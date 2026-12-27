@@ -194,6 +194,7 @@ def build_headless_invocation(
             "-m", eff_model,
             "--effort", effort,
             "-s", sandbox,
+            "-c", 'approval_policy="never"',
             "--skip-git-repo-check",
             "--json",
         ]

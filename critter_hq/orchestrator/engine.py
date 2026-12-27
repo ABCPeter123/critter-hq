@@ -38,7 +38,7 @@ from critter_hq.runners.cli_runner import (
     run_deterministic_test_stage,
 )
 from critter_hq.runners.git_vcs import auto_commit_and_push, create_pre_edit_checkpoint
-from critter_hq.runners.qwen_native import synthesize_pip_report
+from critter_hq.runners.qwen_native import compress_log_with_qwen, synthesize_pip_report
 from critter_hq.store.db import CritterStore
 
 
@@ -799,7 +799,18 @@ class OfficeOrchestrator:
         )
 
         index_office_workspace(self.store, office_id, workspace)
-        run_context: dict[str, Any] = {"objective": objective_text, "last_editor_provider": None}
+        # Compact shared PipelineState (never pass bloated chat history between models!)
+        run_context: dict[str, Any] = {
+            "objective": objective_text,
+            "last_editor_provider": None,
+            "pipeline_state": {
+                "compressed_context": "",
+                "plan": "",
+                "diff": "",
+                "test_status": "not_run",
+                "review_status": "not_run",
+            },
+        }
 
         all_succeeded = True
         with concurrent.futures.ThreadPoolExecutor(max_workers=5, thread_name_prefix="critter-worker") as pool:
@@ -947,8 +958,13 @@ class OfficeOrchestrator:
                     skip_cnt = len(vcs.get("skipped") or [])
                     skip_txt = f", skipped {skip_cnt} cache/memory file(s)" if skip_cnt else ""
                     if vcs.get("pushed"):
+                        extra_git = ""
+                        if vcs.get("rebased"):
+                            extra_git = " (auto-rebased onto latest remote)"
+                        elif vcs.get("backup_branch"):
+                            extra_git = f" (conflict-safe backup branch `{vcs['backup_branch']}`)"
                         vcs_detail = (
-                            f"Auto-saved & pushed commit `{vcs['sha']}` to GitHub (`{vcs['branch']}`, "
+                            f"Auto-saved & pushed commit `{vcs['sha']}` to GitHub (`{vcs['branch']}`{extra_git}, "
                             f"{len(vcs['files'])} file(s){skip_txt}). Rollback anytime: `{vcs['rollback_cmd']}`"
                         )
                     elif vcs.get("push_error"):
@@ -1404,11 +1420,22 @@ class OfficeOrchestrator:
             )
             return True
 
-        # Tests FAILED — automatically escalate to the next higher coding tier to fix, then re-test!
+        # Tests FAILED — compress verbose error trace with free local Qwen (0 cloud tokens!) before escalating!
+        pstate = run_context.setdefault("pipeline_state", {})
+        compressed_err = test_res["output"][-2200:]
+        if isinstance(self.runner, HeadlessCLIRunner) and settings["providers"]["qwen"]["enabled"] and len(test_res["output"]) > 700:
+            compressed_err = compress_log_with_qwen(
+                raw_log=test_res["output"],
+                objective=run_context.get("objective", ""),
+                label=test_res["command"],
+                api_key=resolve_qwen_api_key(),
+            )
+        pstate["test_status"] = f"FAILED ({test_res['command']}): {compressed_err[:600]}"
         last_editor = run_context.get("last_editor_provider")
         ladder = build_stage_escalation_ladder("edit", settings, mode="edit", allow_high_cost=allow_high_cost)
-        # Prefer escalating ABOVE whoever wrote the failing edit
-        fix_candidates = [c for c in ladder if c["provider"] != last_editor] or ladder
+        # Prefer paid agents (Nova/Bolt) above whoever wrote the failing edit (max 2 retries)
+        paid_first = [c for c in ladder if c["provider"] != "qwen"] + [c for c in ladder if c["provider"] == "qwen"]
+        fix_candidates = [c for c in paid_first if c["provider"] != last_editor] or paid_first
         for cand in fix_candidates[:2]:
             p = cand["provider"]
             cname = CREW_BY_ID[p].creature_name
@@ -1419,11 +1446,12 @@ class OfficeOrchestrator:
             self.store.set_agent_presence(
                 office_id, p, state="coding", bubble=f"Fixing failed test ({cand['model']})...", active_task_id=task_id,
             )
-            diff_info = get_git_diff_summary(workspace, max_chars=3500)
+            diff_info = get_git_diff_summary(workspace, max_chars=3000)
+            pstate["diff"] = diff_info["diff"]
             fix_prompt = (
                 f"STAGE 4 [test-fix] — Automated tests FAILED after the previous edit.\n"
                 f"Boss objective: {run_context.get('objective', '')}\n\n"
-                f"=== FAILING TEST OUTPUT ({test_res['command']}) ===\n{test_res['output'][-2500:]}\n\n"
+                f"=== COMPRESSED TEST FAILURE ({test_res['command']}) ===\n{compressed_err}\n\n"
                 f"=== CURRENT GIT DIFF ===\n{diff_info['diff'] or '(no diff)'}\n\n"
                 "Fix the root cause cleanly with exact targeted edits so the test suite passes. Reply concisely with what you fixed."
             )
@@ -1727,38 +1755,64 @@ class OfficeOrchestrator:
                 if stage == "edit" or task["mode"] != "read-only":
                     ctx_bag["last_editor_provider"] = active_provider
 
-                # If [review] flagged CHANGES_REQUIRED on a real edit run, run one targeted escalated fix + re-test!
-                if stage == "review" and result.output.strip().upper().startswith("CHANGES_REQUIRED") and isinstance(self.runner, HeadlessCLIRunner):
+                # If [review] flagged CHANGES_REQUIRED, run up to 2 targeted escalated fixes (Nova first, then Bolt) + re-test!
+                # NEVER falsely mark the review PASSED if fixes fail!
+                if stage == "review" and result.output.strip().upper().startswith("CHANGES_REQUIRED"):
+                    ctx_bag.setdefault("pipeline_state", {})["review_status"] = "CHANGES_REQUIRED"
                     fix_ladder = build_stage_escalation_ladder("edit", settings, mode="edit", allow_high_cost=allow_high_cost)
-                    # Prefer a paid/higher tier to address review findings accurately
-                    paid_fix = [c for c in fix_ladder if c["provider"] != "qwen"] or fix_ladder
-                    if paid_fix:
-                        fc = paid_fix[0]
-                        fc_name = CREW_BY_ID[fc["provider"]].creature_name
-                        self.store.post_message(
-                            office_id=office_id, run_id=run_id, sender="Pip", recipient=fc_name, msg_type="chat",
-                            body=f"🧐 Review requested changes — waking {fc_name} ({fc['model']}/{fc['effort']}) to resolve and re-test!",
-                        )
-                        fix_prompt = (
-                            f"Address these exact blocking review issues for: {ctx_bag.get('objective', '')}\n\n"
-                            f"=== REVIEW FEEDBACK ===\n{result.output[:3500]}\n\n"
-                            "Apply exact fixes now and summarize what changed."
-                        )
-                        fix_res = self._dispatch_once(
-                            office_id=office_id, run_id=run_id, task_id=task_id, workspace=workspace,
-                            provider=fc["provider"], model_name=fc["model"], eff_name=fc["effort"], mode="edit",
-                            prompt=fix_prompt, presence_id=fc["provider"], creature=fc_name, work_state="coding",
-                            allow_high_cost=allow_high_cost, timeout_s=timeout_s, original_task_prompt=fix_prompt,
-                        )
-                        self.store.set_agent_presence(office_id, fc["provider"], state="sleeping", station="nap_zone", bubble="Zzz...")
-                        if fix_res.ok:
-                            retest = run_deterministic_test_stage(workspace, timeout_s=min(120, timeout_s))
+                    # Prefer fastest paid agent (Nova first, then Bolt) to resolve blocking review findings
+                    gem_fix = [c for c in fix_ladder if c["provider"] == "gemini"]
+                    other_paid_fix = [c for c in fix_ladder if c["provider"] not in ("qwen", "gemini")]
+                    fix_order = (gem_fix + other_paid_fix + [c for c in fix_ladder if c["provider"] == "qwen"])[:2]
+                    fixed_ok = False
+                    last_fix_err = "Review requested changes that could not be resolved."
+                    review_feedback = result.output[:3500]
+                    total_fix_dur = 0.0
+                    last_fix_log = result.log_path
+                    if isinstance(self.runner, HeadlessCLIRunner) and fix_order:
+                        for fc in fix_order:
+                            fc_name = CREW_BY_ID[fc["provider"]].creature_name
+                            self.store.post_message(
+                                office_id=office_id, run_id=run_id, sender="Pip", recipient=fc_name, msg_type="chat",
+                                body=f"🧐 Review requested changes — waking {fc_name} ({fc['model']}/{fc['effort']}) to resolve and re-test!",
+                            )
+                            fix_prompt = (
+                                f"Address these exact blocking review issues for: {ctx_bag.get('objective', '')}\n\n"
+                                f"=== REVIEW FEEDBACK ===\n{review_feedback}\n\n"
+                                "Spend at most 3-4 quick reads, apply exact targeted fixes now, and summarize what changed."
+                            )
+                            fix_res = self._dispatch_once(
+                                office_id=office_id, run_id=run_id, task_id=task_id, workspace=workspace,
+                                provider=fc["provider"], model_name=fc["model"], eff_name=fc["effort"], mode="edit",
+                                prompt=fix_prompt, presence_id=fc["provider"], creature=fc_name, work_state="coding",
+                                allow_high_cost=allow_high_cost, timeout_s=timeout_s, original_task_prompt=fix_prompt,
+                            )
+                            total_fix_dur += fix_res.duration_s
+                            last_fix_log = fix_res.log_path or last_fix_log
+                            self.store.set_agent_presence(office_id, fc["provider"], state="sleeping", station="nap_zone", bubble="Zzz...")
+                            if fix_res.ok:
+                                retest = run_deterministic_test_stage(workspace, timeout_s=min(60, timeout_s))
+                                if retest["ok"]:
+                                    fixed_ok = True
+                                    ctx_bag["pipeline_state"]["review_status"] = f"FIXED_BY_{fc_name}"
+                                    result = RunResult(
+                                        ok=True, agent=active_provider, model=result.model, effort=result.effort,
+                                        exit_code=0, duration_s=result.duration_s + total_fix_dur,
+                                        output=f"Review flagged issues -> fixed by {fc_name} -> re-test PASSED:\n{fix_res.output[:1200]}",
+                                        stderr_tail="",
+                                        log_path=last_fix_log,
+                                    )
+                                    break
+                                last_fix_err = f"Fix by {fc_name} broke tests: {retest['output'][-500:]}"
+                            else:
+                                last_fix_err = f"Fix by {fc_name} failed: {fix_res.stderr_tail or f'exit {fix_res.exit_code}'}"
+                        if not fixed_ok:
                             result = RunResult(
-                                ok=retest["ok"], agent=active_provider, model=result.model, effort=result.effort,
-                                exit_code=0 if retest["ok"] else 1, duration_s=result.duration_s + fix_res.duration_s,
-                                output=f"Review flagged issues -> fixed by {fc_name} -> re-test {'PASSED' if retest['ok'] else 'FAILED'}:\n{fix_res.output[:1200]}",
-                                stderr_tail="" if retest["ok"] else retest["output"][-800:],
-                                log_path=fix_res.log_path,
+                                ok=False, agent=active_provider, model=result.model, effort=result.effort,
+                                exit_code=1, duration_s=result.duration_s + total_fix_dur,
+                                output=review_feedback,
+                                stderr_tail=f"{last_fix_err}\n\nUnresolved review blockers:\n{review_feedback[:600]}",
+                                log_path=last_fix_log,
                             )
 
             if result.ok:

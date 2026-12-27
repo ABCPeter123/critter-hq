@@ -382,6 +382,60 @@ class TestRunnerAndDiagnostics(unittest.TestCase):
         self.assertIn("Final synthesized answer!", res["output"])
         self.assertLessEqual(call_idx["n"], 7)
 
+    def test_auto_git_vcs_self_heals_non_fast_forward_and_conflicts(self) -> None:
+        import subprocess
+        from critter_hq.runners.cli_runner import build_headless_invocation
+        from critter_hq.runners.git_vcs import auto_commit_and_push
+
+        # Verify Codex headless invocation disables interactive approval prompts
+        argv, _, _, _, _ = build_headless_invocation(agent="codex", prompt="hi", cwd=Path("."), mode="edit")
+        self.assertIn('approval_policy="never"', argv)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            remote = root / "remote.git"
+            repo_a = root / "repo_a"
+            repo_b = root / "repo_b"
+            subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
+            subprocess.run(["git", "clone", "-q", str(remote), str(repo_a)], check=True)
+            for r in (repo_a,):
+                subprocess.run(["git", "config", "user.name", "CritterTest"], cwd=str(r), check=True)
+                subprocess.run(["git", "config", "user.email", "test@critter.local"], cwd=str(r), check=True)
+            (repo_a / "app.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.py"], cwd=str(repo_a), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo_a), check=True)
+            br = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=str(repo_a), capture_output=True, text=True, check=True).stdout.strip()
+            subprocess.run(["git", "push", "-q", "-u", "origin", br], cwd=str(repo_a), check=True)
+
+            # Clone repo_b and push a non-conflicting remote commit (other.py) so repo_a is behind!
+            subprocess.run(["git", "clone", "-q", str(remote), str(repo_b)], check=True)
+            subprocess.run(["git", "config", "user.name", "Other"], cwd=str(repo_b), check=True)
+            subprocess.run(["git", "config", "user.email", "other@critter.local"], cwd=str(repo_b), check=True)
+            (repo_b / "other.py").write_text("y = 2\n", encoding="utf-8")
+            subprocess.run(["git", "add", "other.py"], cwd=str(repo_b), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "remote ahead"], cwd=str(repo_b), check=True)
+            subprocess.run(["git", "push", "-q", "origin", br], cwd=str(repo_b), check=True)
+
+            # Case A: repo_a commits app.py -> push rejected -> auto-rebases & pushes cleanly!
+            (repo_a / "app.py").write_text("x = 2\n", encoding="utf-8")
+            res_a = auto_commit_and_push(repo_a, "Update x to 2", "run_rebase_ok", push=True)
+            self.assertTrue(res_a["pushed"], res_a)
+            self.assertTrue(res_a["rebased"], res_a)
+
+            # Case B: repo_b pushes a conflicting edit on app.py -> repo_a safely aborts rebase & pushes backup branch!
+            subprocess.run(["git", "pull", "-q", "--rebase", "origin", br], cwd=str(repo_b), check=True)
+            (repo_b / "app.py").write_text("x = 999\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.py"], cwd=str(repo_b), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "remote conflict"], cwd=str(repo_b), check=True)
+            subprocess.run(["git", "push", "-q", "origin", br], cwd=str(repo_b), check=True)
+
+            (repo_a / "app.py").write_text("x = 777\n", encoding="utf-8")
+            res_b = auto_commit_and_push(repo_a, "Conflicting x", "run_conflict_1", push=True)
+            self.assertTrue(res_b["pushed"], res_b)
+            self.assertEqual(res_b["backup_branch"], "critterhq/run_conflict_1")
+            # Working tree must NOT be left mid-rebase!
+            self.assertFalse((repo_a / ".git" / "rebase-merge").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

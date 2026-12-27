@@ -214,6 +214,8 @@ def auto_commit_and_push(
 
     new_sha, branch = _current_head(workspace)
     pushed = False
+    rebased = False
+    backup_branch = ""
     push_error = ""
     if push:
         rem_p = _run_git(workspace, ["remote"])
@@ -225,16 +227,47 @@ def auto_commit_and_push(
             if pp.returncode == 0:
                 pushed = True
             else:
-                push_error = (pp.stderr or pp.stdout or "git push failed").strip()[:300]
+                first_err = (pp.stderr or pp.stdout or "git push failed").strip()
+                # Self-healing non-fast-forward recovery: fetch + pull --rebase --autostash -> retry push!
+                low_err = first_err.lower()
+                if branch and branch != "HEAD" and any(k in low_err for k in ("rejected", "fetch first", "non-fast-forward")):
+                    _run_git(workspace, ["fetch", target_remote, branch], timeout_s=25)
+                    rb = _run_git(workspace, ["pull", "--rebase", "--autostash", target_remote, branch], timeout_s=30)
+                    if rb.returncode == 0:
+                        rebased = True
+                        new_sha, branch = _current_head(workspace)
+                        pp2 = _run_git(workspace, ["push", target_remote, branch], timeout_s=30)
+                        if pp2.returncode == 0:
+                            pushed = True
+                        else:
+                            push_error = (pp2.stderr or pp2.stdout or first_err).strip()[:300]
+                    else:
+                        # Cleanly abort conflicted rebase so the working tree is NEVER left corrupted!
+                        _run_git(workspace, ["rebase", "--abort"], timeout_s=15)
+                        safe_run = "".join(ch for ch in run_id if ch.isalnum() or ch in ("-", "_"))[:32] or new_sha
+                        cand_br = f"critterhq/{safe_run}"
+                        bp = _run_git(workspace, ["push", target_remote, f"HEAD:refs/heads/{cand_br}"], timeout_s=30)
+                        if bp.returncode == 0:
+                            pushed = True
+                            backup_branch = cand_br
+                        else:
+                            push_error = (
+                                f"Rebase conflicted (aborted safely) and backup branch push failed: "
+                                f"{(bp.stderr or first_err).strip()}"
+                            )[:300]
+                else:
+                    push_error = first_err[:300]
 
     return {
         "ok": True,
         "is_git": True,
         "committed": True,
         "pushed": pushed,
+        "rebased": rebased,
+        "backup_branch": backup_branch,
         "push_error": push_error,
         "sha": new_sha,
-        "branch": branch,
+        "branch": backup_branch or branch,
         "files": staged,
         "skipped": skipped,
         "rollback_cmd": f"git revert {new_sha}",
