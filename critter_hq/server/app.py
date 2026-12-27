@@ -34,7 +34,11 @@ class CritterApp:
         self.store.recover_orphaned_runs()
         self.telemetry = TelemetryCollector(self.store)
         self.shells = OfficeShellManager()
-        self.orchestrator = OfficeOrchestrator(self.store, runner=runner)
+        self.orchestrator = OfficeOrchestrator(
+            self.store,
+            runner=runner,
+            quota_provider=self.telemetry.get_quota_snapshot,
+        )
         self.ui_dir = ui_dir or UI_DIR
 
     def close(self) -> None:

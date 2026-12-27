@@ -459,6 +459,10 @@ class TelemetryCollector:
 
         return {"codex": codex, "gemini": gemini, "claude": claude}
 
+    def get_quota_snapshot(self) -> dict[str, Any]:
+        """Lightweight cached paid-subscription quota snapshot (zero CPU/GPU polling)."""
+        return self._get_subscription_quotas(force_refresh=False)
+
     def snapshot(self, office_id: str | None = None, *, force_quota_refresh: bool = False) -> dict[str, Any]:
         now = time.monotonic()
         with self._lock:

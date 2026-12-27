@@ -9,7 +9,7 @@ import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from critter_hq.core.context_guard import (
     build_continuation_prompt,
@@ -20,11 +20,16 @@ from critter_hq.core.models import CREW_BY_ID
 from critter_hq.core.policy import (
     CIRCUIT_BREAKER_LIMIT,
     DEFAULT_QWEN_BASE_URL,
+    QUOTA_COOLDOWN_S,
+    apply_quota_guards,
     build_stage_escalation_ladder,
     classify_task_complexity,
     classify_task_type,
+    evaluate_provider_quotas,
+    is_quota_exhausted_error,
     is_read_only_question,
     normalize_agent,
+    plan_quota_reroute,
     resolve_route,
     select_adaptive_effort,
 )
@@ -47,14 +52,47 @@ from critter_hq.store.db import CritterStore
 class OfficeOrchestrator:
     """Coordinates permanent crew and dynamically spawned sub-agent critters inside an Office."""
 
-    def __init__(self, store: CritterStore, runner: AgentRunner | None = None, log_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        store: CritterStore,
+        runner: AgentRunner | None = None,
+        log_dir: Path | None = None,
+        quota_provider: Callable[[], dict[str, Any]] | None = None,
+    ) -> None:
         self.store = store
         self.runner: AgentRunner = runner or HeadlessCLIRunner()
         self.log_dir = log_dir or (store.db_path.parent / "logs")
         self.checkpoint_dir = store.db_path.parent / "checkpoints"
+        self._quota_provider = quota_provider
+        self._quota_lock = threading.Lock()
+        self._quota_cooldowns: dict[str, float] = {}
         self._bg_threads: list[threading.Thread] = []
         self._cancel_lock = threading.Lock()
         self._cancel_events: dict[str, list[threading.Event]] = {}
+
+    def _mark_quota_exhausted(self, provider: str, cooldown_s: float = QUOTA_COOLDOWN_S) -> None:
+        if provider in ("gemini", "codex", "claude"):
+            with self._quota_lock:
+                self._quota_cooldowns[provider] = time.time() + cooldown_s
+
+    def _effective_settings_for_quotas(self, raw_settings: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Non-destructively apply live quota + runtime 429 cooldown guards across all 8 paid-exhaustion combos."""
+        quotas: dict[str, Any] | None = None
+        if self._quota_provider is not None:
+            try:
+                quotas = self._quota_provider()
+            except Exception:
+                quotas = None
+        with self._quota_lock:
+            cd_copy = dict(self._quota_cooldowns)
+        q_status = evaluate_provider_quotas(quotas, cooldown_until=cd_copy)
+        # Drop expired or telemetry-recovered cooldowns cleanly
+        with self._quota_lock:
+            for p in list(self._quota_cooldowns.keys()):
+                if p not in q_status["exhausted"]:
+                    self._quota_cooldowns.pop(p, None)
+        eff = apply_quota_guards(raw_settings, q_status)
+        return eff, q_status
 
     def stop_office_runs(self, office_id: str) -> int:
         """Immediately & safely halt all active agents, pending tasks, and leases in ONLY this office."""
@@ -313,13 +351,25 @@ class OfficeOrchestrator:
         office = self.store.get_office(office_id)
         if not office:
             raise KeyError(f"Unknown office: {office_id}")
-        settings = office["settings"]
+        raw_settings = office["settings"]
+        settings, quota_status = self._effective_settings_for_quotas(raw_settings)
         strategy_key = strategy.strip().lower()
         orch_mode = office.get("orchestrator_mode") or "deterministic"
         inferred_type = task_type or classify_task_type(objective)
         run = self.store.create_run(office_id, objective, strategy=strategy_key)
         run_id = run["run_id"]
         leases = list(lease_paths or [])
+        if quota_status["exhausted"] or quota_status["low"]:
+            r_plan = plan_quota_reroute(quota_status["exhausted"])
+            reasons_txt = "; ".join(f"{k}: {v}" for k, v in quota_status["reasons"].items())
+            self.store.post_message(
+                office_id=office_id,
+                run_id=run_id,
+                sender="Pip",
+                recipient="Boss",
+                msg_type="chat",
+                body=f"🔋 Quota guard active ({reasons_txt}) → {r_plan['note']}",
+            )
 
         def _clean_title(raw: str, limit: int = 96) -> str:
             one_line = " ".join(raw.split())
@@ -806,7 +856,7 @@ class OfficeOrchestrator:
         office = self.store.get_office(office_id)
         if not office:
             raise KeyError(f"Unknown office: {office_id}")
-        settings = office["settings"]
+        settings, _ = self._effective_settings_for_quotas(office["settings"])
         eff_timeout = timeout_s or settings["tuning"]["task_timeout_s"]
         high_ok = settings["tuning"]["allow_high_cost"] if allow_high_cost is None else allow_high_cost
         workspace = Path(office["workspace_path"])
@@ -1730,8 +1780,11 @@ class OfficeOrchestrator:
             active_provider = provider
             last_err = ""
             result: RunResult | None = None
+            tried_providers: set[str] = set()
+            esc_idx = 0
 
-            for esc_idx, spec in enumerate(attempts_plan):
+            while esc_idx < len(attempts_plan) and esc_idx < 5:
+                spec = attempts_plan[esc_idx]
                 cur_prov = spec["provider"]
                 cur_mod = spec["model"]
                 cur_eff = spec["effort"]
@@ -1753,6 +1806,7 @@ class OfficeOrchestrator:
                 active_presence = cur_pres
                 active_creature = cur_cname
                 active_provider = cur_prov
+                tried_providers.add(cur_prov)
 
                 self.store.set_agent_presence(
                     office_id, active_presence, state=work_state,
@@ -1804,7 +1858,32 @@ class OfficeOrchestrator:
                         )
                 if result.ok:
                     break
+
                 last_err = result.stderr_tail or f"Exited with code {result.exit_code}"
+                # Reactive Quota Guard: if this paid provider hit a runtime 429 / credit limit,
+                # put it on cooldown and dynamically reroute to the next healthy provider (even on 1-task runs!)
+                if cur_prov in ("gemini", "codex", "claude") and is_quota_exhausted_error(last_err):
+                    self._mark_quota_exhausted(cur_prov)
+                    new_eff_settings, new_q = self._effective_settings_for_quotas(settings)
+                    r_plan = plan_quota_reroute(new_q["exhausted"])
+                    order = r_plan["review_order"] if stage == "review" else r_plan["edit_order"]
+                    next_prov = next(
+                        (p for p in order if p not in tried_providers and new_eff_settings["providers"].get(p, {}).get("enabled")),
+                        "qwen" if "qwen" not in tried_providers else None,
+                    )
+                    if next_prov and not any(a["provider"] == next_prov for a in attempts_plan[esc_idx + 1 :]):
+                        np_cfg = new_eff_settings["providers"][next_prov]
+                        np_eff = "local" if next_prov == "qwen" else np_cfg["effort"]
+                        attempts_plan.insert(esc_idx + 1, {
+                            "provider": next_prov,
+                            "model": np_cfg["model"],
+                            "effort": np_eff,
+                        })
+                    self.store.post_message(
+                        office_id=office_id, run_id=run_id, sender="Pip", recipient="Boss", msg_type="chat",
+                        body=f"🔋 Quota guard: {active_creature} hit its credit/rate limit — {r_plan['note']}",
+                    )
+                esc_idx += 1
 
             assert result is not None
 

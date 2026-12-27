@@ -116,6 +116,64 @@ class TestPolicy(unittest.TestCase):
         self.assertEqual(select_adaptive_effort("codex", "review", "complex", DEFAULT_OFFICE_SETTINGS), "medium")
         self.assertEqual(select_adaptive_effort("claude", "review", "complex", DEFAULT_OFFICE_SETTINGS), "low")
 
+    def test_quota_guards_cover_all_8_exhaustion_combinations(self) -> None:
+        from itertools import product
+        from critter_hq.core.policy import (
+            apply_quota_guards,
+            evaluate_provider_quotas,
+            is_quota_exhausted_error,
+            plan_quota_reroute,
+        )
+
+        # Runtime error detection
+        self.assertTrue(is_quota_exhausted_error("HTTP 429 Too Many Requests"))
+        self.assertTrue(is_quota_exhausted_error("You hit your usage limit. Resets in 2h."))
+        self.assertFalse(is_quota_exhausted_error("SyntaxError: unexpected EOF"))
+
+        def _make_q(pct_map: dict[str, float]) -> dict[str, dict]:
+            return {
+                p: {
+                    "available": True,
+                    "five_hour": {"remaining_percent": pct},
+                    "weekly": {"remaining_percent": 80.0},
+                }
+                for p, pct in pct_map.items()
+            }
+
+        # Verify ALL 2^3 = 8 combinations of paid provider exhaustion!
+        seen_modes: set[str] = set()
+        for g_out, c_out, k_out in product((False, True), repeat=3):
+            pcts = {
+                "gemini": 2.0 if g_out else 80.0,
+                "codex": 0.0 if c_out else 80.0,
+                "claude": 4.5 if k_out else 80.0,
+            }
+            qs = evaluate_provider_quotas(_make_q(pcts))
+            expected_ex = {p for p, out in (("gemini", g_out), ("codex", c_out), ("claude", k_out)) if out}
+            self.assertEqual(qs["exhausted"], expected_ex)
+            seen_modes.add(qs["mode"])
+
+            # apply_quota_guards must NEVER leave all providers disabled (qwen anchor always survives!)
+            eff = apply_quota_guards(DEFAULT_OFFICE_SETTINGS, qs)
+            for p in expected_ex:
+                self.assertFalse(eff["providers"][p]["enabled"])
+            self.assertTrue(any(eff["providers"][p]["enabled"] for p in ("qwen", "gemini", "codex", "claude")))
+            # Every routing entry must point at an ENABLED provider
+            for r in eff["routing"].values():
+                self.assertTrue(eff["providers"][r["provider"]]["enabled"])
+
+            plan = plan_quota_reroute(expected_ex)
+            self.assertEqual(plan["mode"], qs["mode"])
+            self.assertTrue(len(plan["edit_order"]) >= 1)
+
+        self.assertEqual(len(seen_modes), 8)
+
+        # Quota-Saver mode: <=20% steps effort down (medium -> low)
+        low_qs = evaluate_provider_quotas(_make_q({"gemini": 15.0, "codex": 80.0, "claude": 80.0}))
+        self.assertIn("gemini", low_qs["low"])
+        low_eff = apply_quota_guards(DEFAULT_OFFICE_SETTINGS, low_qs)
+        self.assertEqual(low_eff["providers"]["gemini"]["effort"], "low")
+
 
 if __name__ == "__main__":
     unittest.main()

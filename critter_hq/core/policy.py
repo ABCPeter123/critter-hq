@@ -15,6 +15,214 @@ DEFAULT_CLAUDE_MODEL = "claude-sonnet-5-5"
 HIGH_COST_EFFORTS = frozenset({"high", "xhigh", "max", "ultra", "persistent"})
 VALID_MODES = ("read-only", "edit", "full")
 CIRCUIT_BREAKER_LIMIT = 3
+QUOTA_EXHAUSTED_PCT = 5.0
+QUOTA_LOW_PCT = 20.0
+QUOTA_COOLDOWN_S = 15 * 60.0
+
+QUOTA_ERROR_PATTERNS = (
+    "quota",
+    "rate limit",
+    "rate_limit",
+    "429",
+    "too many requests",
+    "usage limit",
+    "limit reached",
+    "hit your limit",
+    "insufficient_quota",
+    "out of credits",
+    "credit balance",
+    "exhausted",
+    "exceeded your current",
+)
+
+
+def is_quota_exhausted_error(error_text: str) -> bool:
+    """Return True if a runtime CLI error indicates exhausted credits, 5h/weekly quota, or 429 rate limiting."""
+    low = (error_text or "").lower()
+    return any(pat in low for pat in QUOTA_ERROR_PATTERNS)
+
+
+def _step_down_effort(effort: str) -> str:
+    e = (effort or "low").strip().lower()
+    if e in ("high", "xhigh", "max", "ultra"):
+        return "medium"
+    if e == "medium":
+        return "low"
+    return e
+
+
+def evaluate_provider_quotas(
+    subscription_quotas: dict[str, Any] | None,
+    *,
+    cooldown_until: dict[str, float] | None = None,
+    now_epoch: float | None = None,
+) -> dict[str, Any]:
+    """Classify every paid provider as healthy / low (<=20%) / exhausted (<=5% or in runtime 429 cooldown)."""
+    import time as _time
+
+    now_ts = _time.time() if now_epoch is None else now_epoch
+    quotas = subscription_quotas if isinstance(subscription_quotas, dict) else {}
+    cd = cooldown_until if isinstance(cooldown_until, dict) else {}
+
+    exhausted: set[str] = set()
+    low: set[str] = set()
+    remaining_pct: dict[str, float | None] = {"qwen": 100.0}
+    reasons: dict[str, str] = {}
+
+    for prov in ("gemini", "codex", "claude"):
+        q = quotas.get(prov) if isinstance(quotas.get(prov), dict) else {}
+        min_rem: float | None = None
+        if q.get("available"):
+            vals: list[float] = []
+            for win_key in ("five_hour", "weekly"):
+                w = q.get(win_key)
+                if isinstance(w, dict) and w.get("remaining_percent") is not None:
+                    vals.append(float(w["remaining_percent"]))
+            if vals:
+                min_rem = min(vals)
+        remaining_pct[prov] = min_rem
+
+        cd_exp = float(cd.get(prov) or 0.0)
+        if cd_exp > now_ts:
+            # If live telemetry now clearly shows recovered quota (>10%), honor the reset immediately!
+            if min_rem is not None and min_rem > 10.0:
+                pass
+            else:
+                exhausted.add(prov)
+                wait_m = max(1, int((cd_exp - now_ts + 59) // 60))
+                reasons[prov] = f"runtime limit hit (cooldown ~{wait_m}m)"
+                continue
+
+        if min_rem is not None:
+            if min_rem <= QUOTA_EXHAUSTED_PCT:
+                exhausted.add(prov)
+                reasons[prov] = f"quota critical ({min_rem:.1f}% left)"
+            elif min_rem <= QUOTA_LOW_PCT:
+                low.add(prov)
+                reasons[prov] = f"quota low ({min_rem:.1f}% left — Quota-Saver)"
+
+    # Deterministic mode label for all 2^3 = 8 paid-exhaustion combinations
+    g_out = "gemini" in exhausted
+    c_out = "codex" in exhausted
+    k_out = "claude" in exhausted
+    if g_out and c_out and k_out:
+        mode = "all_paid_exhausted_local_only"
+    elif g_out and c_out:
+        mode = "survival_mochi_claude"
+    elif g_out and k_out:
+        mode = "codex_and_mochi"
+    elif c_out and k_out:
+        mode = "gemini_and_mochi"
+    elif g_out:
+        mode = "codex_first_no_gemini"
+    elif c_out:
+        mode = "gemini_first_no_codex"
+    elif k_out:
+        mode = "optimal_no_claude_reserve"
+    else:
+        mode = "optimal_all_healthy"
+
+    return {
+        "exhausted": exhausted,
+        "low": low,
+        "remaining_pct": remaining_pct,
+        "reasons": reasons,
+        "mode": mode,
+    }
+
+
+def plan_quota_reroute(exhausted_paid: set[str]) -> dict[str, Any]:
+    """Explicit deterministic rerouting plan for EVERY combination of {gemini, codex, claude} exhaustion."""
+    ex = frozenset(p for p in exhausted_paid if p in ("gemini", "codex", "claude"))
+    table: dict[frozenset[str], dict[str, Any]] = {
+        frozenset(): {
+            "mode": "optimal_all_healthy",
+            "edit_order": ["gemini", "codex", "qwen", "claude"],
+            "review_order": ["codex", "gemini", "qwen", "claude"],
+            "note": "All providers healthy (Nova edit, Bolt review, Mochi Q&A/search, Sage reserve).",
+        },
+        frozenset({"claude"}): {
+            "mode": "optimal_no_claude_reserve",
+            "edit_order": ["gemini", "codex", "qwen"],
+            "review_order": ["codex", "gemini", "qwen"],
+            "note": "Claude exhausted — routine pipeline unaffected (Sage skipped on escalation).",
+        },
+        frozenset({"gemini"}): {
+            "mode": "codex_first_no_gemini",
+            "edit_order": ["codex", "qwen", "claude"],
+            "review_order": ["qwen", "claude", "codex"],
+            "note": "Gemini exhausted — auto-rerouting edits to Bolt (Codex), reviews to Mochi (or Sage reserve).",
+        },
+        frozenset({"codex"}): {
+            "mode": "gemini_first_no_codex",
+            "edit_order": ["gemini", "qwen", "claude"],
+            "review_order": ["qwen", "claude", "gemini"],
+            "note": "Codex exhausted — auto-rerouting reviews to Mochi (or Sage reserve), edits stay on Nova (Gemini).",
+        },
+        frozenset({"gemini", "claude"}): {
+            "mode": "codex_and_mochi",
+            "edit_order": ["codex", "qwen"],
+            "review_order": ["qwen", "codex"],
+            "note": "Gemini + Claude exhausted — Bolt (Codex) edits, Mochi (local free) reviews & searches.",
+        },
+        frozenset({"codex", "claude"}): {
+            "mode": "gemini_and_mochi",
+            "edit_order": ["gemini", "qwen"],
+            "review_order": ["qwen", "gemini"],
+            "note": "Codex + Claude exhausted — Nova (Gemini) edits, Mochi (local free) reviews & searches.",
+        },
+        frozenset({"gemini", "codex"}): {
+            "mode": "survival_mochi_claude",
+            "edit_order": ["qwen", "claude"],
+            "review_order": ["claude", "qwen"],
+            "note": "Gemini + Codex exhausted — Survival mode: Mochi edits first (free), Sage (Claude low) backs up & reviews.",
+        },
+        frozenset({"gemini", "codex", "claude"}): {
+            "mode": "all_paid_exhausted_local_only",
+            "edit_order": ["qwen"],
+            "review_order": ["qwen"],
+            "note": "All paid quotas exhausted — 100% Free Local Mode: Mochi + Pip 0-tok CI handle everything safely!",
+        },
+    }
+    return table[ex]
+
+
+def apply_quota_guards(settings: dict[str, Any], quota_status: dict[str, Any] | None) -> dict[str, Any]:
+    """Return a non-mutating copy of settings with exhausted providers skipped and low providers stepped down."""
+    cfg = merge_office_settings(settings)
+    if not quota_status:
+        return cfg
+    exhausted: set[str] = set(quota_status.get("exhausted") or ())
+    low: set[str] = set(quota_status.get("low") or ())
+
+    for prov in exhausted:
+        if prov in cfg["providers"]:
+            cfg["providers"][prov]["enabled"] = False
+    for prov in low:
+        if prov in cfg["providers"] and prov not in exhausted:
+            cfg["providers"][prov]["effort"] = _step_down_effort(cfg["providers"][prov]["effort"])
+
+    # Unexhaustible anchor: if EVERY provider ends up disabled/exhausted, force free local Qwen ON so nothing crashes!
+    if not any(cfg["providers"].get(p, {}).get("enabled") for p in ("qwen", "gemini", "codex", "claude")):
+        cfg["providers"]["qwen"]["enabled"] = True
+
+    # Repair routing entries pointing at exhausted providers using the 8-combination reroute matrix
+    paid_exhausted = {p for p in exhausted if p in ("gemini", "codex", "claude")}
+    plan = plan_quota_reroute(paid_exhausted)
+    for task_type, rule in list(cfg["routing"].items()):
+        r_prov = rule.get("provider")
+        if r_prov in exhausted:
+            order = plan["review_order"] if task_type == "review" else plan["edit_order"]
+            chosen = next((p for p in order if cfg["providers"].get(p, {}).get("enabled")), "qwen")
+            p_cfg = cfg["providers"][chosen]
+            cfg["routing"][task_type] = {
+                "provider": chosen,
+                "model": p_cfg["model"],
+                "effort": "local" if chosen == "qwen" else p_cfg["effort"],
+            }
+        elif r_prov in low:
+            cfg["routing"][task_type]["effort"] = _step_down_effort(rule.get("effort") or "low")
+    return cfg
 
 TASK_TYPES = ("coding", "analysis", "review", "architecture")
 PIPELINE_STAGES = ("search", "plan", "edit", "test", "review")

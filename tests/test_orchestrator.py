@@ -318,6 +318,40 @@ class TestOrchestrator(unittest.TestCase):
         res_cap = orch.execute_run(office_id=oid, run_id=run_cap["run_id"], allow_high_cost=False)
         self.assertEqual(res_cap["status"], "completed")
 
+    def test_runtime_quota_429_triggers_cooldown_and_auto_reroute(self) -> None:
+        from critter_hq.runners.cli_runner import RunResult
+
+        class _QuotaFailRunner(FakeRunner):
+            def execute(self, **kwargs):
+                self.calls.append(kwargs)
+                if kwargs["agent"] == "gemini":
+                    return RunResult(
+                        ok=False, agent="gemini", model=kwargs.get("model") or "gemini-4-hydrogen",
+                        effort=kwargs.get("effort") or "low", exit_code=1, duration_s=0.1,
+                        output="", stderr_tail="HTTP 429: You hit your usage limit. Resets in 3h.",
+                    )
+                return RunResult(
+                    ok=True, agent=kwargs["agent"], model=kwargs.get("model") or "local-agent",
+                    effort=kwargs.get("effort") or "local", exit_code=0, duration_s=0.1,
+                    output="APPROVED\nRerouted cleanly.",
+                )
+
+        runner = _QuotaFailRunner()
+        # Live telemetry reports healthy initially, then Gemini throws a runtime 429!
+        orch = OfficeOrchestrator(self.store, runner=runner)
+        oid = self.office["office_id"]
+        run, _ = orch.plan_tasks(office_id=oid, objective="Fix the login validation check", strategy="auto", mode="edit")
+        res = orch.execute_run(office_id=oid, run_id=run["run_id"])
+        self.assertEqual(res["status"], "completed")
+        self.assertIn("gemini", orch._quota_cooldowns)
+        msgs = [m["body"] for m in self.store.list_messages(oid, limit=30)]
+        self.assertTrue(any("Quota guard" in m for m in msgs))
+        # On the very next run, proactive guard skips Gemini completely!
+        runner2 = FakeRunner()
+        orch.runner = runner2
+        run2, tasks2 = orch.plan_tasks(office_id=oid, objective="Fix another bug in app.py", strategy="auto", mode="edit")
+        self.assertNotEqual(tasks2[0]["assigned_agent"].split("|")[0], "gemini")
+
 
 if __name__ == "__main__":
     unittest.main()
