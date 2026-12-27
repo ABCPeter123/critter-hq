@@ -305,6 +305,27 @@ def qwen_slot_lock(timeout_s: float = 180.0):
             pass
 
 
+def _kill_process_tree(pid: int) -> None:
+    """Force-kill a subprocess and ALL its descendants (fixes Windows .cmd -> node -> codex zombies!)."""
+    if pid <= 0:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:
+            pass
+    else:
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+
+
 def _extract_stream_progress(obj: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None, int, int]:
     """Parse one NDJSON event line from qwen / codex / agy into (progress_event, final_text, in_tok, out_tok)."""
     etype = str(obj.get("type") or "")
@@ -687,6 +708,8 @@ class HeadlessCLIRunner:
                     nonlocal in_tokens, out_tokens, loop_broken, saw_json_stream
                     assert proc.stdout is not None
                     for raw_line in proc.stdout:
+                        if timed_out or cancelled or loop_broken:
+                            break
                         line = raw_line.rstrip("\r\n")
                         stdout_lines.append(line)
                         stripped = line.strip()
@@ -710,7 +733,7 @@ class HeadlessCLIRunner:
                             ev["elapsed_s"] = round(time.monotonic() - t0, 1)
                             ev["pid"] = pid
                             stream_events.append(ev)
-                            if on_progress:
+                            if on_progress and not (timed_out or cancelled or loop_broken):
                                 on_progress(ev)
                             if ev.get("kind") in ("init", "tool", "result"):
                                 _flush_log(finished=False)
@@ -724,10 +747,8 @@ class HeadlessCLIRunner:
                                         stderr_lines.append(
                                             f"Aborted repetitive tool loop: {ev.get('tool')} called {cnt} times with identical arguments."
                                         )
-                                        try:
-                                            proc.kill()
-                                        except OSError:
-                                            pass
+                                        _kill_process_tree(pid)
+                                        break
                                 else:
                                     last_tool_sig[0] = sig
                                     last_tool_sig[1] = "1"
@@ -743,11 +764,11 @@ class HeadlessCLIRunner:
                     now = time.monotonic()
                     if cancel_event and cancel_event.is_set():
                         cancelled = True
-                        proc.terminate()
+                        _kill_process_tree(pid)
                         break
                     if now >= deadline:
                         timed_out = True
-                        proc.kill()
+                        _kill_process_tree(pid)
                         break
                     if (now - last_hb) >= 12.0:
                         last_hb = now
@@ -764,7 +785,7 @@ class HeadlessCLIRunner:
                 try:
                     proc.wait(timeout=3)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
+                    _kill_process_tree(pid)
                 t_out.join(timeout=2)
                 t_err.join(timeout=2)
                 exit_code = 124 if timed_out else (130 if cancelled else int(proc.returncode or 0))
@@ -824,8 +845,8 @@ class HeadlessCLIRunner:
                 pass
 
 
-def run_deterministic_test_stage(workspace: Path, *, timeout_s: int = 90) -> dict[str, Any]:
-    """Tier-0 zero-LLM-token deterministic test runner (auto-detects CI script, unittest, or syntax check)."""
+def run_deterministic_test_stage(workspace: Path, *, timeout_s: int = 45) -> dict[str, Any]:
+    """Tier-0 zero-LLM-token fast deterministic test runner (CI script, targeted changed tests, or syntax check)."""
     t0 = time.monotonic()
     py = shutil.which("python") or sys.executable
     if os.name == "nt":
@@ -835,12 +856,38 @@ def run_deterministic_test_stage(workspace: Path, *, timeout_s: int = 90) -> dic
 
     cmd: list[str]
     label: str
+    root_tests = list(workspace.glob("test_*.py"))
+    dir_tests = list((workspace / "tests").glob("test_*.py")) if (workspace / "tests").is_dir() else []
+    all_tests = root_tests + dir_tests
+
     if (workspace / "scripts" / "ci.py").is_file():
         cmd = [py, "-B", "scripts/ci.py"]
         label = "python -B scripts/ci.py"
-    elif (workspace / "tests").is_dir() or list(workspace.glob("test_*.py")):
+    elif (workspace / "jarvis_ci.py").is_file():
+        cmd = [py, "-B", "jarvis_ci.py", "static"]
+        label = "python -B jarvis_ci.py static"
+    elif all_tests and len(all_tests) <= 15:
         cmd = [py, "-B", "-m", "unittest", "discover", "-v"]
         label = "python -B -m unittest discover -v"
+    elif all_tests:
+        # Large repo (>15 test files): run ONLY targeted tests matching changed files + py_compile so we NEVER hang 120s!
+        diff_info = get_git_diff_summary(workspace, max_chars=200)
+        changed = [f for f in diff_info.get("changed_files", []) if f]
+        stems = {Path(f).stem.lower() for f in changed}
+        matched = [
+            str(p.relative_to(workspace))
+            for p in all_tests
+            if any(st in p.stem.lower() or p.stem.lower().replace("test_", "") in st for st in stems if len(st) >= 3)
+        ][:6]
+        changed_py = [f for f in changed if f.endswith(".py") and (workspace / f).is_file()]
+        if matched:
+            cmd = [py, "-B", "-m", "unittest", "-v", *matched]
+            label = f"python -B -m unittest -v {' '.join(matched)}"
+        elif changed_py:
+            cmd = [py, "-B", "-m", "py_compile", *changed_py]
+            label = f"python -B -m py_compile ({len(changed_py)} changed file(s))"
+        else:
+            return {"ok": True, "command": "(no changed Python tests)", "output": "No changed Python files to test.", "duration_s": 0.0}
     elif (workspace / "package.json").is_file() and shutil.which("npm"):
         cmd = [shutil.which("npm") or "npm", "test"]
         label = "npm test"

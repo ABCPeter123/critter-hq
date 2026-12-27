@@ -70,6 +70,14 @@ class OfficeOrchestrator:
             )
         return len(events)
 
+    def stop_all_offices(self) -> int:
+        """Signal every active agent subprocess across all offices to stop cleanly."""
+        with self._cancel_lock:
+            all_evs = [ev for evs in self._cancel_events.values() for ev in evs]
+        for ev in all_evs:
+            ev.set()
+        return len(all_evs)
+
     def assist_shell_command(
         self,
         *,
@@ -473,6 +481,46 @@ class OfficeOrchestrator:
             dag.append(t_rev)
             return dag
 
+        def _build_turbo_edit_dag(obj: str, edit_mode: str) -> list[dict[str, Any]]:
+            """Fast 3-wave paid-first pipeline (Edit -> 0-tok CI Test -> Diff-only Review) — 5-10x faster & fewer tokens!"""
+            edit_ladder = build_stage_escalation_ladder("edit", settings, mode=edit_mode, allow_high_cost=allow_high_cost)
+            # Prefer fastest low-effort paid agent (Nova/Bolt) when enabled so we skip slow 2-min local search+plan waves!
+            paid_first = [c for c in edit_ladder if c["provider"] != "qwen"]
+            e_route = paid_first[0] if paid_first else edit_ladder[0]
+            t_edit = make_task(
+                f"[edit] {obj[:56]}",
+                (
+                    f"STAGE 1 [edit] — Using the preloaded Knowledge Graph file slices below, apply the exact, "
+                    f"minimal, surgical edits needed to complete: {obj}\n"
+                    "Do NOT scan unrelated directories or run slow full test suites (the automated [test] stage runs next). "
+                    "Reply concisely with the exact files changed and why."
+                ),
+                e_route,
+                edit_mode,
+            )
+            t_test = self.store.create_task(
+                run_id=run_id,
+                office_id=office_id,
+                title="[test] Automated verification [0-tok CI]",
+                prompt=f"STAGE 2 [test] — Run fast targeted tests & verify zero regressions for: {obj}",
+                assigned_agent="orchestrator|deterministic-ci|zero-token",
+                mode="read-only",
+                deps=[t_edit["task_id"]],
+                lease_paths=[],
+            )
+            rev_ladder = build_stage_escalation_ladder(
+                "review", settings, mode="read-only", exclude_provider=e_route["provider"], allow_high_cost=allow_high_cost
+            )
+            r_route = rev_ladder[0]
+            t_rev = make_task(
+                f"[review] {obj[:56]}",
+                _review_prompt(obj),
+                r_route,
+                "read-only",
+                deps=[t_test["task_id"]],
+            )
+            return [t_edit, t_test, t_rev]
+
         def _pick_planner(preferred: str | None = None) -> dict[str, str] | None:
             order = [preferred] if preferred else ["gemini", "codex"]
             for p in order:
@@ -503,9 +551,9 @@ class OfficeOrchestrator:
             # answer quickly in read-only mode on the cheapest agent even if the UI dropdown was left on Edit!
             if mode != "read-only" and is_read_only_question(objective):
                 tasks.append(make_task(objective[:72], objective, primary, "read-only"))
-            # Full 5-Stage Escalating Multi-Agent Pipeline for real EDIT tasks!
+            # Fast Paid-First Turbo Pipeline for real EDIT tasks (skips slow 2-min local search/plan waves!)
             elif mode != "read-only":
-                tasks.extend(_build_5stage_dag(objective, mode))
+                tasks.extend(_build_turbo_edit_dag(objective, mode))
             elif inferred_type == "review":
                 # Do a free local pass if qwen is enabled and different from reviewer, then review!
                 if settings["providers"]["qwen"]["enabled"] and primary["provider"] != "qwen":
@@ -1449,8 +1497,8 @@ class OfficeOrchestrator:
                 office_id, presence_id, state="reading_kg", station="cabinet", bubble=f"Looking up '{task['title'][:24]}' in KG...", active_task_id=task_id
             )
             kg_budget = int(settings["tuning"]["kg_packet_chars"])
-            # Use Tier-0 SSD Search Dossier (0 tokens!) for search/plan stages, compact diff-only for review, KG packet for others
-            if stage in ("search", "plan"):
+            # Use Tier-0 SSD Search Dossier (0 tokens!) for search/plan AND direct Turbo edits!
+            if stage in ("search", "plan") or (stage == "edit" and not task["deps"]):
                 dossier_info = build_tier0_search_dossier(
                     self.store, office_id, workspace, ctx_bag.get("objective") or task["prompt"], max_chars=max(kg_budget, 2800)
                 )

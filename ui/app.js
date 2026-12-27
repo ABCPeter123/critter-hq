@@ -670,6 +670,15 @@
     if (!currentOfficeId) return;
     await fetch(`/api/offices/${currentOfficeId}/demo`, { method: "POST" });
   });
+  document.getElementById("btnPowerOff").addEventListener("click", async () => {
+    if (!confirm("Stop all CritterHQ tasks, close the local Qwen model, and shut down CritterHQ?")) return;
+    try {
+      await fetch("/api/system/shutdown", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ stop_qwen: true }) });
+    } catch {}
+    if (sse) { sse.close(); sse = null; }
+    officeSubtitle.textContent = "CritterHQ & Qwen stopped cleanly — restart with start_critter_hq.ps1";
+    awakeCount.textContent = "Powered off";
+  });
 
   document.querySelectorAll(".mode-pill").forEach((btn) => {
     btn.addEventListener("click", async () => {

@@ -80,6 +80,8 @@ body {
 .btn-cream:hover { background: #f8e3be; }
 .btn-warm { background: var(--warm); color: #fffdf9; border-color: #d68b2c; box-shadow: 0 3px 10px rgba(230, 157, 62, 0.25); }
 .btn-warm:hover { background: var(--warm-hover); }
+.btn-danger { background: #fbe9ec; border-color: #e4b5bf; color: #8c263b; }
+.btn-danger:hover { background: #f7d8de; }
 .btn-xs { padding: 4px 10px; font-size: 11.5px; }
 
 .kg-pill {

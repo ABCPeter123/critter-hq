@@ -258,6 +258,22 @@ def _make_handler(app: CritterApp):
                 res = restart_qwen_server()
                 self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_GATEWAY, res)
                 return
+            if path == "/api/system/shutdown":
+                stopped_runs = app.orchestrator.stop_all_offices()
+                stop_qwen = bool(body.get("stop_qwen", True))
+                qwen_res = stop_qwen_server() if stop_qwen else {"ok": True, "skipped": True}
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "stopped_runs": stopped_runs,
+                        "qwen": qwen_res,
+                        "message": "CritterHQ and local Qwen server shutting down cleanly.",
+                    },
+                )
+                srv_ref = self.server
+                threading.Timer(0.35, srv_ref.shutdown).start()
+                return
 
             if path == "/api/offices":
                 name = str(body.get("name") or "").strip()

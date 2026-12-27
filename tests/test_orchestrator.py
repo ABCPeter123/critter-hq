@@ -120,28 +120,35 @@ class TestOrchestrator(unittest.TestCase):
             strategy="auto",
             mode="edit",
         )
-        # Full 5-stage pipeline when all 3 agents are enabled:
-        # Wave 1 (parallel): [search] qwen + [plan] gemini + [plan] checks codex
-        # Wave 2: [edit] qwen (lowest tier first!)
-        # Wave 3: [test] orchestrator (0-token deterministic CI)
-        # Wave 4: [review] independent paid verifier
+        # Fast Turbo Paid-First Pipeline for default 'auto' edits:
+        # Wave 1: [edit] directly on fast paid agent (codex/gemini low) with Tier-0 KG slices
+        # Wave 2: [test] orchestrator (0-token fast targeted CI)
+        # Wave 3: [review] independent diff-only verifier (different provider from editor!)
         titles = [t["title"] for t in tasks]
-        self.assertTrue(any(t.startswith("[search]") for t in titles))
-        self.assertTrue(any(t.startswith("[plan]") for t in titles))
-        self.assertTrue(any(t.startswith("[edit]") for t in titles))
-        self.assertTrue(any(t.startswith("[test]") for t in titles))
-        self.assertTrue(any(t.startswith("[review]") for t in titles))
-        # Wave 1 has all 3 agents (qwen, gemini, codex) with zero deps -> all 3 wake in parallel!
-        wave1_agents = {t["assigned_agent"].split("|")[0] for t in tasks if not t["deps"]}
-        self.assertEqual(wave1_agents, {"qwen", "gemini", "codex"})
+        self.assertEqual(len(tasks), 3)
+        self.assertTrue(titles[0].startswith("[edit]"))
+        self.assertTrue(titles[1].startswith("[test]"))
+        self.assertTrue(titles[2].startswith("[review]"))
+        edit_prov = tasks[0]["assigned_agent"].split("|")[0]
+        rev_prov = tasks[2]["assigned_agent"].split("|")[0]
+        self.assertIn(edit_prov, {"codex", "gemini"})
+        self.assertNotEqual(edit_prov, rev_prov)
 
         res = orch.execute_run(office_id=oid, run_id=run["run_id"])
         self.assertEqual(res["status"], "completed")
         edit_calls = [c for c in runner.calls if c["mode"] == "edit"]
         self.assertEqual(len(edit_calls), 1)
-        self.assertEqual(edit_calls[0]["agent"], "qwen")
-        self.assertIn("TEAMMATE HANDOFF", str(edit_calls[0]["prompt"]))
-        self.assertIn("Apply the exact TARGET -> REPLACEMENT edits", str(edit_calls[0]["prompt"]))
+        self.assertEqual(edit_calls[0]["agent"], edit_prov)
+
+        # Explicit '5-stage' strategy still wakes all 3 agents in parallel Wave 1 -> Mochi edit -> test -> review
+        _, tasks_5 = orch.plan_tasks(
+            office_id=oid,
+            objective="i want luna and terra for codex and move subagent option to pip tab",
+            strategy="5-stage",
+            mode="edit",
+        )
+        wave1_agents = {t["assigned_agent"].split("|")[0] for t in tasks_5 if not t["deps"]}
+        self.assertEqual(wave1_agents, {"qwen", "gemini", "codex"})
 
         # Pure questions auto-downgrade to a single fast read-only answer even when UI mode is 'edit'!
         run_q, tasks_q = orch.plan_tasks(
