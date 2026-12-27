@@ -10,6 +10,7 @@ DEFAULT_QWEN_BASE_URL = "http://127.0.0.1:8081/v1"
 DEFAULT_QWEN_MODEL = "local-agent"
 DEFAULT_CODEX_MODEL = "gpt-6.2-sol"
 DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+DEFAULT_CLAUDE_MODEL = "claude-sonnet-5-5"
 
 HIGH_COST_EFFORTS = frozenset({"high", "xhigh", "max", "ultra", "persistent"})
 VALID_MODES = ("read-only", "edit", "full")
@@ -37,6 +38,12 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "models": ["gemini-4-hydrogen", "gemini-helium", "gemini-4-carbon", "gemini-4-neon"],
         "efforts": ["low", "medium", "high"],
     },
+    "claude": {
+        "label": "Sage (Claude / Antigravity)",
+        "cost_tier": "Paid (5h rolling quota)",
+        "models": ["claude-sonnet-5-5", "claude-opus-5-5"],
+        "efforts": ["low", "medium", "high"],
+    },
 }
 
 DEFAULT_OFFICE_SETTINGS: dict[str, Any] = {
@@ -44,12 +51,13 @@ DEFAULT_OFFICE_SETTINGS: dict[str, Any] = {
         "qwen": {"enabled": True, "model": DEFAULT_QWEN_MODEL, "effort": "local", "max_parallel": 1},
         "codex": {"enabled": True, "model": DEFAULT_CODEX_MODEL, "effort": "low", "max_parallel": 2},
         "gemini": {"enabled": True, "model": DEFAULT_GEMINI_MODEL, "effort": "low", "max_parallel": 2},
+        "claude": {"enabled": True, "model": DEFAULT_CLAUDE_MODEL, "effort": "low", "max_parallel": 2},
     },
     "routing": {
         "coding": {"provider": "qwen", "model": DEFAULT_QWEN_MODEL, "effort": "local"},
         "analysis": {"provider": "qwen", "model": DEFAULT_QWEN_MODEL, "effort": "local"},
-        "review": {"provider": "gemini", "model": DEFAULT_GEMINI_MODEL, "effort": "low"},
-        "architecture": {"provider": "codex", "model": DEFAULT_CODEX_MODEL, "effort": "low"},
+        "review": {"provider": "claude", "model": DEFAULT_CLAUDE_MODEL, "effort": "low"},
+        "architecture": {"provider": "claude", "model": DEFAULT_CLAUDE_MODEL, "effort": "low"},
     },
     "tuning": {
         "kg_packet_chars": 2200,
@@ -69,6 +77,8 @@ AGENT_ALIASES: dict[str, str] = {
     "antigravity": "gemini",
     "agy": "gemini",
     "nova": "gemini",
+    "claude": "claude",
+    "sage": "claude",
     "orchestrator": "orchestrator",
     "pip": "orchestrator",
 }
@@ -77,7 +87,7 @@ AGENT_ALIASES: dict[str, str] = {
 def normalize_agent(name: str) -> str:
     key = name.strip().lower()
     if key not in AGENT_ALIASES:
-        raise ValueError(f"Unknown agent {name!r}. Valid agents: qwen, codex, gemini, orchestrator.")
+        raise ValueError(f"Unknown agent {name!r}. Valid agents: qwen, codex, gemini, claude, orchestrator.")
     return AGENT_ALIASES[key]
 
 
@@ -108,7 +118,7 @@ def merge_office_settings(saved: dict[str, Any] | None) -> dict[str, Any]:
 def validate_cost_policy(agent: str, effort: str, allow_high_cost: bool = False) -> None:
     """Block high-spend reasoning efforts on paid agents unless explicitly opted in."""
     norm = normalize_agent(agent)
-    if norm in ("codex", "gemini") and effort.strip().lower() in HIGH_COST_EFFORTS and not allow_high_cost:
+    if norm in ("codex", "gemini", "claude") and effort.strip().lower() in HIGH_COST_EFFORTS and not allow_high_cost:
         raise ValueError(
             f"Effort {effort!r} for paid agent {norm!r} is blocked by cost policy. "
             "Use effort='low' (or enable 'Allow High-Cost Effort' in Monitor / Pip settings)."
@@ -182,7 +192,7 @@ def resolve_route(
         return {"provider": chosen_prov, "model": model, "effort": effort, "task_type": task_type}
 
     # Deterministic fallback across ONLY enabled providers (prefers local free Qwen first!)
-    for fallback in ("qwen", "gemini", "codex"):
+    for fallback in ("qwen", "gemini", "claude", "codex"):
         if providers.get(fallback, {}).get("enabled", False):
             p_cfg = providers[fallback]
             model = (model_override or p_cfg["model"]).strip()
@@ -190,7 +200,7 @@ def resolve_route(
             validate_cost_policy(fallback, effort, allow_high_cost=high_ok)
             return {"provider": fallback, "model": model, "effort": effort, "task_type": task_type}
 
-    raise ValueError("All agents (Qwen, Codex, Gemini) are disabled in this office. Enable at least one in the Pip tab.")
+    raise ValueError("All agents (Qwen, Codex, Gemini, Claude) are disabled in this office. Enable at least one in the Pip tab.")
 
 
 def build_stage_escalation_ladder(
@@ -213,7 +223,7 @@ def build_stage_escalation_ladder(
     cfg = merge_office_settings(settings)
     providers = cfg["providers"]
     high_ok = cfg["tuning"]["allow_high_cost"] if allow_high_cost is None else allow_high_cost
-    enabled = {p for p in ("qwen", "gemini", "codex") if providers.get(p, {}).get("enabled", False)}
+    enabled = {p for p in ("qwen", "gemini", "claude", "codex") if providers.get(p, {}).get("enabled", False)}
     if not enabled:
         return []
 
@@ -227,7 +237,7 @@ def build_stage_escalation_ladder(
         p_cfg = providers[prov]
         mod = (model_ovr or p_cfg["model"]).strip()
         eff = "local" if prov == "qwen" else (effort_ovr or p_cfg["effort"] or "low").strip()
-        if prov in ("codex", "gemini") and eff.lower() in HIGH_COST_EFFORTS and not high_ok:
+        if prov in ("codex", "gemini", "claude") and eff.lower() in HIGH_COST_EFFORTS and not high_ok:
             eff = "medium"
         return {"tier": tier, "provider": prov, "model": mod, "effort": eff, "stage": st}
 
@@ -236,6 +246,7 @@ def build_stage_escalation_ladder(
         raw_candidates = [
             _entry(1, "qwen"),
             _entry(2, "gemini", effort_ovr="low"),
+            _entry(2, "claude", effort_ovr="low"),
             _entry(2, "codex", effort_ovr="low"),
         ]
     elif st == "plan":
@@ -243,12 +254,15 @@ def build_stage_escalation_ladder(
             raw_candidates = [
                 _entry(1, "qwen"),
                 _entry(2, "gemini", effort_ovr="low"),
+                _entry(2, "claude", effort_ovr="low"),
                 _entry(2, "codex", effort_ovr="low"),
             ]
         else:
             raw_candidates = [
+                _entry(2, "claude", effort_ovr="low"),
                 _entry(2, "gemini", effort_ovr="low"),
                 _entry(2, "codex", effort_ovr="low"),
+                _entry(3, "claude", model_ovr="claude-sonnet-5-5", effort_ovr="medium"),
                 _entry(3, "gemini", model_ovr="gemini-helium", effort_ovr="medium"),
                 _entry(3, "codex", model_ovr="gpt-6.2-astra", effort_ovr="medium"),
                 _entry(1, "qwen"),
@@ -258,19 +272,26 @@ def build_stage_escalation_ladder(
             _entry(1, "qwen"),
             _entry(2, "codex", effort_ovr="low"),
             _entry(2, "gemini", effort_ovr="low"),
+            _entry(2, "claude", effort_ovr="low"),
+            _entry(3, "claude", model_ovr="claude-sonnet-5-5", effort_ovr="medium"),
             _entry(3, "codex", model_ovr="gpt-6.2-astra", effort_ovr="medium"),
             _entry(3, "gemini", model_ovr="gemini-helium", effort_ovr="medium"),
         ]
     elif st == "review":
         excl = normalize_agent(exclude_provider) if exclude_provider in AGENT_ALIASES else None
-        # Prefer an independent provider family (different from who wrote the edit!) at low effort
-        preferred = [p for p in ("codex", "gemini", "qwen") if p != excl]
+        # Prefer Sage (Claude) first as Architect & Reviewer (independent from editor!), then Codex, Gemini, Qwen
+        preferred = [p for p in ("claude", "codex", "gemini", "qwen") if p != excl]
         if excl and excl in enabled:
             preferred.append(excl)
         for idx, p in enumerate(preferred):
             raw_candidates.append(_entry(1 if p == "qwen" else (2 if idx < 2 else 3), p, effort_ovr="low"))
     else:
-        raw_candidates = [_entry(1, "qwen"), _entry(2, "gemini", effort_ovr="low"), _entry(2, "codex", effort_ovr="low")]
+        raw_candidates = [
+            _entry(1, "qwen"),
+            _entry(2, "gemini", effort_ovr="low"),
+            _entry(2, "claude", effort_ovr="low"),
+            _entry(2, "codex", effort_ovr="low"),
+        ]
 
     deduped: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()

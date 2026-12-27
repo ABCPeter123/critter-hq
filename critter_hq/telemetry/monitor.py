@@ -165,24 +165,16 @@ def _read_codex_quota(sessions_dir: Path | None = None, now_epoch: float | None 
     return {"available": False, "source": "codex-session", "error": "No Codex rate-limit snapshot found yet"}
 
 
-def _parse_agy_usage_json(raw_text: str, now_epoch: float | None = None) -> dict[str, Any]:
-    """Parse `agy usage --json` output into normalized 5-hour & weekly remaining quota objects."""
-    now_ts = time.time() if now_epoch is None else now_epoch
-    try:
-        doc = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
-        return {"available": False, "source": "agy-usage", "error": f"Invalid agy usage JSON: {exc}"}
-
-    groups = (((doc.get("command") or {}).get("data") or {}).get("groups")) or []
+def _parse_agy_group_quota(groups: list[Any], match_substr: str, default_label: str, now_ts: float) -> dict[str, Any]:
     target_group = None
     for g in groups:
-        if isinstance(g, dict) and "gemini" in str(g.get("name") or "").lower():
+        if isinstance(g, dict) and match_substr in str(g.get("name") or "").lower():
             target_group = g
             break
-    if target_group is None and groups and isinstance(groups[0], dict):
+    if target_group is None and match_substr == "gemini" and groups and isinstance(groups[0], dict):
         target_group = groups[0]
     if not target_group:
-        return {"available": False, "source": "agy-usage", "error": "No quota groups returned by agy usage"}
+        return {"available": False, "source": "agy-usage", "error": f"No {default_label} quota group returned by agy usage"}
 
     five_hour = None
     weekly = None
@@ -208,33 +200,58 @@ def _parse_agy_usage_json(raw_text: str, now_epoch: float | None = None) -> dict
     return {
         "available": True,
         "source": "agy-usage",
-        "plan_type": str(target_group.get("name") or "Gemini"),
+        "plan_type": str(target_group.get("name") or default_label),
         "as_of": dt.datetime.fromtimestamp(now_ts, tz=dt.timezone.utc).isoformat().replace("+00:00", "Z"),
         "five_hour": five_hour,
         "weekly": weekly,
     }
 
 
-def _read_gemini_quota(agy_exe: str | None = None, now_epoch: float | None = None) -> dict[str, Any]:
-    """Query `agy usage --json` for live Gemini 5-hour & weekly remaining subscription quotas."""
+def _parse_agy_usage_json(raw_text: str, now_epoch: float | None = None, *, group_key: str = "gemini") -> dict[str, Any]:
+    """Parse `agy usage --json` output into normalized 5-hour & weekly remaining quota objects."""
+    now_ts = time.time() if now_epoch is None else now_epoch
+    try:
+        doc = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        return {"available": False, "source": "agy-usage", "error": f"Invalid agy usage JSON: {exc}"}
+
+    groups = (((doc.get("command") or {}).get("data") or {}).get("groups")) or []
+    if group_key == "both":
+        return {
+            "gemini": _parse_agy_group_quota(groups, "gemini", "Gemini", now_ts),
+            "claude": _parse_agy_group_quota(groups, "claude", "Claude", now_ts),
+        }
+    return _parse_agy_group_quota(groups, group_key, group_key.title(), now_ts)
+
+
+def _read_agy_quotas(agy_exe: str | None = None, now_epoch: float | None = None) -> dict[str, dict[str, Any]]:
+    """Query `agy usage --json` once for BOTH Gemini AND Claude 5-hour & weekly subscription quotas."""
     exe = agy_exe or shutil.which("agy.exe") or shutil.which("agy")
     if not exe:
         fallback = Path(os.environ.get("LOCALAPPDATA", "")) / "agy" / "bin" / "agy.exe"
         if fallback.is_file():
             exe = str(fallback)
     if not exe:
-        return {"available": False, "source": "agy-usage", "error": "agy CLI not found"}
+        err = {"available": False, "source": "agy-usage", "error": "agy CLI not found"}
+        return {"gemini": err, "claude": dict(err)}
     try:
         kwargs: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 8.0, "encoding": "utf-8", "errors": "replace"}
         if sys.platform == "win32":
             kwargs["creationflags"] = _CREATE_NO_WINDOW
         proc = subprocess.run([exe, "usage", "--json"], **kwargs)
         if proc.returncode != 0 or not (proc.stdout or "").strip():
-            err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:160]
-            return {"available": False, "source": "agy-usage", "error": err}
-        return _parse_agy_usage_json(proc.stdout.strip(), now_epoch=now_epoch)
+            err_msg = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:160]
+            err = {"available": False, "source": "agy-usage", "error": err_msg}
+            return {"gemini": err, "claude": dict(err)}
+        return _parse_agy_usage_json(proc.stdout.strip(), now_epoch=now_epoch, group_key="both")
     except Exception as exc:
-        return {"available": False, "source": "agy-usage", "error": str(exc)[:160]}
+        err = {"available": False, "source": "agy-usage", "error": str(exc)[:160]}
+        return {"gemini": err, "claude": dict(err)}
+
+
+def _read_gemini_quota(agy_exe: str | None = None, now_epoch: float | None = None) -> dict[str, Any]:
+    """Query `agy usage --json` for live Gemini 5-hour & weekly remaining subscription quotas."""
+    return _read_agy_quotas(agy_exe=agy_exe, now_epoch=now_epoch)["gemini"]
 
 
 class TelemetryCollector:
@@ -401,7 +418,7 @@ class TelemetryCollector:
     def _refresh_gemini_quota_async(self) -> None:
         def _worker() -> None:
             try:
-                data = _read_gemini_quota()
+                data = _read_agy_quotas()
                 with self._lock:
                     self._cached_gemini_quota = (time.monotonic(), data)
             finally:
@@ -412,7 +429,7 @@ class TelemetryCollector:
             if self._gemini_refreshing:
                 return
             self._gemini_refreshing = True
-        threading.Thread(target=_worker, daemon=True, name="critter-gemini-quota").start()
+        threading.Thread(target=_worker, daemon=True, name="critter-agy-quota").start()
 
     def _get_subscription_quotas(self, *, force_refresh: bool = False) -> dict[str, Any]:
         now = time.monotonic()
@@ -433,16 +450,14 @@ class TelemetryCollector:
             self._refresh_gemini_quota_async()
 
         if gemini_entry:
-            gemini = gemini_entry[1]
+            agy_map = gemini_entry[1]
+            gemini = agy_map["gemini"] if "gemini" in agy_map else agy_map
+            claude = agy_map["claude"] if "claude" in agy_map else {"available": False, "loading": True, "source": "agy-usage"}
         else:
-            gemini = {
-                "available": False,
-                "loading": True,
-                "source": "agy-usage",
-                "error": "Fetching live Gemini quota...",
-            }
+            gemini = {"available": False, "loading": True, "source": "agy-usage", "error": "Fetching live Gemini quota..."}
+            claude = {"available": False, "loading": True, "source": "agy-usage", "error": "Fetching live Claude quota..."}
 
-        return {"codex": codex, "gemini": gemini}
+        return {"codex": codex, "gemini": gemini, "claude": claude}
 
     def snapshot(self, office_id: str | None = None, *, force_quota_refresh: bool = False) -> dict[str, Any]:
         now = time.monotonic()

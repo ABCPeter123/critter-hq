@@ -108,7 +108,7 @@ class TestOrchestrator(unittest.TestCase):
         self.assertEqual(len(despawned), 2)
         # Permanent crew remains intact after ephemeral sub-agents leave
         remaining = [p for p in self.store.get_office_presence(oid) if not p["profile"]["is_ephemeral"]]
-        self.assertEqual(len(remaining), 4)
+        self.assertEqual(len(remaining), 5)
 
     def test_auto_edit_uses_planner_blueprint_then_mochi(self) -> None:
         runner = FakeRunner()
@@ -148,7 +148,7 @@ class TestOrchestrator(unittest.TestCase):
             mode="edit",
         )
         wave1_agents = {t["assigned_agent"].split("|")[0] for t in tasks_5 if not t["deps"]}
-        self.assertEqual(wave1_agents, {"qwen", "gemini", "codex"})
+        self.assertEqual(wave1_agents, {"qwen", "claude", "gemini"})
 
         # Pure questions auto-downgrade to a single fast read-only answer even when UI mode is 'edit'!
         run_q, tasks_q = orch.plan_tasks(

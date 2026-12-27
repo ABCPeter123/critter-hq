@@ -618,7 +618,7 @@ class OfficeOrchestrator:
             else:
                 tasks.append(make_task(objective[:72], objective, coder_route, mode))
 
-        elif strategy_key in ("qwen-only", "qwen", "codex-only", "codex", "gemini-only", "gemini"):
+        elif strategy_key in ("qwen-only", "qwen", "codex-only", "codex", "gemini-only", "gemini", "claude-only", "claude"):
             explicit = strategy_key.replace("-only", "")
             route = resolve_route(
                 settings,
@@ -630,8 +630,8 @@ class OfficeOrchestrator:
             )
             tasks.append(make_task(objective[:72], objective, route, mode))
 
-        elif strategy_key in ("qwen-then-gemini", "qwen-then-codex"):
-            reviewer_prov = "gemini" if strategy_key.endswith("gemini") else "codex"
+        elif strategy_key in ("qwen-then-gemini", "qwen-then-codex", "qwen-then-claude"):
+            reviewer_prov = "gemini" if strategy_key.endswith("gemini") else ("claude" if strategy_key.endswith("claude") else "codex")
             first = resolve_route(settings, task_type="coding", explicit_provider="qwen")
             second = resolve_route(
                 settings,
@@ -653,7 +653,7 @@ class OfficeOrchestrator:
 
         elif strategy_key in ("parallel-team", "spawn-subagents"):
             # Fan out across up to 2 enabled providers (or 2 sub-agents on the enabled provider!)
-            enabled = [p for p in ("qwen", "gemini", "codex") if settings["providers"][p]["enabled"]]
+            enabled = [p for p in ("qwen", "gemini", "claude", "codex") if settings["providers"][p]["enabled"]]
             if not enabled:
                 raise ValueError("All agents are disabled in this office. Enable at least one in the Pip tab.")
             r1 = resolve_route(settings, task_type="analysis", explicit_provider=enabled[0])

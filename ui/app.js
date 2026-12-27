@@ -106,7 +106,7 @@
 
   function formatAssignee(raw) {
     const parts = String(raw || "").split("|");
-    const names = { qwen: "🐹 Mochi", codex: "🦊 Bolt", gemini: "🐰 Nova", orchestrator: "🦉 Pip" };
+    const names = { qwen: "🐹 Mochi", codex: "🦊 Bolt", gemini: "🐰 Nova", claude: "🐱 Sage", orchestrator: "🦉 Pip" };
     const who = names[parts[0]] || parts[0] || "Agent";
     const mod = parts[1] ? ` · ${parts[1]}` : "";
     const eff = parts[2] && parts[2] !== "local" ? ` (${parts[2]})` : "";
@@ -210,6 +210,7 @@
     else if (lower.includes("mochi") || lower.includes("qwen") || lower.includes("waffle")) { color = "#f497a9"; accent = "#fff0f3"; ears = "round"; }
     else if (lower.includes("bolt") || lower.includes("codex") || lower.includes("biscuit") || lower.includes("clover")) { color = "#6ec4db"; accent = "#eaf9fd"; ears = "pointy"; }
     else if (lower.includes("nova") || lower.includes("gemini")) { color = "#b592e8"; accent = "#f5edff"; ears = "bunny"; }
+    else if (lower.includes("sage") || lower.includes("claude")) { color = "#e29568"; accent = "#fff2e8"; ears = "pointy"; }
     else if (lower.includes("pebble") || lower.includes("sprout")) { color = "#8bd3a8"; accent = "#ebf9f0"; ears = "frog"; }
     else if (lower.includes("yuzu") || lower.includes("boba")) { color = "#ee9b7a"; accent = "#fff1ea"; ears = "round"; }
 
@@ -339,6 +340,7 @@
       { id: "qwen", emoji: "🐹", name: "Mochi · Qwen" },
       { id: "codex", emoji: "🦊", name: "Bolt · Codex" },
       { id: "gemini", emoji: "🐰", name: "Nova · Gemini" },
+      { id: "claude", emoji: "🐱", name: "Sage · Claude" },
     ];
 
     providerRulesBox.innerHTML = provMeta.map((pm) => {
@@ -381,7 +383,7 @@
     taskRoutingBox.innerHTML = jobLabels.map((jl) => {
       const r = currentSettings.routing[jl.id];
       const cat = modelCatalog[r.provider] || modelCatalog.qwen;
-      const provOpts = ["qwen", "gemini", "codex"].map((p) => {
+      const provOpts = ["qwen", "gemini", "claude", "codex"].map((p) => {
         const dis = !currentSettings.providers[p].enabled ? " (OFF)" : "";
         return `<option value="${p}" ${r.provider === p ? "selected" : ""}>${p}${dis}</option>`;
       }).join("");

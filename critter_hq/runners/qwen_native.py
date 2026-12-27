@@ -642,6 +642,10 @@ def execute_native_qwen(
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
         except urllib.error.HTTPError as exc:
             body_err = exc.read().decode("utf-8", errors="replace")[:500]
+            if exc.code == 503 and remaining > 6.0:
+                _emit({"kind": "thinking", "summary": "Waiting for local Qwen model to finish loading (HTTP 503)..."})
+                time.sleep(2.0)
+                continue
             if exc.code == 500 and "parse tool call arguments as JSON" in body_err:
                 # Hard 1-strike escalation cap in edit mode: never let 4B loop on malformed tool JSON!
                 max_json_retries = 1 if mode in ("edit", "full") else 2

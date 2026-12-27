@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Callable, Protocol
 
 from critter_hq.core.policy import (
+    DEFAULT_CLAUDE_MODEL,
     DEFAULT_CODEX_MODEL,
     DEFAULT_GEMINI_MODEL,
     DEFAULT_QWEN_BASE_URL,
@@ -101,7 +102,7 @@ def resolve_executable(agent: str) -> list[str]:
             raise FileNotFoundError("codex CLI not found on PATH.")
         return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", cmd] if cmd.lower().endswith(".ps1") else [cmd]
 
-    if norm == "gemini":
+    if norm in ("gemini", "claude"):
         cmd = shutil.which("agy.exe") or shutil.which("agy")
         if not cmd:
             fallback = Path(os.environ.get("LOCALAPPDATA", "")) / "agy" / "bin" / "agy.exe"
@@ -203,10 +204,16 @@ def build_headless_invocation(
         argv.append("-")  # Read full multiline prompt cleanly from stdin!
         return argv, prompt, env_overrides, eff_model, secrets_to_hide
 
-    if norm == "gemini":
-        eff_model = model or DEFAULT_GEMINI_MODEL
+    if norm in ("gemini", "claude"):
+        if norm == "claude":
+            base_mod = (model or DEFAULT_CLAUDE_MODEL).strip()
+            # agy exposes Claude models with effort suffix (e.g. claude-sonnet-5-5-low / -medium / -high)
+            eff_model = base_mod if base_mod.endswith(("-low", "-medium", "-high")) else f"{base_mod}-{effort}"
+        else:
+            eff_model = model or DEFAULT_GEMINI_MODEL
         # Note: agy ignores `--mode plan` when `--disable-slash-commands` is set, and in headless `--print` mode
         # auto-denies `read_file` outside the workspace unless `--dangerously-skip-permissions` is passed.
+        eff_args = [] if norm == "claude" else ["--effort", effort]
         if mode == "read-only":
             guarded_prompt = (
                 "[READ-ONLY MODE: Use built-in file tools (view_file, grep_search, find_by_name, list_dir) and web tools "
@@ -215,7 +222,7 @@ def build_headless_invocation(
             argv = [
                 *prefix,
                 "--model", eff_model,
-                "--effort", effort,
+                *eff_args,
                 "--dangerously-skip-permissions",
                 "--output-format", "stream-json",
                 "--disable-slash-commands",
@@ -232,7 +239,7 @@ def build_headless_invocation(
             argv = [
                 *prefix,
                 "--model", eff_model,
-                "--effort", effort,
+                *eff_args,
                 "--mode", agy_mode,
                 "--dangerously-skip-permissions",
                 "--output-format", "stream-json",
@@ -475,13 +482,28 @@ def ensure_qwen_server_ready(base_url: str = DEFAULT_QWEN_BASE_URL, wait_s: floa
 
 
 def check_qwen_server(base_url: str = DEFAULT_QWEN_BASE_URL) -> dict[str, Any]:
-    url = base_url.rstrip("/") + "/models"
-    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {resolve_qwen_api_key()}"})
+    root = base_url.rstrip("/")
+    health_root = root[:-3] if root.endswith("/v1") else root
+    headers = {"Authorization": f"Bearer {resolve_qwen_api_key()}"}
+    # Check /health first so HTTP 503 ("Loading model") is NEVER treated as ready!
+    try:
+        with urllib.request.urlopen(urllib.request.Request(f"{health_root}/health", headers=headers), timeout=2.0):
+            pass
+    except urllib.error.HTTPError as exc:
+        if exc.code == 503:
+            return {"reachable": False, "loading": True, "status": 503, "error": "Loading model..."}
+    except Exception:
+        pass
+
+    url = root + "/models"
+    req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=2.5) as resp:
             body = json.loads(resp.read().decode("utf-8", errors="replace"))
             return {"reachable": True, "status": resp.status, "models": [m.get("id") for m in body.get("data", []) if isinstance(m, dict)]}
     except urllib.error.HTTPError as exc:
+        if exc.code == 503:
+            return {"reachable": False, "loading": True, "status": 503, "error": "Loading model..."}
         return {"reachable": True, "status": exc.code, "error": str(exc)}
     except Exception as exc:
         return {"reachable": False, "error": str(exc)}
@@ -505,7 +527,7 @@ def get_live_qwen_ctx(base_url: str = DEFAULT_QWEN_BASE_URL) -> int | None:
 
 def doctor_status() -> dict[str, Any]:
     clis: dict[str, Any] = {}
-    for agent in ("qwen", "codex", "gemini"):
+    for agent in ("qwen", "codex", "gemini", "claude"):
         try:
             clis[agent] = {"available": True, "command": resolve_executable(agent)}
         except FileNotFoundError as exc:

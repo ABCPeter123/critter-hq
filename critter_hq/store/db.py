@@ -429,7 +429,7 @@ class CritterStore:
                 ).fetchall()
 
         per_agent: dict[str, dict[str, Any]] = {}
-        for prov in ("qwen", "codex", "gemini"):
+        for prov in ("qwen", "codex", "gemini", "claude"):
             per_agent[prov] = {
                 "runs_5h": 0,
                 "runs_total": 0,
@@ -618,6 +618,32 @@ class CritterStore:
                 "SELECT * FROM agent_presence WHERE office_id = ? ORDER BY is_ephemeral ASC, agent_id ASC",
                 (office_id,),
             ).fetchall()
+            present_ids = {r["agent_id"] for r in rows}
+            missing = [p for p in DEFAULT_CREW if p.agent_id not in present_ids]
+            if missing:
+                now = utc_now()
+                for prof in missing:
+                    station = "boss_desk" if prof.is_orchestrator else "nap_zone"
+                    bubble = "Ready for orders!" if prof.is_orchestrator else "Zzz..."
+                    self._conn.execute(
+                        """
+                        INSERT OR IGNORE INTO agent_presence(
+                            office_id, agent_id, state, station, bubble, active_task_id,
+                            display_name, species, color, accent, provider, accessory, is_ephemeral, parent_agent_id, updated_at
+                        )
+                        VALUES (?, ?, 'sleeping', ?, ?, NULL, ?, ?, ?, ?, ?, ?, 0, NULL, ?)
+                        """,
+                        (
+                            office_id, prof.agent_id, station, bubble,
+                            prof.creature_name, prof.species, prof.color, prof.accent,
+                            prof.provider, prof.accessory, now,
+                        ),
+                    )
+                self._conn.commit()
+                rows = self._conn.execute(
+                    "SELECT * FROM agent_presence WHERE office_id = ? ORDER BY is_ephemeral ASC, agent_id ASC",
+                    (office_id,),
+                ).fetchall()
             out: list[dict[str, Any]] = []
             for row in rows:
                 d = dict(row)

@@ -76,6 +76,7 @@ window.CritterMonitorView = (() => {
       { id: "qwen", title: "🐹 Mochi (Qwen)", tier: "Free Local GPU", color: "#f497a9", paid: false },
       { id: "codex", title: "🦊 Bolt (Codex)", tier: "Paid Subscription", color: "#6ec4db", paid: true },
       { id: "gemini", title: "🐰 Nova (Gemini)", tier: "Paid Subscription", color: "#b592e8", paid: true },
+      { id: "claude", title: "🐱 Sage (Claude)", tier: "Paid (Antigravity)", color: "#e29568", paid: true },
     ];
     const provSettings = (settings && settings.providers) || {};
 

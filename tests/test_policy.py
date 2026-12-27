@@ -90,9 +90,11 @@ class TestPolicy(unittest.TestCase):
         t_ladder = build_stage_escalation_ladder("test", DEFAULT_OFFICE_SETTINGS)
         self.assertEqual(t_ladder[0]["tier"], 0)
         self.assertEqual(t_ladder[0]["provider"], "orchestrator")
-        # Independent review excludes whoever wrote the edit
+        # Independent review prefers Sage (Claude) first and excludes whoever wrote the edit
         r_ladder = build_stage_escalation_ladder("review", DEFAULT_OFFICE_SETTINGS, exclude_provider="codex")
-        self.assertEqual(r_ladder[0]["provider"], "gemini")
+        self.assertEqual(r_ladder[0]["provider"], "claude")
+        r_no_claude = build_stage_escalation_ladder("review", DEFAULT_OFFICE_SETTINGS, exclude_provider="claude")
+        self.assertEqual(r_no_claude[0]["provider"], "codex")
         # Disabled providers never appear in any ladder
         no_codex = merge_office_settings({"providers": {"codex": {"enabled": False}}})
         e_no_codex = build_stage_escalation_ladder("edit", no_codex)
