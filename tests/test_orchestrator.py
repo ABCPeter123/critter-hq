@@ -121,9 +121,9 @@ class TestOrchestrator(unittest.TestCase):
             mode="edit",
         )
         # Fast Turbo Paid-First Pipeline for default 'auto' edits:
-        # Wave 1: [edit] directly on fast paid agent (codex/gemini low) with Tier-0 KG slices
+        # Wave 1: [edit] directly on cheapest fast agent (Nova/Gemini) with Tier-0 KG slices
         # Wave 2: [test] orchestrator (0-token fast targeted CI)
-        # Wave 3: [review] independent diff-only verifier (different provider from editor!)
+        # Wave 3: [review] independent verifier (Bolt/Codex) — keeping scarce Claude in reserve!
         titles = [t["title"] for t in tasks]
         self.assertEqual(len(tasks), 3)
         self.assertTrue(titles[0].startswith("[edit]"))
@@ -131,8 +131,8 @@ class TestOrchestrator(unittest.TestCase):
         self.assertTrue(titles[2].startswith("[review]"))
         edit_prov = tasks[0]["assigned_agent"].split("|")[0]
         rev_prov = tasks[2]["assigned_agent"].split("|")[0]
-        self.assertIn(edit_prov, {"codex", "gemini"})
-        self.assertNotEqual(edit_prov, rev_prov)
+        self.assertEqual(edit_prov, "gemini")
+        self.assertEqual(rev_prov, "codex")
 
         res = orch.execute_run(office_id=oid, run_id=run["run_id"])
         self.assertEqual(res["status"], "completed")
@@ -148,7 +148,7 @@ class TestOrchestrator(unittest.TestCase):
             mode="edit",
         )
         wave1_agents = {t["assigned_agent"].split("|")[0] for t in tasks_5 if not t["deps"]}
-        self.assertEqual(wave1_agents, {"qwen", "claude", "gemini"})
+        self.assertEqual(wave1_agents, {"qwen", "gemini", "codex"})
 
         # Pure questions auto-downgrade to a single fast read-only answer even when UI mode is 'edit'!
         run_q, tasks_q = orch.plan_tasks(
@@ -169,9 +169,9 @@ class TestOrchestrator(unittest.TestCase):
         run, _ = orch.plan_tasks(office_id=oid, objective="Fix greet() in app.py", strategy="5-stage", mode="edit")
         res = orch.execute_run(office_id=oid, run_id=run["run_id"])
         self.assertEqual(res["status"], "completed")
-        # Edit tried qwen first, then escalated automatically to codex (Tier 2)!
+        # Edit tried qwen first, then escalated automatically to Nova (gemini) before Bolt (codex)!
         edit_agents = [c["agent"] for c in runner.calls if c["mode"] == "edit"]
-        self.assertEqual(edit_agents[:2], ["qwen", "codex"])
+        self.assertEqual(edit_agents[:2], ["qwen", "gemini"])
         msgs = [m["body"] for m in self.store.list_messages(oid, limit=40)]
         self.assertTrue(any("Escalating [edit]" in m for m in msgs))
 

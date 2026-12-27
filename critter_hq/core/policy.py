@@ -56,8 +56,8 @@ DEFAULT_OFFICE_SETTINGS: dict[str, Any] = {
     "routing": {
         "coding": {"provider": "qwen", "model": DEFAULT_QWEN_MODEL, "effort": "local"},
         "analysis": {"provider": "qwen", "model": DEFAULT_QWEN_MODEL, "effort": "local"},
-        "review": {"provider": "claude", "model": DEFAULT_CLAUDE_MODEL, "effort": "low"},
-        "architecture": {"provider": "claude", "model": DEFAULT_CLAUDE_MODEL, "effort": "low"},
+        "review": {"provider": "codex", "model": DEFAULT_CODEX_MODEL, "effort": "low"},
+        "architecture": {"provider": "gemini", "model": DEFAULT_GEMINI_MODEL, "effort": "low"},
     },
     "tuning": {
         "kg_packet_chars": 2200,
@@ -191,8 +191,8 @@ def resolve_route(
         validate_cost_policy(chosen_prov, effort, allow_high_cost=high_ok)
         return {"provider": chosen_prov, "model": model, "effort": effort, "task_type": task_type}
 
-    # Deterministic fallback across ONLY enabled providers (prefers local free Qwen first!)
-    for fallback in ("qwen", "gemini", "claude", "codex"):
+    # Deterministic fallback across ONLY enabled providers (prefers local free Qwen -> Gemini -> Codex -> Claude reserve!)
+    for fallback in ("qwen", "gemini", "codex", "claude"):
         if providers.get(fallback, {}).get("enabled", False):
             p_cfg = providers[fallback]
             model = (model_override or p_cfg["model"]).strip()
@@ -246,41 +246,39 @@ def build_stage_escalation_ladder(
         raw_candidates = [
             _entry(1, "qwen"),
             _entry(2, "gemini", effort_ovr="low"),
-            _entry(2, "claude", effort_ovr="low"),
             _entry(2, "codex", effort_ovr="low"),
+            _entry(3, "claude", effort_ovr="low"),
         ]
     elif st == "plan":
         if mode == "read-only":
             raw_candidates = [
                 _entry(1, "qwen"),
                 _entry(2, "gemini", effort_ovr="low"),
-                _entry(2, "claude", effort_ovr="low"),
                 _entry(2, "codex", effort_ovr="low"),
+                _entry(3, "claude", effort_ovr="low"),
             ]
         else:
             raw_candidates = [
-                _entry(2, "claude", effort_ovr="low"),
                 _entry(2, "gemini", effort_ovr="low"),
                 _entry(2, "codex", effort_ovr="low"),
-                _entry(3, "claude", model_ovr="claude-sonnet-5-5", effort_ovr="medium"),
                 _entry(3, "gemini", model_ovr="gemini-helium", effort_ovr="medium"),
-                _entry(3, "codex", model_ovr="gpt-6.2-astra", effort_ovr="medium"),
+                _entry(3, "claude", effort_ovr="low"),
                 _entry(1, "qwen"),
             ]
     elif st == "edit":
         raw_candidates = [
             _entry(1, "qwen"),
-            _entry(2, "codex", effort_ovr="low"),
             _entry(2, "gemini", effort_ovr="low"),
-            _entry(2, "claude", effort_ovr="low"),
-            _entry(3, "claude", model_ovr="claude-sonnet-5-5", effort_ovr="medium"),
-            _entry(3, "codex", model_ovr="gpt-6.2-astra", effort_ovr="medium"),
+            _entry(2, "codex", effort_ovr="low"),
             _entry(3, "gemini", model_ovr="gemini-helium", effort_ovr="medium"),
+            _entry(3, "codex", model_ovr="gpt-6.2-astra", effort_ovr="medium"),
+            _entry(4, "claude", effort_ovr="low"),
         ]
     elif st == "review":
         excl = normalize_agent(exclude_provider) if exclude_provider in AGENT_ALIASES else None
-        # Prefer Sage (Claude) first as Architect & Reviewer (independent from editor!), then Codex, Gemini, Qwen
-        preferred = [p for p in ("claude", "codex", "gemini", "qwen") if p != excl]
+        # Cost-optimal independent review: Bolt (Codex) reviews Nova (Gemini) & vice-versa;
+        # Claude (Sage) is kept in reserve for escalation only!
+        preferred = [p for p in ("codex", "gemini", "qwen", "claude") if p != excl]
         if excl and excl in enabled:
             preferred.append(excl)
         for idx, p in enumerate(preferred):
@@ -289,8 +287,8 @@ def build_stage_escalation_ladder(
         raw_candidates = [
             _entry(1, "qwen"),
             _entry(2, "gemini", effort_ovr="low"),
-            _entry(2, "claude", effort_ovr="low"),
             _entry(2, "codex", effort_ovr="low"),
+            _entry(3, "claude", effort_ovr="low"),
         ]
 
     deduped: list[dict[str, Any]] = []

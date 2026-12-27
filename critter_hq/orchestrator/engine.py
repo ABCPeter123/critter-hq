@@ -510,10 +510,11 @@ class OfficeOrchestrator:
         def _build_turbo_edit_dag(obj: str, edit_mode: str) -> list[dict[str, Any]]:
             """Fast 3-wave paid-first pipeline (Edit -> 0-tok CI Test -> Diff-only Review) — 5-10x faster & fewer tokens!"""
             edit_ladder = build_stage_escalation_ladder("edit", settings, mode=edit_mode, allow_high_cost=allow_high_cost)
-            # Prefer fastest low-effort paid agent: Nova (gemini, ~15-25s) first, then Bolt (codex), then Mochi (qwen)
+            # Prefer cheapest + fastest low-effort paid agent: Nova (gemini) first, then Bolt (codex), keeping Claude in reserve!
             gem_paid = [c for c in edit_ladder if c["provider"] == "gemini"]
-            other_paid = [c for c in edit_ladder if c["provider"] not in ("qwen", "gemini")]
-            ordered_paid = gem_paid + other_paid
+            codex_paid = [c for c in edit_ladder if c["provider"] == "codex"]
+            claude_res = [c for c in edit_ladder if c["provider"] == "claude"]
+            ordered_paid = gem_paid + codex_paid + claude_res
             e_route = ordered_paid[0] if ordered_paid else edit_ladder[0]
             t_edit = make_task(
                 f"[edit] {obj[:56]}",
@@ -1445,8 +1446,13 @@ class OfficeOrchestrator:
         pstate["test_status"] = f"FAILED ({test_res['command']}): {compressed_err[:600]}"
         last_editor = run_context.get("last_editor_provider")
         ladder = build_stage_escalation_ladder("edit", settings, mode="edit", allow_high_cost=allow_high_cost)
-        # Prefer paid agents (Nova/Bolt) above whoever wrote the failing edit (max 2 retries)
-        paid_first = [c for c in ladder if c["provider"] != "qwen"] + [c for c in ladder if c["provider"] == "qwen"]
+        # Prefer cheapest paid agents (Nova/Bolt) above whoever wrote the failing edit; keep Claude in reserve!
+        paid_first = (
+            [c for c in ladder if c["provider"] == "gemini"]
+            + [c for c in ladder if c["provider"] == "codex"]
+            + [c for c in ladder if c["provider"] == "claude"]
+            + [c for c in ladder if c["provider"] == "qwen"]
+        )
         fix_candidates = [c for c in paid_first if c["provider"] != last_editor] or paid_first
         for cand in fix_candidates[:2]:
             p = cand["provider"]
@@ -1774,10 +1780,11 @@ class OfficeOrchestrator:
                 if stage == "review" and _rev_head.startswith("CHANGES_REQUIRED"):
                     ctx_bag.setdefault("pipeline_state", {})["review_status"] = "CHANGES_REQUIRED"
                     fix_ladder = build_stage_escalation_ladder("edit", settings, mode="edit", allow_high_cost=allow_high_cost)
-                    # Prefer fastest paid agent (Nova first, then Bolt) to resolve blocking review findings
+                    # Prefer cheapest fast paid agents (Nova first, then Bolt) to resolve blocking review findings; keep Claude in reserve!
                     gem_fix = [c for c in fix_ladder if c["provider"] == "gemini"]
-                    other_paid_fix = [c for c in fix_ladder if c["provider"] not in ("qwen", "gemini")]
-                    fix_order = (gem_fix + other_paid_fix + [c for c in fix_ladder if c["provider"] == "qwen"])[:2]
+                    codex_fix = [c for c in fix_ladder if c["provider"] == "codex"]
+                    claude_fix = [c for c in fix_ladder if c["provider"] == "claude"]
+                    fix_order = (gem_fix + codex_fix + [c for c in fix_ladder if c["provider"] == "qwen"] + claude_fix)[:2]
                     fixed_ok = False
                     last_fix_err = "Review requested changes that could not be resolved."
                     review_feedback = result.output[:3500]
