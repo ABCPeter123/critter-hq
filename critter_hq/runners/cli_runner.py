@@ -451,7 +451,7 @@ def ensure_qwen_server_ready(base_url: str = DEFAULT_QWEN_BASE_URL, wait_s: floa
         return False, f"Local Qwen server at {base_url} is offline and Python was not found to start it."
 
     try:
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         subprocess.Popen(
             [py_exe, "-B", str(SANDBOX_LAUNCHER)],
             cwd=str(SANDBOX_LAUNCHER.parent),

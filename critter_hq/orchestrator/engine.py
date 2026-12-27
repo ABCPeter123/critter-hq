@@ -55,20 +55,46 @@ class OfficeOrchestrator:
         self._cancel_events: dict[str, list[threading.Event]] = {}
 
     def stop_office_runs(self, office_id: str) -> int:
-        """Signal all currently running agent subprocesses in this office to stop cleanly."""
+        """Immediately & safely halt all active agents, pending tasks, and leases in ONLY this office."""
         with self._cancel_lock:
             events = list(self._cancel_events.get(office_id, []))
         for ev in events:
             ev.set()
-        if events:
+
+        # Cancel any pending/ready/dispatched tasks & active runs in THIS office only so next waves never start!
+        cancelled_tasks = 0
+        for t in self.store.list_tasks(office_id):
+            if t["status"] in ("pending", "ready", "dispatched"):
+                self.store.update_task(t["task_id"], status="cancelled", error_message="Stopped by Boss.")
+                cancelled_tasks += 1
+        with self.store._lock:
+            self.store.conn.execute(
+                "UPDATE runs SET status = 'cancelled', updated_at = ? WHERE office_id = ? AND status IN ('queued', 'running')",
+                (dt.datetime.now(dt.timezone.utc).isoformat(), office_id),
+            )
+            self.store.conn.execute("DELETE FROM file_leases WHERE office_id = ?", (office_id,))
+            self.store.conn.commit()
+
+        # Despawn ephemeral subagents and return permanent crew in THIS office to sleep cleanly
+        for p in self.store.get_office_presence(office_id):
+            aid = p["agent_id"]
+            if p.get("profile", {}).get("is_ephemeral"):
+                self.store.despawn_subagent(office_id, aid)
+            elif aid == "orchestrator":
+                self.store.set_agent_presence(office_id, aid, state="sleeping", station="boss_desk", bubble="Stopped cleanly — ready when you are!")
+            elif p["state"] != "sleeping":
+                self.store.set_agent_presence(office_id, aid, state="sleeping", station="nap_zone", bubble="Zzz...")
+
+        stopped_cnt = max(len(events), cancelled_tasks)
+        if stopped_cnt:
             self.store.post_message(
                 office_id=office_id,
                 sender="Pip",
-                recipient="all",
+                recipient="Boss",
                 msg_type="chat",
-                body=f"Boss hit Stop — signaling {len(events)} active agent process(es) to wrap up now.",
+                body=f"🛑 Stopped this office cleanly ({len(events)} live process(es) signalled, {cancelled_tasks} task(s) cancelled, file leases released). Other offices & Qwen untouched!",
             )
-        return len(events)
+        return stopped_cnt
 
     def stop_all_offices(self) -> int:
         """Signal every active agent subprocess across all offices to stop cleanly."""

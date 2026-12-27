@@ -72,7 +72,12 @@ def stop_qwen_server(base_url: str = DEFAULT_QWEN_BASE_URL, wait_s: float = 8.0)
     for pid in pids:
         try:
             if sys.platform == "win32":
-                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=5)
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    capture_output=True,
+                    timeout=5,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
             else:
                 os.kill(pid, 15)
             stopped.append(pid)
@@ -105,15 +110,17 @@ def start_qwen_server(base_url: str = DEFAULT_QWEN_BASE_URL, wait_s: float = 30.
     if not py_exe:
         return {"ok": False, "action": "start", "error": "Python executable not found."}
 
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-    subprocess.Popen(
-        [py_exe, "-B", str(SANDBOX_LAUNCHER)],
-        cwd=str(SANDBOX_LAUNCHER.parent),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=creationflags,
-    )
+    # Avoid spawning duplicate launcher if one is already booting!
+    if not _find_qwen_server_pids():
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.Popen(
+            [py_exe, "-B", str(SANDBOX_LAUNCHER)],
+            cwd=str(SANDBOX_LAUNCHER.parent),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+        )
 
     deadline = time.monotonic() + wait_s
     while time.monotonic() < deadline:
