@@ -1092,7 +1092,20 @@ class OfficeOrchestrator:
             if synthesized:
                 return synthesized
 
-        # Fast deterministic Markdown fallback (offline Qwen or unit tests)
+        # Fast deterministic Markdown fallback (offline Qwen or unit tests) — NEVER slice mid-word!
+        def _clean_block(text: str, max_len: int = 1200) -> str:
+            t = text.strip()
+            if len(t) <= max_len:
+                return t
+            cut = t[:max_len]
+            # Prefer ending at a newline or sentence boundary, never chopping a word in half
+            for sep in ("\n\n", "\n", ". "):
+                idx = cut.rfind(sep)
+                if idx > max_len * 0.55:
+                    return cut[: idx + (1 if sep == ". " else 0)].rstrip() + "\n… *(expand the Corkboard card for full details)*"
+            sp = cut.rfind(" ")
+            return (cut[:sp] if sp > max_len * 0.5 else cut).rstrip() + "… *(expand the Corkboard card for full details)*"
+
         if succeeded:
             primary = next(
                 (r["output"].strip() for r in reversed(crew_reports) if r["output"].strip()),
@@ -1104,11 +1117,10 @@ class OfficeOrchestrator:
                 parts.append(primary)
             else:
                 if helpers:
-                    parts.append(f"All wrapped up! **{', '.join(helpers)}** checked in and finished your request.")
+                    parts.append(f"### Summary\n**{', '.join(helpers)}** wrapped up your request.")
                 for r in crew_reports:
                     if r["output"].strip():
-                        first_chunk = r["output"].strip()[:450]
-                        parts.append(f"- **{r['agent']}** ({r['title']}): {first_chunk}")
+                        parts.append(f"#### {r['agent']} — {r['title']}\n{_clean_block(r['output'])}")
             if vcs_detail:
                 parts.append(f"📦 {vcs_detail}")
             if extra_note:
@@ -1116,7 +1128,7 @@ class OfficeOrchestrator:
             return "\n\n".join(parts)
 
         err_lines = [
-            f"- **{r['agent']}** ({r['title']}): {r['error'][:260]}"
+            f"- **{r['agent']}** ({r['title']}): {_clean_block(r['error'], 450)}"
             for r in crew_reports
             if r["error"].strip()
         ]
@@ -1755,9 +1767,11 @@ class OfficeOrchestrator:
                 if stage == "edit" or task["mode"] != "read-only":
                     ctx_bag["last_editor_provider"] = active_provider
 
-                # If [review] flagged CHANGES_REQUIRED, run up to 2 targeted escalated fixes (Nova first, then Bolt) + re-test!
+                # If [review] flagged CHANGES_REQUIRED (even wrapped in markdown backticks/bold!),
+                # run up to 2 targeted escalated fixes (Nova first, then Bolt) + re-test!
                 # NEVER falsely mark the review PASSED if fixes fail!
-                if stage == "review" and result.output.strip().upper().startswith("CHANGES_REQUIRED"):
+                _rev_head = result.output.strip().lstrip("`*#_> \t\r\n").upper()
+                if stage == "review" and _rev_head.startswith("CHANGES_REQUIRED"):
                     ctx_bag.setdefault("pipeline_state", {})["review_status"] = "CHANGES_REQUIRED"
                     fix_ladder = build_stage_escalation_ladder("edit", settings, mode="edit", allow_high_cost=allow_high_cost)
                     # Prefer fastest paid agent (Nova first, then Bolt) to resolve blocking review findings

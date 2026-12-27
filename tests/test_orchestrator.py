@@ -250,6 +250,39 @@ class TestOrchestrator(unittest.TestCase):
         finally:
             srv.server_close()
 
+    def test_pip_fallback_report_never_truncates_mid_word(self) -> None:
+        orch = OfficeOrchestrator(self.store, runner=FakeRunner())
+        oid = self.office["office_id"]
+        long_text = ("This is a complete verification sentence with clear findings. " * 25).strip()
+        report = orch._compose_pip_final_report(
+            objective="Verify report formatting",
+            tasks=[
+                {
+                    "assigned_agent": "gemini|gemini-4-hydrogen|low",
+                    "title": "[edit] Sample",
+                    "status": "completed",
+                    "result_summary": long_text,
+                    "error_message": "",
+                },
+                {
+                    "assigned_agent": "claude|claude-sonnet-5-5|low",
+                    "title": "[review] Sample",
+                    "status": "completed",
+                    "result_summary": "APPROVED\n- All checks passed cleanly.",
+                    "error_message": "",
+                },
+            ],
+            succeeded=True,
+            settings=self.office["settings"],
+            workspace_path=str(self.office["workspace_path"]),
+        )
+        # Must include clean headings, full review output, and NEVER cut off inside "sentence"
+        self.assertIn("#### Nova", report)
+        self.assertIn("#### Sage", report)
+        self.assertIn("APPROVED", report)
+        self.assertNotIn("senten…", report)
+        self.assertNotIn("sente…", report)
+
 
 if __name__ == "__main__":
     unittest.main()
