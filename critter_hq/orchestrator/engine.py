@@ -21,10 +21,12 @@ from critter_hq.core.policy import (
     CIRCUIT_BREAKER_LIMIT,
     DEFAULT_QWEN_BASE_URL,
     build_stage_escalation_ladder,
+    classify_task_complexity,
     classify_task_type,
     is_read_only_question,
     normalize_agent,
     resolve_route,
+    select_adaptive_effort,
 )
 from critter_hq.kg.indexer import index_office_workspace
 from critter_hq.kg.query import build_context_packet, build_tier0_search_dossier
@@ -508,14 +510,19 @@ class OfficeOrchestrator:
             return dag
 
         def _build_turbo_edit_dag(obj: str, edit_mode: str) -> list[dict[str, Any]]:
-            """Fast 3-wave paid-first pipeline (Edit -> 0-tok CI Test -> Diff-only Review) — 5-10x faster & fewer tokens!"""
+            """Fast 3-wave paid-first pipeline with automatic complexity-based effort (low / medium / high)."""
+            complexity = classify_task_complexity(obj)
             edit_ladder = build_stage_escalation_ladder("edit", settings, mode=edit_mode, allow_high_cost=allow_high_cost)
-            # Prefer cheapest + fastest low-effort paid agent: Nova (gemini) first, then Bolt (codex), keeping Claude in reserve!
+            # Prefer cheapest + fastest paid agent: Nova (gemini) first, then Bolt (codex), keeping Claude in reserve!
             gem_paid = [c for c in edit_ladder if c["provider"] == "gemini"]
             codex_paid = [c for c in edit_ladder if c["provider"] == "codex"]
             claude_res = [c for c in edit_ladder if c["provider"] == "claude"]
             ordered_paid = gem_paid + codex_paid + claude_res
-            e_route = ordered_paid[0] if ordered_paid else edit_ladder[0]
+            e_route = dict(ordered_paid[0] if ordered_paid else edit_ladder[0])
+            if not effort:
+                e_route["effort"] = select_adaptive_effort(
+                    e_route["provider"], "edit", complexity, settings, allow_high_cost=allow_high_cost
+                )
             t_edit = make_task(
                 f"[edit] {obj[:56]}",
                 (
@@ -541,7 +548,11 @@ class OfficeOrchestrator:
             rev_ladder = build_stage_escalation_ladder(
                 "review", settings, mode="read-only", exclude_provider=e_route["provider"], allow_high_cost=allow_high_cost
             )
-            r_route = rev_ladder[0]
+            r_route = dict(rev_ladder[0])
+            if not effort:
+                r_route["effort"] = select_adaptive_effort(
+                    r_route["provider"], "review", complexity, settings, allow_high_cost=allow_high_cost
+                )
             t_rev = make_task(
                 f"[review] {obj[:56]}",
                 _review_prompt(obj),

@@ -49,20 +49,21 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
 DEFAULT_OFFICE_SETTINGS: dict[str, Any] = {
     "providers": {
         "qwen": {"enabled": True, "model": DEFAULT_QWEN_MODEL, "effort": "local", "max_parallel": 1},
-        "codex": {"enabled": True, "model": DEFAULT_CODEX_MODEL, "effort": "low", "max_parallel": 2},
-        "gemini": {"enabled": True, "model": DEFAULT_GEMINI_MODEL, "effort": "low", "max_parallel": 2},
+        "codex": {"enabled": True, "model": DEFAULT_CODEX_MODEL, "effort": "medium", "max_parallel": 2},
+        "gemini": {"enabled": True, "model": DEFAULT_GEMINI_MODEL, "effort": "medium", "max_parallel": 2},
         "claude": {"enabled": True, "model": DEFAULT_CLAUDE_MODEL, "effort": "low", "max_parallel": 2},
     },
     "routing": {
         "coding": {"provider": "qwen", "model": DEFAULT_QWEN_MODEL, "effort": "local"},
         "analysis": {"provider": "qwen", "model": DEFAULT_QWEN_MODEL, "effort": "local"},
         "review": {"provider": "codex", "model": DEFAULT_CODEX_MODEL, "effort": "low"},
-        "architecture": {"provider": "gemini", "model": DEFAULT_GEMINI_MODEL, "effort": "low"},
+        "architecture": {"provider": "gemini", "model": DEFAULT_GEMINI_MODEL, "effort": "medium"},
     },
     "tuning": {
         "kg_packet_chars": 2200,
         "task_timeout_s": 180,
         "allow_high_cost": False,
+        "adaptive_effort": True,
         "auto_git_push": True,
     },
 }
@@ -110,6 +111,8 @@ def merge_office_settings(saved: dict[str, Any] | None) -> dict[str, Any]:
             merged["tuning"]["task_timeout_s"] = max(20, min(600, int(tuning["task_timeout_s"])))
         if "allow_high_cost" in tuning:
             merged["tuning"]["allow_high_cost"] = bool(tuning["allow_high_cost"])
+        if "adaptive_effort" in tuning:
+            merged["tuning"]["adaptive_effort"] = bool(tuning["adaptive_effort"])
         if "auto_git_push" in tuning:
             merged["tuning"]["auto_git_push"] = bool(tuning["auto_git_push"])
     return merged
@@ -153,6 +156,71 @@ def classify_task_type(objective: str) -> str:
     if any(k in lower for k in _MUTATION_KEYWORDS):
         return "coding"
     return "analysis"
+
+
+_SIMPLE_HINTS = (
+    "typo", "rename ", "comment", "docstring", "label", "text", "color", "font",
+    "readme", "bullet", "css", "padding", "margin", "button", "copy",
+)
+_COMPLEX_HINTS = (
+    "architect", "refactor", "redesign", "security", "auth", "migration", "multi-file",
+    "concurrency", "deadlock", "race condition", "memory leak", "performance", "efficiency",
+    "latency", "bottleneck", "slow", "root cause", "investigate", "pipeline", "orchestrat",
+)
+
+
+def classify_task_complexity(objective: str) -> str:
+    """Classify task difficulty (0 tokens): 'simple' | 'moderate' | 'complex'."""
+    text = " ".join((objective or "").strip().split())
+    lower = text.lower()
+    if not text:
+        return "simple"
+    clause_cnt = sum(1 for ch in text if ch in (".", ";", "\n")) + lower.count(" and ") + lower.count(" also ")
+    if any(k in lower for k in _COMPLEX_HINTS) or len(text) >= 210 or clause_cnt >= 3:
+        return "complex"
+    if len(text) <= 95 and any(k in lower for k in _SIMPLE_HINTS) and clause_cnt == 0:
+        return "simple"
+    if len(text) <= 32 and clause_cnt == 0 and not any(k in lower for k in ("bug", "fix", "error", "crash", "fail", "valid")):
+        return "simple"
+    return "moderate"
+
+
+def select_adaptive_effort(
+    provider: str,
+    stage: str,
+    complexity: str,
+    settings: dict[str, Any],
+    *,
+    allow_high_cost: bool | None = None,
+) -> str:
+    """Choose optimal effort (low / medium / high) by task complexity & stage to save tokens without sacrificing quality."""
+    norm = normalize_agent(provider)
+    if norm == "qwen":
+        return "local"
+    cfg = merge_office_settings(settings)
+    tuning = cfg["tuning"]
+    p_eff = str(cfg["providers"].get(norm, {}).get("effort") or "medium").strip().lower()
+    if not tuning.get("adaptive_effort", True):
+        return p_eff
+
+    st = stage.strip().lower()
+    # Keep scarce Claude reserve at low (or medium for complex rescue)
+    if norm == "claude":
+        return "medium" if complexity == "complex" and st != "review" else "low"
+
+    # Diff-only reviews have tiny input (~1k tok): low for simple/moderate, medium for complex
+    if st == "review":
+        return "medium" if complexity == "complex" else "low"
+
+    # Edit / Plan on Nova (Gemini) or Bolt (Codex): scale automatically!
+    if complexity == "simple":
+        return "low"
+    if complexity == "complex":
+        # Auto-promote complex/critical tasks to 'high' unless caller explicitly blocked high cost
+        if allow_high_cost is False:
+            return "medium"
+        return "high"
+    return "medium"
 
 
 def resolve_route(

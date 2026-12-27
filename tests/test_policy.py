@@ -101,6 +101,21 @@ class TestPolicy(unittest.TestCase):
         e_no_codex = build_stage_escalation_ladder("edit", no_codex)
         self.assertTrue(all(c["provider"] != "codex" for c in e_no_codex))
 
+    def test_adaptive_effort_scales_by_complexity(self) -> None:
+        from critter_hq.core.policy import classify_task_complexity, select_adaptive_effort
+
+        self.assertEqual(classify_task_complexity("Fix typo in README"), "simple")
+        self.assertEqual(classify_task_complexity("Fix the login validation check"), "moderate")
+        self.assertEqual(classify_task_complexity("Investigate JARVIS latency bottleneck and refactor worker pipeline"), "complex")
+
+        self.assertEqual(select_adaptive_effort("gemini", "edit", "simple", DEFAULT_OFFICE_SETTINGS), "low")
+        self.assertEqual(select_adaptive_effort("gemini", "edit", "moderate", DEFAULT_OFFICE_SETTINGS), "medium")
+        self.assertEqual(select_adaptive_effort("gemini", "edit", "complex", DEFAULT_OFFICE_SETTINGS), "high")
+        # Review stays cheap (low on simple/moderate, medium on complex), and Claude stays low/medium
+        self.assertEqual(select_adaptive_effort("codex", "review", "moderate", DEFAULT_OFFICE_SETTINGS), "low")
+        self.assertEqual(select_adaptive_effort("codex", "review", "complex", DEFAULT_OFFICE_SETTINGS), "medium")
+        self.assertEqual(select_adaptive_effort("claude", "review", "complex", DEFAULT_OFFICE_SETTINGS), "low")
+
 
 if __name__ == "__main__":
     unittest.main()
