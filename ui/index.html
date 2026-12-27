@@ -34,7 +34,6 @@
   </header>
 
   <main class="studio-shell">
-    <!-- Left / Main: Spacious Illustrated Critter Office -->
     <section class="office-pane">
       <div class="office-frame">
         <canvas id="officeCanvas" width="1280" height="720" aria-label="Illustrated Cozy Critter Office"></canvas>
@@ -49,9 +48,9 @@
           </span>
           <button type="button" id="btnStopRun" class="stop-mini-btn" title="Immediately stop all active agents in THIS office only (safe)">🛑 Stop Office</button>
         </div>
+        <div id="building" hidden></div>
       </div>
 
-      <!-- Chill Floating Boss Command Pill -->
       <div id="imagePreviewChip" class="img-preview-chip hidden"></div>
       <form id="bossForm" class="boss-pill">
         <select id="modeSelect" class="chip-select" title="Edit mode auto-switches to Read for pure questions">
@@ -65,7 +64,6 @@
       </form>
     </section>
 
-    <!-- Right: Cozy Illustrated Side Panel -->
     <aside class="side-pane">
       <nav class="seg-tabs" role="tablist">
         <button class="seg-tab active" data-tab="chat">💬 Lounge Chat</button>
@@ -73,9 +71,7 @@
         <button class="seg-tab" data-tab="orch">🦉 Pip &amp; Crew</button>
       </nav>
 
-      <!-- Tab 1: Instagram-Style Group Chats & Lounge -->
       <div class="panel active" id="panel-chat">
-        <!-- View A: Instagram DM Inbox (Group Chat Picker) -->
         <div id="chatInboxView" class="ig-view hidden">
           <div class="ig-top">
             <div class="ig-handle-wrap">
@@ -96,7 +92,6 @@
           <div class="ig-thread-list" id="igThreadList"></div>
         </div>
 
-        <!-- View B: Active Group Chat Conversation -->
         <div id="chatThreadView" class="ig-view">
           <div class="ig-thread-bar">
             <button type="button" id="btnBackInbox" class="ig-back-btn" title="Switch group chats (Instagram DM Inbox)">‹</button>
@@ -114,7 +109,6 @@
         </div>
       </div>
 
-      <!-- Tab 2: Illustrated Corkboard -->
       <div class="panel" id="panel-board">
         <div class="cork-banner">
           <div class="banner-art">📌</div>
@@ -141,7 +135,6 @@
         </div>
       </div>
 
-      <!-- Tab 3: Pip's Deterministic Crew Access & Task-Type Routing -->
       <div class="panel" id="panel-orch">
         <div class="pip-banner">
           <div class="banner-art">🦉</div>
@@ -175,7 +168,6 @@
     </aside>
   </main>
 
-  <!-- Full-Screen Visual Knowledge Graph Explorer Overlay -->
   <div class="kg-overlay hidden" id="kgOverlay" role="dialog" aria-label="Visual Knowledge Graph Explorer">
     <div class="kg-modal">
       <div class="kg-header">
@@ -207,7 +199,6 @@
     </div>
   </div>
 
-  <!-- Full-Screen Cozy System Monitor & Dev Tuning Panel -->
   <div class="kg-overlay hidden" id="monitorOverlay" role="dialog" aria-label="Studio System Monitor and Dev Panel">
     <div class="monitor-modal">
       <div class="kg-header">
@@ -223,10 +214,8 @@
       </div>
 
       <div class="monitor-body">
-        <!-- Row 1: 4 Handcrafted Radial Gauges -->
         <section class="gauge-row" id="gaugeRow"></section>
 
-        <!-- Row 2: Qwen Context Meter + Dev Tuning -->
         <section class="monitor-mid">
           <div class="mon-card">
             <div class="block-head">
@@ -273,7 +262,6 @@
           </div>
         </section>
 
-        <!-- Row 3: Paid Subscription Remaining Quotas (5h & Weekly) & Usage Board -->
         <section class="mon-card">
           <div class="block-head">
             <span class="block-title">✨ Paid Subscription Quotas (5h &amp; Weekly Remaining) &amp; Agent Usage</span>
@@ -282,7 +270,6 @@
           <div class="usage-grid" id="usageGrid"></div>
         </section>
 
-        <!-- Row 4: Full SSD Diagnostic Logs -->
         <section class="mon-card">
           <div class="block-head">
             <span class="block-title">📜 Diagnostic Agent Logs (Saved on SSD)</span>
@@ -295,7 +282,6 @@
     </div>
   </div>
 
-  <!-- Cozy PowerShell Workbench + Smart AI Assistant Overlay -->
   <div class="kg-overlay hidden" id="terminalOverlay" role="dialog" aria-label="Cozy PowerShell Workbench">
     <div class="monitor-modal">
       <div class="kg-header">
@@ -313,7 +299,6 @@
       </div>
 
       <div class="term-body">
-        <!-- Left: Warm Espresso PowerShell Console -->
         <div class="term-main">
           <div id="shellOutputFeed" class="term-feed"></div>
           <form id="shellForm" class="term-input-bar">
@@ -324,7 +309,6 @@
           </form>
         </div>
 
-        <!-- Right: Smart AI Coding Companion -->
         <aside class="term-ai-pane">
           <div class="pip-banner">
             <div class="banner-art">🐹</div>
@@ -347,7 +331,6 @@
     </div>
   </div>
 
-  <!-- New Group Chat Modal (Instagram Compose Style) -->
   <dialog id="newThreadDialog" class="modal">
     <form method="dialog" id="newThreadForm">
       <h3>💬 New Group Chat</h3>
@@ -373,14 +356,13 @@
     </form>
   </dialog>
 
-  <!-- Add New Office Modal -->
   <dialog id="addOfficeDialog" class="modal">
     <form method="dialog" id="addOfficeForm">
-      <h3>🏡 Open a New Office</h3>
-      <p class="helper-text">Each project gets its own cozy office, SQLite Knowledge Graph, and crew rules.</p>
-      <label>Office Name <input id="newOfficeName" required placeholder="e.g. Trading Sim" /></label>
+      <h3>🏡 Open a New Room / Office</h3>
+      <p class="helper-text">Each project gets its own room on a building floor, SQLite Knowledge Graph, and crew rules.</p>
+      <label>Room / Office Name <input id="newOfficeName" required placeholder="e.g. Trading Sim" /></label>
       <label>Project Folder Path <input id="newOfficePath" required placeholder="e.g. E:\workspace\my-project" /></label>
-      <label>District <input id="newOfficeDistrict" value="engineering" placeholder="engineering / research / life" /></label>
+      <label>Floor <input id="newOfficeDistrict" value="engineering"></label>
       <div class="modal-actions">
         <button type="button" class="btn btn-soft" id="btnCancelOffice">Cancel</button>
         <button type="submit" class="btn btn-warm">Create &amp; Index</button>

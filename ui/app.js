@@ -35,7 +35,9 @@
   let modelCatalog = null;
   let sse = null;
   let hoveredZone = null;
+  const building = document.getElementById("building");
   const expandedNotes = new Set();
+
 
   const chatInboxView = document.getElementById("chatInboxView");
   const chatThreadView = document.getElementById("chatThreadView");
@@ -174,7 +176,7 @@
     desk_gemini: { nx: 0.80, ny: 0.60, hit: [0.70, 0.40, 0.89, 0.66], label: "🐰 Coding Desk 3 (Gemini / Workers)", action: () => setActiveTab("chat"), screen: [0.761, 0.417, 0.064, 0.064] },
     lounge:      { nx: 0.23, ny: 0.78, hit: [0.10, 0.69, 0.36, 0.92], label: "💬 Groupchat Lounge — Click for Lounge Chat", action: () => setActiveTab("chat") },
     nap_zone:    { nx: 0.76, ny: 0.78, hit: [0.66, 0.70, 0.93, 0.92], label: "🌙 Cozy Nap Cushions (Sleeping Crew)", action: () => setActiveTab("chat") },
-    door:        { nx: 0.50, ny: 0.93, hit: [0.43, 0.90, 0.57, 1.00], label: "🚪 Studio Entrance (New sub-agents walk in here!)", action: () => setActiveTab("chat") },
+    door: { nx: .5, ny: .93, hit: [.43,.82,.57,1], label: "Exit to building", action: () => { building.hidden = false; } },
   };
 
   // Extra cozy pop-up folding laptop spots when >3 critters work at once!
@@ -700,15 +702,29 @@
     const res = await fetch("/api/city");
     const data = await res.json();
     modelCatalog = data.model_catalog;
-    officeSelect.innerHTML = (data.offices || []).map((o) =>
+    const floors = new Map();
+    const offices = data.offices || [];
+    for (const o of offices) {
+      const key = o.district || "engineering";
+      if (!floors.has(key)) floors.set(key, []);
+      floors.get(key).push(o);
+    }
+    building.innerHTML = [...floors].map(([floor, rooms], i) => `
+      <section>Floor ${i + 1} · ${escHtml(floor)}
+        <div>${rooms.map(o => `
+          <button class="btn btn-cream" value="${escHtml(o.office_id)}">🚪 ${escHtml(o.name)}</button>
+        `).join("")}</div>
+      </section>
+    `).reverse().join("");
+    officeSelect.innerHTML = offices.map(o =>
       `<option value="${o.office_id}">${escHtml(o.name)} (${o.kg_symbols} sym)</option>`
     ).join("");
-    const target = selectId || currentOfficeId || (data.offices[0] && data.offices[0].office_id);
+    const target = selectId || currentOfficeId || offices[0]?.office_id;
     if (target) {
-      officeSelect.value = target;
       await selectOffice(target);
     }
   }
+
 
   function renderInstagramThreadList() {
     const q = threadSearchQuery.trim().toLowerCase();
@@ -750,6 +766,8 @@
 
   async function selectOffice(officeId) {
     currentOfficeId = officeId;
+    building.hidden = true;
+    officeSelect.value = officeId;
     currentThreadId = "general";
     sprites.clear();
     if (sse) { sse.close(); sse = null; }
@@ -871,6 +889,10 @@
   });
 
   officeSelect.addEventListener("change", () => selectOffice(officeSelect.value));
+  building.onclick = e => {
+    const room = e.target.closest("button");
+    if (room) selectOffice(room.value);
+  };
   document.getElementById("btnReindex").addEventListener("click", async () => {
     if (!currentOfficeId) return;
     await fetch(`/api/offices/${currentOfficeId}/index`, { method: "POST" });
@@ -1020,7 +1042,10 @@
   });
 
   const dlg = document.getElementById("addOfficeDialog");
-  document.getElementById("btnAddOffice").addEventListener("click", () => dlg.showModal());
+  document.getElementById("btnAddOffice").addEventListener("click", () => {
+    document.getElementById("newOfficeDistrict").value = "engineering";
+    dlg.showModal();
+  });
   document.getElementById("btnCancelOffice").addEventListener("click", () => dlg.close());
   document.getElementById("addOfficeForm").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -1068,6 +1093,7 @@
     drawRoundBox(lx - 20, ly - 2, 40, 8, 2, "#e8dfd2", "#594433", 1.2);
   }
 
+
   function drawScene(t) {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     if (bgReady) ctx.drawImage(bgImg, 0, 0, canvas.width, canvas.height);
@@ -1091,6 +1117,15 @@
       const [x1, y1, x2, y2] = hoveredZone.hit;
       drawRoundBox(x1 * canvas.width, y1 * canvas.height, (x2 - x1) * canvas.width, (y2 - y1) * canvas.height, 16, "rgba(255, 248, 226, 0.16)", "rgba(230, 157, 62, 0.72)", 2.2);
     }
+
+    const x = canvas.width / 2;
+    const y = canvas.height - 80;
+    drawRoundBox(x - 42, y, 84, 80, 6, "#925b36", "#482c19", 5);
+    drawRoundBox(x + 24, y + 40, 10, 10, 5, "#ffd569");
+    ctx.fillStyle = "white";
+    ctx.font = "bold 20px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("EXIT", x, y + 30);
 
     const ordered = Array.from(sprites.values()).sort((a, b) => a.y - b.y);
     // Draw pop-up folding laptops behind their assigned overflow critters!
@@ -1235,7 +1270,7 @@
       sp.x += (sp.tx - sp.x) * 0.1;
       sp.y += (sp.ty - sp.y) * 0.1;
     }
-    drawScene(t);
+    if (building.hidden) drawScene(t);
     requestAnimationFrame(loop);
   }
 
