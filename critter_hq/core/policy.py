@@ -337,10 +337,11 @@ def validate_cost_policy(agent: str, effort: str, allow_high_cost: bool = False)
 
 
 _MUTATION_KEYWORDS = (
-    "fix", "implement", "build", "write", "add ", "create ", "patch", "edit", "bug",
+    "fix", "implement", "impement", "implem", "build", "write", "add ", "create ", "patch", "edit", "bug",
     "move ", "configure", "change ", "replace ", "update ", "remove ", "delete ",
     "rename", "migrate", "install", "commit", "push", "enable ", "disable ",
     "display", "support ", "switch ", "i want ", "incorporate", "refactor", "redesign",
+    "improve", "optimize", "speed up", "faster", "accelerate", "boost", "upgrade", "apply ",
 )
 
 
