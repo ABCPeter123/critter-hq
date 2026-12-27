@@ -144,6 +144,26 @@ class TestServerE2E(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("event: presence", sse_body)
 
+        # 6. Instagram-style group chat threads lifecycle & per-thread filtering
+        status, created_t = self._post(
+            f"/api/offices/{oid}/threads",
+            {"title": "Voice & Mic", "topic": "Audio pipeline", "avatar_emoji": "🎙️"},
+        )
+        self.assertEqual(status, 201)
+        tid = created_t["thread"]["thread_id"]
+        status, st_raw = self._get(f"/api/offices/{oid}/state?thread_id={tid}")
+        self.assertEqual(status, 200)
+        st_thread = json.loads(st_raw)
+        self.assertEqual(st_thread["active_thread_id"], tid)
+        self.assertEqual(st_thread["messages"], [])  # isolated from general thread!
+        self.assertGreaterEqual(len(st_thread["threads"]), 2)
+        with self.assertRaises(urllib.error.HTTPError) as ctx_err:
+            self._post(f"/api/offices/{oid}/threads/general/delete", {})
+        self.assertEqual(ctx_err.exception.code, 400)  # cannot delete General Lounge
+        status, del_ok = self._post(f"/api/offices/{oid}/threads/{tid}/delete", {})
+        self.assertEqual(status, 200)
+        self.assertTrue(del_ok["deleted"])
+
 
 if __name__ == "__main__":
     unittest.main()

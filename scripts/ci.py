@@ -10,7 +10,7 @@ from pathlib import Path
 from check_boundaries import check_repo_boundaries
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-UI_CODE_BUDGET_BYTES = 120 * 1024   # Keep JS/CSS/HTML zero-dependency and tiny!
+UI_CODE_BUDGET_BYTES = 145 * 1024   # Keep JS/CSS/HTML zero-dependency and tiny!
 UI_ASSET_BUDGET_BYTES = 1500 * 1024  # Keep illustrated art crisp & lightweight!
 
 

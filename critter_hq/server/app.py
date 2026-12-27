@@ -153,6 +153,10 @@ def _make_handler(app: CritterApp):
 
                 sub = "/".join(parts[3:])
                 if sub == "state":
+                    threads = app.store.list_threads(office_id)
+                    req_tid = str((qs.get("thread_id") or [""])[0] or "").strip()
+                    valid_tids = {t["thread_id"] for t in threads}
+                    active_tid = req_tid if req_tid in valid_tids else "general"
                     self._send_json(
                         HTTPStatus.OK,
                         {
@@ -164,13 +168,19 @@ def _make_handler(app: CritterApp):
                             "tasks": app.store.list_tasks(office_id, limit=30),
                             "dispatches": app.store.list_dispatches(office_id, limit=25),
                             "checkpoints": app.store.list_checkpoints(office_id, limit=15),
-                            "messages": app.store.list_messages(office_id, limit=60),
+                            "threads": threads,
+                            "active_thread_id": active_tid,
+                            "messages": app.store.list_messages(office_id, limit=60, thread_id=active_tid),
                             "milestones": app.store.list_milestones(office_id, limit=30),
                             "leases": app.store.list_leases(office_id),
                             "kg": get_graph_overview(app.store, office_id, limit=35),
                             "latest_seq": app.store.latest_event_seq(office_id),
                         },
                     )
+                    return
+
+                if sub == "threads":
+                    self._send_json(HTTPStatus.OK, {"ok": True, "threads": app.store.list_threads(office_id)})
                     return
 
                 if sub == "settings":
@@ -377,8 +387,33 @@ def _make_handler(app: CritterApp):
                     self._send_json(HTTPStatus.OK, {"ok": True, "stopped": stopped})
                     return
 
+                if action == "threads":
+                    try:
+                        thread = app.store.create_thread(
+                            office_id,
+                            str(body.get("title") or ""),
+                            topic=str(body.get("topic") or ""),
+                            avatar_emoji=str(body.get("avatar_emoji") or "💬"),
+                        )
+                    except ValueError as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                        return
+                    self._send_json(HTTPStatus.CREATED, {"ok": True, "thread": thread})
+                    return
+
+                if action.startswith("threads/") and action.endswith("/delete"):
+                    tid = action[len("threads/") : -len("/delete")].strip("/")
+                    try:
+                        deleted = app.store.delete_thread(office_id, tid)
+                    except ValueError as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                        return
+                    self._send_json(HTTPStatus.OK, {"ok": True, "deleted": deleted})
+                    return
+
                 if action == "clear-chat":
-                    cleared = app.store.clear_messages(office_id)
+                    tid = str(body.get("thread_id") or "").strip() or None
+                    cleared = app.store.clear_messages(office_id, thread_id=tid)
                     self._send_json(HTTPStatus.OK, {"ok": True, "cleared": cleared})
                     return
 
@@ -416,6 +451,7 @@ def _make_handler(app: CritterApp):
                             spawn_as_subagents=bool(body.get("spawn_as_subagents", False)),
                             callback_url=str(body.get("callback_url") or "").strip() or None,
                             callback_token=str(body.get("callback_token") or "").strip() or None,
+                            thread_id=str(body.get("thread_id") or "general").strip() or "general",
                         )
                     except ValueError as exc:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})

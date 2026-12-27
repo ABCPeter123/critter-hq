@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS agent_presence (
 CREATE TABLE IF NOT EXISTS runs (
     run_id TEXT PRIMARY KEY,
     office_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL DEFAULT 'general',
     objective TEXT NOT NULL,
     strategy TEXT NOT NULL DEFAULT 'auto',
     status TEXT NOT NULL DEFAULT 'running',
@@ -110,9 +111,22 @@ CREATE TABLE IF NOT EXISTS file_leases (
     FOREIGN KEY (office_id) REFERENCES offices(office_id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS chat_threads (
+    office_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    topic TEXT NOT NULL DEFAULT '',
+    avatar_emoji TEXT NOT NULL DEFAULT '☕',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (office_id, thread_id),
+    FOREIGN KEY (office_id) REFERENCES offices(office_id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS messages (
     message_id TEXT PRIMARY KEY,
     office_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL DEFAULT 'general',
     run_id TEXT,
     msg_type TEXT NOT NULL DEFAULT 'chat',
     sender TEXT NOT NULL,
@@ -252,6 +266,15 @@ class CritterStore:
         disp_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(dispatches)").fetchall()}
         if "log_path" not in disp_cols:
             self._conn.execute("ALTER TABLE dispatches ADD COLUMN log_path TEXT NOT NULL DEFAULT ''")
+
+        run_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(runs)").fetchall()}
+        if "thread_id" not in run_cols:
+            self._conn.execute("ALTER TABLE runs ADD COLUMN thread_id TEXT NOT NULL DEFAULT 'general'")
+
+        msg_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(messages)").fetchall()}
+        if "thread_id" not in msg_cols:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN thread_id TEXT NOT NULL DEFAULT 'general'")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_office_thread ON messages(office_id, thread_id, created_at)")
 
         pres_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(agent_presence)").fetchall()}
         additions = [
@@ -581,16 +604,21 @@ class CritterStore:
             }
             self._append_event_unlocked(office_id, "presence", agent_id, payload, now)
 
-            # Mirror every new non-sleeping spoken bubble straight into #office-lounge Group Chat!
+            # Mirror every new non-sleeping spoken bubble straight into Lounge Group Chat!
             skip_bubbles = {"", "Zzz...", "Ready for orders!"}
             if mirror_to_chat and state != "sleeping" and clean_bubble not in skip_bubbles and clean_bubble != prev_bubble:
                 msg_id = new_id("msg")
+                tid = self._resolve_thread_id_unlocked(office_id, run_id, None)
                 self._conn.execute(
                     """
-                    INSERT INTO messages(message_id, office_id, run_id, msg_type, sender, recipient, subject, body, created_at)
-                    VALUES (?, ?, ?, 'bubble', ?, 'all', '', ?, ?)
+                    INSERT INTO messages(message_id, office_id, thread_id, run_id, msg_type, sender, recipient, subject, body, created_at)
+                    VALUES (?, ?, ?, ?, 'bubble', ?, 'all', '', ?, ?)
                     """,
-                    (msg_id, office_id, run_id, speaker_name, clean_bubble, now),
+                    (msg_id, office_id, tid, run_id, speaker_name, clean_bubble, now),
+                )
+                self._conn.execute(
+                    "UPDATE chat_threads SET updated_at = ? WHERE office_id = ? AND thread_id = ?",
+                    (now, office_id, tid),
                 )
                 self._append_event_unlocked(
                     office_id,
@@ -599,6 +627,7 @@ class CritterStore:
                     {
                         "message_id": msg_id,
                         "office_id": office_id,
+                        "thread_id": tid,
                         "run_id": run_id,
                         "msg_type": "bubble",
                         "sender": speaker_name,
@@ -715,17 +744,19 @@ class CritterStore:
 
     # --- Runs, Tasks, Dispatches ---
 
-    def create_run(self, office_id: str, objective: str, strategy: str = "auto") -> dict[str, Any]:
+    def create_run(self, office_id: str, objective: str, strategy: str = "auto", thread_id: str = "general") -> dict[str, Any]:
         run_id = new_id("run")
         now = utc_now()
+        tid = (thread_id or "general").strip() or "general"
         with self._lock:
+            self._ensure_default_thread_unlocked(office_id)
             self._conn.execute(
-                "INSERT INTO runs(run_id, office_id, objective, strategy, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'running', ?, ?)",
-                (run_id, office_id, objective, strategy, now, now),
+                "INSERT INTO runs(run_id, office_id, thread_id, objective, strategy, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'running', ?, ?)",
+                (run_id, office_id, tid, objective, strategy, now, now),
             )
-            self._append_event_unlocked(office_id, "run_created", "orchestrator", {"run_id": run_id, "objective": objective}, now)
+            self._append_event_unlocked(office_id, "run_created", "orchestrator", {"run_id": run_id, "thread_id": tid, "objective": objective}, now)
             self._conn.commit()
-            return {"run_id": run_id, "office_id": office_id, "objective": objective, "strategy": strategy, "status": "running", "created_at": now}
+            return {"run_id": run_id, "office_id": office_id, "thread_id": tid, "objective": objective, "strategy": strategy, "status": "running", "created_at": now}
 
     def update_run_status(self, run_id: str, office_id: str, status: str) -> None:
         now = utc_now()
@@ -940,7 +971,208 @@ class CritterStore:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    # --- Groupchat / Inter-Agent Mailbox ---
+    # --- Group Chats (Threads) & Lightweight Per-Chat Memory ---
+
+    def _ensure_default_thread_unlocked(self, office_id: str) -> None:
+        now = utc_now()
+        self._conn.execute(
+            """
+            INSERT OR IGNORE INTO chat_threads(office_id, thread_id, title, topic, avatar_emoji, created_at, updated_at)
+            VALUES (?, 'general', 'General Lounge', 'Main project group chat', '☕', ?, ?)
+            """,
+            (office_id, now, now),
+        )
+
+    def _resolve_thread_id_unlocked(self, office_id: str, run_id: str | None, thread_id: str | None) -> str:
+        self._ensure_default_thread_unlocked(office_id)
+        if thread_id and thread_id.strip():
+            return thread_id.strip()
+        if run_id:
+            row = self._conn.execute("SELECT thread_id FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            if row and row["thread_id"]:
+                return str(row["thread_id"])
+        return "general"
+
+    def ensure_default_thread(self, office_id: str) -> dict[str, Any]:
+        with self._lock:
+            self._ensure_default_thread_unlocked(office_id)
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM chat_threads WHERE office_id = ? AND thread_id = 'general'",
+                (office_id,),
+            ).fetchone()
+            return dict(row)
+
+    def create_thread(
+        self,
+        office_id: str,
+        title: str,
+        *,
+        topic: str = "",
+        avatar_emoji: str = "💬",
+    ) -> dict[str, Any]:
+        clean_title = " ".join((title or "").split())[:60]
+        if not clean_title:
+            raise ValueError("Group chat name is required.")
+        clean_topic = " ".join((topic or "").split())[:120]
+        emoji = (avatar_emoji or "💬").strip()[:8] or "💬"
+        tid = new_id("chat")
+        now = utc_now()
+        with self._lock:
+            self._ensure_default_thread_unlocked(office_id)
+            self._conn.execute(
+                """
+                INSERT INTO chat_threads(office_id, thread_id, title, topic, avatar_emoji, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (office_id, tid, clean_title, clean_topic, emoji, now, now),
+            )
+            item = {
+                "office_id": office_id,
+                "thread_id": tid,
+                "title": clean_title,
+                "topic": clean_topic,
+                "avatar_emoji": emoji,
+                "created_at": now,
+                "updated_at": now,
+                "message_count": 0,
+                "last_message_preview": "",
+                "last_message_sender": "",
+                "last_message_at": now,
+            }
+            self._append_event_unlocked(office_id, "thread_created", "boss", item, now)
+            self._conn.commit()
+            return item
+
+    def delete_thread(self, office_id: str, thread_id: str) -> bool:
+        tid = (thread_id or "").strip()
+        if not tid or tid == "general":
+            raise ValueError("Cannot delete the default General Lounge group chat.")
+        now = utc_now()
+        with self._lock:
+            self._conn.execute("DELETE FROM messages WHERE office_id = ? AND thread_id = ?", (office_id, tid))
+            cur = self._conn.execute(
+                "DELETE FROM chat_threads WHERE office_id = ? AND thread_id = ?",
+                (office_id, tid),
+            )
+            if cur.rowcount:
+                self._append_event_unlocked(office_id, "thread_deleted", "boss", {"thread_id": tid}, now)
+            self._conn.commit()
+            return bool(cur.rowcount)
+
+    def get_thread(self, office_id: str, thread_id: str) -> dict[str, Any] | None:
+        tid = (thread_id or "general").strip() or "general"
+        with self._lock:
+            self._ensure_default_thread_unlocked(office_id)
+            row = self._conn.execute(
+                "SELECT * FROM chat_threads WHERE office_id = ? AND thread_id = ?",
+                (office_id, tid),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_threads(self, office_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            self._ensure_default_thread_unlocked(office_id)
+            self._conn.commit()
+            rows = self._conn.execute(
+                """
+                SELECT t.*,
+                       (SELECT COUNT(*) FROM messages m WHERE m.office_id = t.office_id AND m.thread_id = t.thread_id) AS message_count,
+                       (SELECT m.body FROM messages m WHERE m.office_id = t.office_id AND m.thread_id = t.thread_id ORDER BY m.created_at DESC LIMIT 1) AS last_body,
+                       (SELECT m.sender FROM messages m WHERE m.office_id = t.office_id AND m.thread_id = t.thread_id ORDER BY m.created_at DESC LIMIT 1) AS last_sender,
+                       (SELECT m.created_at FROM messages m WHERE m.office_id = t.office_id AND m.thread_id = t.thread_id ORDER BY m.created_at DESC LIMIT 1) AS last_at
+                FROM chat_threads t
+                WHERE t.office_id = ?
+                ORDER BY COALESCE(last_at, t.updated_at) DESC
+                """,
+                (office_id,),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                body = " ".join(str(r["last_body"] or "").replace("```", " ").split())
+                out.append(
+                    {
+                        "office_id": r["office_id"],
+                        "thread_id": r["thread_id"],
+                        "title": r["title"],
+                        "topic": r["topic"],
+                        "avatar_emoji": r["avatar_emoji"],
+                        "created_at": r["created_at"],
+                        "updated_at": r["updated_at"],
+                        "message_count": int(r["message_count"] or 0),
+                        "last_message_preview": (body[:92] + "…") if len(body) > 92 else body,
+                        "last_message_sender": str(r["last_sender"] or ""),
+                        "last_message_at": str(r["last_at"] or r["updated_at"]),
+                    }
+                )
+            return out
+
+    def build_thread_memory(
+        self,
+        office_id: str,
+        thread_id: str = "general",
+        *,
+        max_chars: int = 750,
+        max_turns: int = 6,
+        exclude_run_id: str | None = None,
+    ) -> str:
+        """Build a tiny, token-lightweight summary of recent Boss prompts & Pip outcomes in THIS group chat."""
+        tid = (thread_id or "general").strip() or "general"
+        with self._lock:
+            self._ensure_default_thread_unlocked(office_id)
+            t_row = self._conn.execute(
+                "SELECT title, topic FROM chat_threads WHERE office_id = ? AND thread_id = ?",
+                (office_id, tid),
+            ).fetchone()
+            rows = self._conn.execute(
+                """
+                SELECT sender, recipient, msg_type, body, run_id
+                FROM messages
+                WHERE office_id = ? AND thread_id = ?
+                  AND msg_type IN ('boss', 'chat', 'final_report')
+                ORDER BY created_at DESC
+                LIMIT 28
+                """,
+                (office_id, tid),
+            ).fetchall()
+
+        picked: list[str] = []
+        for r in reversed(rows):
+            if exclude_run_id and r["run_id"] == exclude_run_id:
+                continue
+            sender = str(r["sender"] or "")
+            mtype = str(r["msg_type"] or "")
+            # Keep Boss requests and Pip's final reports / key answers — skip noisy status chatter
+            is_boss = sender.lower() == "boss"
+            is_pip_report = sender == "Pip" and mtype == "final_report"
+            is_pip_chat = sender == "Pip" and mtype == "chat" and not str(r["body"] or "").startswith(("🚀", "🔋", "🛑", "🦉", "⚡"))
+            if not (is_boss or is_pip_report or is_pip_chat):
+                continue
+            raw = str(r["body"] or "").strip()
+            if not raw:
+                continue
+            # Strip code fences and collapse whitespace for maximum token efficiency
+            compact = " ".join(raw.replace("```", " ").replace("#", "").split())
+            lim = 140 if is_boss else 200
+            if len(compact) > lim:
+                compact = compact[: lim - 1].rsplit(" ", 1)[0] + "…"
+            tag = "Boss" if is_boss else "Pip"
+            picked.append(f"- {tag}: {compact}")
+
+        if not picked:
+            return ""
+        picked = picked[-max_turns:]
+        title = str(t_row["title"]) if t_row else tid
+        topic = f" ({t_row['topic']})" if (t_row and t_row["topic"]) else ""
+        header = f"[Recent Group Chat Memory — #{title}{topic}]"
+        lines: list[str] = [header]
+        total = len(header)
+        for line in reversed(picked):
+            if total + len(line) + 1 > max_chars:
+                break
+            lines.insert(1, line)
+            total += len(line) + 1
+        return "\n".join(lines) if len(lines) > 1 else ""
 
     def post_message(
         self,
@@ -952,20 +1184,27 @@ class CritterStore:
         msg_type: str = "chat",
         subject: str = "",
         run_id: str | None = None,
+        thread_id: str | None = None,
     ) -> dict[str, Any]:
         msg_id = new_id("msg")
         now = utc_now()
         with self._lock:
+            tid = self._resolve_thread_id_unlocked(office_id, run_id, thread_id)
             self._conn.execute(
                 """
-                INSERT INTO messages(message_id, office_id, run_id, msg_type, sender, recipient, subject, body, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO messages(message_id, office_id, thread_id, run_id, msg_type, sender, recipient, subject, body, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (msg_id, office_id, run_id, msg_type, sender, recipient, subject, body, now),
+                (msg_id, office_id, tid, run_id, msg_type, sender, recipient, subject, body, now),
+            )
+            self._conn.execute(
+                "UPDATE chat_threads SET updated_at = ? WHERE office_id = ? AND thread_id = ?",
+                (now, office_id, tid),
             )
             msg = {
                 "message_id": msg_id,
                 "office_id": office_id,
+                "thread_id": tid,
                 "run_id": run_id,
                 "msg_type": msg_type,
                 "sender": sender,
@@ -978,19 +1217,31 @@ class CritterStore:
             self._conn.commit()
             return msg
 
-    def list_messages(self, office_id: str, limit: int = 40) -> list[dict[str, Any]]:
+    def list_messages(self, office_id: str, limit: int = 40, thread_id: str | None = None) -> list[dict[str, Any]]:
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM messages WHERE office_id = ? ORDER BY created_at DESC LIMIT ?",
-                (office_id, limit),
-            ).fetchall()
+            if thread_id:
+                rows = self._conn.execute(
+                    "SELECT * FROM messages WHERE office_id = ? AND thread_id = ? ORDER BY created_at DESC LIMIT ?",
+                    (office_id, thread_id, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM messages WHERE office_id = ? ORDER BY created_at DESC LIMIT ?",
+                    (office_id, limit),
+                ).fetchall()
             return [dict(r) for r in reversed(rows)]
 
-    def clear_messages(self, office_id: str) -> int:
-        """Clear the visible Lounge Chat feed while keeping runs, tasks, checkpoints, and SSD logs intact."""
+    def clear_messages(self, office_id: str, thread_id: str | None = None) -> int:
+        """Clear the visible Lounge Chat feed (for one thread or the whole office) while keeping SSD logs intact."""
         now = utc_now()
         with self._lock:
-            cur = self._conn.execute("DELETE FROM messages WHERE office_id = ?", (office_id,))
+            if thread_id:
+                cur = self._conn.execute(
+                    "DELETE FROM messages WHERE office_id = ? AND thread_id = ?",
+                    (office_id, thread_id),
+                )
+            else:
+                cur = self._conn.execute("DELETE FROM messages WHERE office_id = ?", (office_id,))
             self._conn.execute(
                 """
                 UPDATE agent_presence
@@ -1000,7 +1251,13 @@ class CritterStore:
                 """,
                 (now, office_id),
             )
-            self._append_event_unlocked(office_id, "messages_cleared", "boss", {"cleared": int(cur.rowcount or 0)}, now)
+            self._append_event_unlocked(
+                office_id,
+                "messages_cleared",
+                "boss",
+                {"cleared": int(cur.rowcount or 0), "thread_id": thread_id or "all"},
+                now,
+            )
             self._conn.commit()
             return int(cur.rowcount or 0)
 

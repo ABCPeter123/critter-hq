@@ -352,6 +352,45 @@ class TestOrchestrator(unittest.TestCase):
         run2, tasks2 = orch.plan_tasks(office_id=oid, objective="Fix another bug in app.py", strategy="auto", mode="edit")
         self.assertNotEqual(tasks2[0]["assigned_agent"].split("|")[0], "gemini")
 
+    def test_group_chat_threads_keep_isolated_lightweight_memory(self) -> None:
+        runner = FakeRunner()
+        orch = OfficeOrchestrator(self.store, runner=runner)
+        oid = self.office["office_id"]
+
+        t_speed = self.store.create_thread(oid, "Freefall Speed", topic="KV-cache tuning", avatar_emoji="⚡")
+        t_ui = self.store.create_thread(oid, "UI Polish", topic="Theme colors", avatar_emoji="🎨")
+
+        # Turn 1 inside "Freefall Speed"
+        r1, _ = orch.plan_tasks(
+            office_id=oid, objective="Explain start_mic latency", strategy="auto", mode="read-only", thread_id=t_speed["thread_id"]
+        )
+        orch.execute_run(office_id=oid, run_id=r1["run_id"])
+
+        # Turn 2 inside "Freefall Speed" MUST receive lightweight memory from Turn 1
+        runner.calls.clear()
+        r2, _ = orch.plan_tasks(
+            office_id=oid, objective="Now apply the second option", strategy="auto", mode="read-only", thread_id=t_speed["thread_id"]
+        )
+        orch.execute_run(office_id=oid, run_id=r2["run_id"])
+        self.assertTrue(runner.calls)
+        speed_prompt = runner.calls[0]["prompt"]
+        self.assertIn("Recent Group Chat Memory — #Freefall Speed", speed_prompt)
+        self.assertIn("Explain start_mic latency", speed_prompt)
+
+        # Turn 1 inside "UI Polish" must NOT see "Freefall Speed" memory!
+        runner.calls.clear()
+        r3, _ = orch.plan_tasks(
+            office_id=oid, objective="What CSS colors are used?", strategy="auto", mode="read-only", thread_id=t_ui["thread_id"]
+        )
+        orch.execute_run(office_id=oid, run_id=r3["run_id"])
+        ui_prompt = runner.calls[0]["prompt"]
+        self.assertNotIn("Freefall Speed", ui_prompt)
+        self.assertNotIn("Explain start_mic latency", ui_prompt)
+
+        # Memory stays strictly lightweight (<= 750 chars)
+        mem = self.store.build_thread_memory(oid, t_speed["thread_id"], max_chars=750)
+        self.assertLessEqual(len(mem), 750)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -346,6 +346,7 @@ class OfficeOrchestrator:
         task_type: str | None = None,
         allow_high_cost: bool | None = None,
         lease_paths: list[str] | None = None,
+        thread_id: str = "general",
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """Deterministically plan a Run + Task DAG strictly honoring disabled agents & per-task model/effort policy."""
         office = self.store.get_office(office_id)
@@ -356,7 +357,7 @@ class OfficeOrchestrator:
         strategy_key = strategy.strip().lower()
         orch_mode = office.get("orchestrator_mode") or "deterministic"
         inferred_type = task_type or classify_task_type(objective)
-        run = self.store.create_run(office_id, objective, strategy=strategy_key)
+        run = self.store.create_run(office_id, objective, strategy=strategy_key, thread_id=thread_id)
         run_id = run["run_id"]
         leases = list(lease_paths or [])
         if quota_status["exhausted"] or quota_status["low"]:
@@ -767,6 +768,7 @@ class OfficeOrchestrator:
         spawn_as_subagents: bool = False,
         callback_url: str | None = None,
         callback_token: str | None = None,
+        thread_id: str = "general",
     ) -> dict[str, Any]:
         office = self.store.get_office(office_id)
         if not office:
@@ -783,6 +785,7 @@ class OfficeOrchestrator:
             model=model,
             task_type=task_type,
             allow_high_cost=allow_high_cost,
+            thread_id=thread_id,
         )
         use_subagents = spawn_as_subagents or strategy.strip().lower() == "spawn-subagents"
         t = threading.Thread(
@@ -864,12 +867,15 @@ class OfficeOrchestrator:
         self.store.set_agent_presence(
             office_id, "orchestrator", state="waking", station="boss_desk", bubble="Got your note, Boss! Checking the map..."
         )
-        # Warm human-style Boss prompt + Pip acknowledgement in groupchat
-        run_row = self.store.conn.execute("SELECT objective FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        # Warm human-style Boss prompt + Pip acknowledgement in the active group chat
+        run_row = self.store.conn.execute("SELECT objective, thread_id FROM runs WHERE run_id = ?", (run_id,)).fetchone()
         objective_text = run_row["objective"] if run_row else run_id
+        thread_id = (run_row["thread_id"] if run_row and run_row["thread_id"] else "general")
+        thread_memory = self.store.build_thread_memory(office_id, thread_id, max_chars=750, exclude_run_id=run_id)
         self.store.post_message(
             office_id=office_id,
             run_id=run_id,
+            thread_id=thread_id,
             sender="Boss",
             recipient="Pip",
             msg_type="boss",
@@ -878,9 +884,11 @@ class OfficeOrchestrator:
         )
 
         index_office_workspace(self.store, office_id, workspace)
-        # Compact shared PipelineState (never pass bloated chat history between models!)
+        # Compact shared PipelineState + lightweight per-group-chat memory (~185 tok max)
         run_context: dict[str, Any] = {
             "objective": objective_text,
+            "thread_id": thread_id,
+            "thread_memory": thread_memory,
             "last_editor_provider": None,
             "allow_high_override": allow_high_cost,
             "pipeline_state": {
@@ -1724,6 +1732,7 @@ class OfficeOrchestrator:
             )
 
             def _assemble_prompt_for(target_prov: str, extra_failure_note: str = "") -> str:
+                mem_block = f"{ctx_bag['thread_memory']}\n\n" if ctx_bag.get("thread_memory") else ""
                 up = upstream_notes + (f"\n\n=== PRIOR ATTEMPT FAILURE (ESCALATED) ===\n{extra_failure_note}" if extra_failure_note else "")
                 if target_prov == "qwen":
                     live_ctx = get_live_qwen_ctx() if isinstance(self.runner, HeadlessCLIRunner) else 32768
@@ -1731,7 +1740,7 @@ class OfficeOrchestrator:
                     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
                     preflight_path = self.checkpoint_dir / f"{stamp}-{task_id}-preflight.md"
                     guarded = guard_and_compact_prompt(
-                        kg_packet=f"{kg_text}{snippet_block}",
+                        kg_packet=f"{mem_block}{kg_text}{snippet_block}",
                         upstream_notes=up,
                         task_prompt=task["prompt"],
                         mode=task["mode"],
@@ -1752,7 +1761,7 @@ class OfficeOrchestrator:
                             body=f"💾 Context guard saved full context to SSD checkpoint so nothing gets lost (compacted to ~{guarded['estimated_tokens']} tok).",
                         )
                     return guarded["prompt"]
-                return f"{kg_text}{up}\n\n=== TASK ({task['mode']}) ===\n{task['prompt']}\n\n{coder_guidance}"
+                return f"{mem_block}{kg_text}{up}\n\n=== TASK ({task['mode']}) ===\n{task['prompt']}\n\n{coder_guidance}"
 
             # Build Escalation Ladder for pipeline tasks (starts at assigned tier, escalates ONLY on failure!)
             # If starting on a paid agent (Turbo mode), escalate to OTHER paid agents FIRST before falling back to local Mochi!

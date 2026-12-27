@@ -70,19 +70,45 @@
         <button class="seg-tab" data-tab="orch">🦉 Pip &amp; Crew</button>
       </nav>
 
-      <!-- Tab 1: Human Cozy Groupchat -->
+      <!-- Tab 1: Instagram-Style Group Chats & Lounge -->
       <div class="panel active" id="panel-chat">
-        <div class="chat-banner">
-          <div class="banner-art">☕</div>
-          <div style="flex:1">
-            <strong>#office-lounge</strong>
-            <span>Big updates, edits &amp; handoffs (micro-steps stay on canvas bubbles)</span>
+        <!-- View A: Instagram DM Inbox (Group Chat Picker) -->
+        <div id="chatInboxView" class="ig-view hidden">
+          <div class="ig-top">
+            <div class="ig-handle-wrap">
+              <strong id="igOfficeHandle">@office</strong>
+              <span class="ig-chevron">▾</span>
+            </div>
+            <button type="button" id="btnNewThread" class="ig-compose-btn" title="Start a new group chat for another part of this project">✎</button>
           </div>
-          <button type="button" id="btnClearChat" class="btn btn-soft btn-xs" title="Clear visible chat (all logs & tasks stay saved on SSD)">🧹 Clear</button>
+          <div class="ig-search-wrap">
+            <span class="ig-search-ico">🔍</span>
+            <input id="igThreadSearch" type="text" placeholder="Search group chats..." autocomplete="off" />
+          </div>
+          <div class="ig-notes-strip" id="igNotesStrip"></div>
+          <div class="ig-sec-head">
+            <strong>Messages</strong>
+            <span id="igThreadCount" class="ig-sec-sub">1 chat</span>
+          </div>
+          <div class="ig-thread-list" id="igThreadList"></div>
         </div>
-        <div class="roster-bar" id="crewStrip"></div>
-        <div class="chat-feed" id="chatFeed"></div>
-        <div id="typingRow" class="typing-row hidden"></div>
+
+        <!-- View B: Active Group Chat Conversation -->
+        <div id="chatThreadView" class="ig-view">
+          <div class="ig-thread-bar">
+            <button type="button" id="btnBackInbox" class="ig-back-btn" title="Switch group chats (Instagram DM Inbox)">‹</button>
+            <div class="ig-mini-ring" id="activeThreadAvatar">☕</div>
+            <div class="ig-thread-meta" id="activeThreadHeaderClick" title="Click to switch group chats">
+              <strong id="activeThreadTitle">General Lounge</strong>
+              <span id="activeThreadSub">🧠 Lightweight chat memory active</span>
+            </div>
+            <button type="button" id="btnQuickNewThread" class="btn btn-soft btn-xs" title="New group chat">✎</button>
+            <button type="button" id="btnClearChat" class="btn btn-soft btn-xs" title="Clear this group chat (logs & other chats stay saved)">🧹</button>
+          </div>
+          <div class="roster-bar" id="crewStrip"></div>
+          <div class="chat-feed" id="chatFeed"></div>
+          <div id="typingRow" class="typing-row hidden"></div>
+        </div>
       </div>
 
       <!-- Tab 2: Illustrated Corkboard -->
@@ -317,6 +343,32 @@
       </div>
     </div>
   </div>
+
+  <!-- New Group Chat Modal (Instagram Compose Style) -->
+  <dialog id="newThreadDialog" class="modal">
+    <form method="dialog" id="newThreadForm">
+      <h3>💬 New Group Chat</h3>
+      <p class="helper-text">Each group chat keeps its own lightweight conversation memory for a separate part of this project.</p>
+      <label>Group Chat Name <input id="newThreadTitle" required maxlength="60" placeholder="e.g. Freefall Speed, Voice & Mic, UI Polish" /></label>
+      <label>Focus / Topic (optional) <input id="newThreadTopic" maxlength="120" placeholder="e.g. Latency tuning & KV-cache" /></label>
+      <label>Group Icon
+        <div class="ig-emoji-row" id="igEmojiPicker">
+          <button type="button" class="ig-emoji-opt active" data-emoji="🚀">🚀</button>
+          <button type="button" class="ig-emoji-opt" data-emoji="⚡">⚡</button>
+          <button type="button" class="ig-emoji-opt" data-emoji="🎨">🎨</button>
+          <button type="button" class="ig-emoji-opt" data-emoji="🎙️">🎙️</button>
+          <button type="button" class="ig-emoji-opt" data-emoji="🛠️">🛠️</button>
+          <button type="button" class="ig-emoji-opt" data-emoji="🧪">🧪</button>
+          <button type="button" class="ig-emoji-opt" data-emoji="🧠">🧠</button>
+          <button type="button" class="ig-emoji-opt" data-emoji="☕">☕</button>
+        </div>
+      </label>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-soft" id="btnCancelThread">Cancel</button>
+        <button type="submit" class="btn btn-warm">Create Group Chat</button>
+      </div>
+    </form>
+  </dialog>
 
   <!-- Add New Office Modal -->
   <dialog id="addOfficeDialog" class="modal">

@@ -25,12 +25,44 @@
   bgImg.src = "/assets/office-bg.jpg";
 
   let currentOfficeId = null;
+  let currentThreadId = "general";
+  let currentThreads = [];
+  let chatViewMode = "thread";
+  let threadSearchQuery = "";
+  let selectedNewEmoji = "🚀";
   let currentSettings = null;
   let lastOfficeState = null;
   let modelCatalog = null;
   let sse = null;
   let hoveredZone = null;
   const expandedNotes = new Set();
+
+  const chatInboxView = document.getElementById("chatInboxView");
+  const chatThreadView = document.getElementById("chatThreadView");
+  const igOfficeHandle = document.getElementById("igOfficeHandle");
+  const igThreadSearch = document.getElementById("igThreadSearch");
+  const igNotesStrip = document.getElementById("igNotesStrip");
+  const igThreadCount = document.getElementById("igThreadCount");
+  const igThreadList = document.getElementById("igThreadList");
+  const activeThreadAvatar = document.getElementById("activeThreadAvatar");
+  const activeThreadTitle = document.getElementById("activeThreadTitle");
+  const activeThreadSub = document.getElementById("activeThreadSub");
+
+  function setChatView(mode) {
+    chatViewMode = mode === "inbox" ? "inbox" : "thread";
+    chatInboxView.classList.toggle("hidden", chatViewMode !== "inbox");
+    chatThreadView.classList.toggle("hidden", chatViewMode === "inbox");
+  }
+
+  function formatAgo(iso) {
+    if (!iso) return "";
+    const diff = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 1000));
+    if (!Number.isFinite(diff)) return "";
+    if (diff < 60) return "now";
+    if (diff < 3600) return `${Math.floor(diff / 60)}m`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
+    return `${Math.floor(diff / 86400)}d`;
+  }
 
   function smartPreview(str, max = 120) {
     const s = String(str || "").trim();
@@ -488,6 +520,42 @@
       </span>`;
     }).join("");
 
+    // Instagram-Style DM Inbox + Active Group Chat Header
+    currentThreads = data.threads || [];
+    if (data.active_thread_id) currentThreadId = data.active_thread_id;
+    const activeThread = currentThreads.find((t) => t.thread_id === currentThreadId) || currentThreads[0] || {
+      thread_id: "general", title: "General Lounge", topic: "Main project group chat", avatar_emoji: "☕", message_count: 0,
+    };
+    const handle = "@" + String(data.office.name || "office").toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
+    igOfficeHandle.textContent = handle;
+    activeThreadAvatar.textContent = activeThread.avatar_emoji || "☕";
+    activeThreadTitle.textContent = activeThread.title || "General Lounge";
+    const ctxNote = activeThread.message_count > 0
+      ? `🧠 Memory active (${activeThread.message_count} msgs)`
+      : (activeThread.topic || "🧠 Lightweight chat memory ready");
+    activeThreadSub.textContent = activeThread.topic && activeThread.message_count > 0
+      ? `${activeThread.topic} · ${ctxNote}`
+      : ctxNote;
+    const pInp = document.getElementById("promptInput");
+    if (pInp) pInp.placeholder = `Message #${activeThread.title || "General Lounge"}...`;
+
+    // Active Crew Notes strip (Instagram DM top avatars)
+    igNotesStrip.innerHTML = (data.presence || []).slice(0, 6).map((p) => {
+      const prof = p.profile || {};
+      const isAwake = p.state !== "sleeping";
+      const note = isAwake ? smartPreview(p.bubble || p.state, 18) : "Zzz...";
+      return `<div class="ig-note-item" title="${escHtml(prof.creature_name || p.agent_id)}: ${escHtml(p.bubble || p.state)}">
+        <div class="ig-note-bubble">${escHtml(note)}</div>
+        <div class="ig-note-ring ${isAwake ? "" : "idle"}">
+          <div class="ig-note-inner">${avatarSvg(prof.creature_name || p.agent_id)}</div>
+          ${isAwake ? '<span class="ig-online-dot"></span>' : ""}
+        </div>
+        <span class="ig-note-name">${escHtml((prof.creature_name || p.agent_id).split(" ")[0])}</span>
+      </div>`;
+    }).join("");
+
+    renderInstagramThreadList();
+
     // Cozy Human Groupchat (Antigravity-style Markdown & Pip Final Report Cards)
     chatFeed.innerHTML = (data.messages || []).length
       ? data.messages.map((m) => {
@@ -509,8 +577,8 @@
       : `<div class="msg-row">
           <div class="msg-avatar">${avatarSvg("Pip")}</div>
           <div class="msg-col">
-            <div class="msg-meta"><strong>Pip</strong> · studio open</div>
-            <div class="bubble-box">Welcome to the studio, Boss! ☕ Tell me what we're building below, or click <b>✨ Demo Crew</b> to watch 4 critters grab desks &amp; folding laptops!</div>
+            <div class="msg-meta"><strong>Pip</strong> · #${escHtml(activeThread.title)}</div>
+            <div class="bubble-box">Welcome to <b>${escHtml(activeThread.title)}</b>! ${escHtml(activeThread.avatar_emoji || "☕")} Every message here builds lightweight context just for this group chat. Click <b>‹</b> above anytime to switch group chats!</div>
           </div>
         </div>`;
     chatFeed.scrollTop = chatFeed.scrollHeight;
@@ -600,23 +668,58 @@
     }
   }
 
+  function renderInstagramThreadList() {
+    const q = threadSearchQuery.trim().toLowerCase();
+    const list = currentThreads.filter((t) =>
+      !q || (t.title || "").toLowerCase().includes(q) || (t.topic || "").toLowerCase().includes(q) || (t.last_message_preview || "").toLowerCase().includes(q)
+    );
+    igThreadCount.textContent = `${list.length} ${list.length === 1 ? "chat" : "chats"}`;
+    igThreadList.innerHTML = list.length
+      ? list.map((t) => {
+          const isActive = t.thread_id === currentThreadId;
+          const who = t.last_message_sender ? `${t.last_message_sender === "Boss" ? "You" : t.last_message_sender}: ` : "";
+          const ago = t.last_message_at ? ` · ${formatAgo(t.last_message_at)}` : "";
+          const prev = t.last_message_preview ? `${who}${t.last_message_preview}${ago}` : (t.topic || "Tap to start chatting...");
+          const delBtn = t.thread_id !== "general"
+            ? `<button type="button" class="ig-del-btn" data-del-thread="${escHtml(t.thread_id)}" title="Delete group chat">✕</button>`
+            : "";
+          return `<div class="ig-thread-row ${isActive ? "active" : ""}" data-thread-id="${escHtml(t.thread_id)}">
+            <div class="ig-avatar-ring"><div class="ig-avatar-inner">${escHtml(t.avatar_emoji || "💬")}</div></div>
+            <div class="ig-row-mid">
+              <div class="ig-row-top"><strong>${escHtml(t.title)}</strong></div>
+              <div class="ig-row-preview">${escHtml(prev)}</div>
+            </div>
+            <div class="ig-row-right">
+              ${t.message_count > 0 ? `<span class="ig-ctx-pill" title="Lightweight memory messages">🧠 ${t.message_count}</span>` : ""}
+              ${isActive ? '<span class="ig-active-dot" title="Active chat"></span>' : ""}
+              ${delBtn}
+            </div>
+          </div>`;
+        }).join("")
+      : `<div class="helper-text" style="text-align:center;padding:18px">No matching group chats. Click <b>✎</b> to create one!</div>`;
+  }
+
+  async function refreshOfficeState(officeId) {
+    const res = await fetch(`/api/offices/${officeId}/state?thread_id=${encodeURIComponent(currentThreadId)}`);
+    const data = await res.json();
+    if (data.ok) renderPanels(data);
+    return data;
+  }
+
   async function selectOffice(officeId) {
     currentOfficeId = officeId;
+    currentThreadId = "general";
     sprites.clear();
     if (sse) { sse.close(); sse = null; }
-    const res = await fetch(`/api/offices/${officeId}/state`);
-    const data = await res.json();
+    const data = await refreshOfficeState(officeId);
     if (!data.ok) return;
-    renderPanels(data);
 
     sse = new EventSource(`/api/offices/${officeId}/events?since=${data.latest_seq || 0}`);
     const refresh = async () => {
       if (currentOfficeId !== officeId) return;
-      const r = await fetch(`/api/offices/${officeId}/state`);
-      const fresh = await r.json();
-      if (fresh.ok) renderPanels(fresh);
+      await refreshOfficeState(officeId);
     };
-    ["presence", "worker_spawned", "worker_despawned", "message", "messages_cleared", "checkpoint_saved", "task_created", "task_updated", "milestone", "kg_indexed", "run_updated", "orchestrator_mode", "settings_updated"].forEach((ev) => {
+    ["presence", "worker_spawned", "worker_despawned", "message", "messages_cleared", "thread_created", "thread_deleted", "checkpoint_saved", "task_created", "task_updated", "milestone", "kg_indexed", "run_updated", "orchestrator_mode", "settings_updated"].forEach((ev) => {
       sse.addEventListener(ev, refresh);
     });
   }
@@ -659,7 +762,70 @@
 
   document.getElementById("btnClearChat").addEventListener("click", async () => {
     if (!currentOfficeId) return;
-    await fetch(`/api/offices/${currentOfficeId}/clear-chat`, { method: "POST" });
+    await fetch(`/api/offices/${currentOfficeId}/clear-chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ thread_id: currentThreadId }),
+    });
+  });
+
+  // Instagram DM Group Chat Picker interactions
+  document.getElementById("btnBackInbox").addEventListener("click", () => setChatView("inbox"));
+  document.getElementById("activeThreadHeaderClick").addEventListener("click", () => setChatView("inbox"));
+  igThreadSearch.addEventListener("input", () => {
+    threadSearchQuery = igThreadSearch.value || "";
+    renderInstagramThreadList();
+  });
+  igThreadList.addEventListener("click", async (e) => {
+    const delBtn = e.target.closest("[data-del-thread]");
+    if (delBtn && currentOfficeId) {
+      e.stopPropagation();
+      const delId = delBtn.dataset.delThread;
+      if (!confirm("Delete this group chat and its messages?")) return;
+      await fetch(`/api/offices/${currentOfficeId}/threads/${encodeURIComponent(delId)}/delete`, { method: "POST" });
+      if (currentThreadId === delId) currentThreadId = "general";
+      await refreshOfficeState(currentOfficeId);
+      return;
+    }
+    const row = e.target.closest("[data-thread-id]");
+    if (!row || !currentOfficeId) return;
+    currentThreadId = row.dataset.threadId;
+    setChatView("thread");
+    await refreshOfficeState(currentOfficeId);
+  });
+
+  const newThreadDlg = document.getElementById("newThreadDialog");
+  const openNewThreadDlg = () => {
+    document.getElementById("newThreadTitle").value = "";
+    document.getElementById("newThreadTopic").value = "";
+    newThreadDlg.showModal();
+  };
+  document.getElementById("btnNewThread").addEventListener("click", openNewThreadDlg);
+  document.getElementById("btnQuickNewThread").addEventListener("click", openNewThreadDlg);
+  document.getElementById("btnCancelThread").addEventListener("click", () => newThreadDlg.close());
+  document.getElementById("igEmojiPicker").addEventListener("click", (e) => {
+    const btn = e.target.closest(".ig-emoji-opt");
+    if (!btn) return;
+    selectedNewEmoji = btn.dataset.emoji || "💬";
+    document.querySelectorAll(".ig-emoji-opt").forEach((b) => b.classList.toggle("active", b === btn));
+  });
+  document.getElementById("newThreadForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!currentOfficeId) return;
+    const title = document.getElementById("newThreadTitle").value.trim();
+    const topic = document.getElementById("newThreadTopic").value.trim();
+    if (!title) return;
+    const res = await fetch(`/api/offices/${currentOfficeId}/threads`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title, topic, avatar_emoji: selectedNewEmoji }),
+    });
+    const out = await res.json();
+    if (!out.ok) { alert(out.error || "Could not create group chat."); return; }
+    newThreadDlg.close();
+    currentThreadId = out.thread.thread_id;
+    setChatView("thread");
+    await refreshOfficeState(currentOfficeId);
   });
 
   officeSelect.addEventListener("change", () => selectOffice(officeSelect.value));
@@ -700,6 +866,7 @@
     const objective = input.value.trim();
     if (!objective) return;
     input.value = "";
+    setChatView("thread");
     const res = await fetch(`/api/offices/${currentOfficeId}/prompt`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -707,6 +874,7 @@
         objective,
         strategy: "auto",
         mode: document.getElementById("modeSelect").value,
+        thread_id: currentThreadId,
         model: null,
         effort: null,
       }),
