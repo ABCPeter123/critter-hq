@@ -1002,6 +1002,47 @@
   const imagePreviewChip = byId("imagePreviewChip");
   const bossForm = byId("bossForm");
   const promptInputEl = byId("promptInput");
+  const btnExpandPrompt = byId("btnExpandPrompt");
+
+  function syncPromptHeight() {
+    if (!promptInputEl) return;
+    if (bossForm?.classList.contains("expanded")) {
+      promptInputEl.style.height = "";
+      return;
+    }
+    const maxH = Math.min(200, Math.round(window.innerHeight * 0.32));
+    promptInputEl.style.height = "auto";
+    const nextH = Math.min(promptInputEl.scrollHeight, maxH);
+    promptInputEl.style.height = `${nextH}px`;
+    promptInputEl.style.overflowY = promptInputEl.scrollHeight > maxH ? "auto" : "hidden";
+  }
+
+  function setPromptExpanded(expanded) {
+    if (!bossForm || !btnExpandPrompt) return;
+    bossForm.classList.toggle("expanded", expanded);
+    btnExpandPrompt.textContent = expanded ? "⤡" : "⤢";
+    btnExpandPrompt.title = expanded ? "Collapse message box" : "Expand message box";
+    btnExpandPrompt.setAttribute("aria-label", btnExpandPrompt.title);
+    btnExpandPrompt.setAttribute("aria-pressed", String(expanded));
+    if (expanded && promptInputEl) {
+      promptInputEl.style.overflowY = "auto";
+      promptInputEl.style.height = "";
+      promptInputEl.focus();
+    } else {
+      syncPromptHeight();
+    }
+  }
+
+  btnExpandPrompt?.addEventListener("click", () => {
+    setPromptExpanded(!bossForm?.classList.contains("expanded"));
+  });
+  promptInputEl?.addEventListener("input", syncPromptHeight);
+  promptInputEl?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      bossForm.requestSubmit();
+    }
+  });
 
   function clearPendingImage() {
     pendingImage = null;
@@ -1079,6 +1120,7 @@
       }
     }
     promptInputEl.value = "";
+    setPromptExpanded(false);
     setChatView("thread");
     const res = await fetch(`/api/offices/${currentOfficeId}/prompt`, {
       method: "POST",

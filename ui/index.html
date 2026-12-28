@@ -61,14 +61,22 @@
 
       <div id="imagePreviewChip" class="img-preview-chip hidden"></div>
       <form id="bossForm" class="boss-pill">
-        <select id="modeSelect" class="chip-select" title="Edit mode auto-switches to Read for pure questions">
-          <option value="edit" selected>✏️ Edit</option>
-          <option value="read-only">🔒 Read</option>
-        </select>
-        <input id="imageUploadInput" type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden />
-        <button type="button" id="btnAttachImage" class="attach-btn" title="Attach image (or paste / drop)">📷</button>
-        <input id="promptInput" type="text" placeholder="Message Pip & your office crew..." autocomplete="off" />
-        <button type="submit" class="btn btn-warm">Send ↵</button>
+        <div class="composer-top">
+          <textarea id="promptInput" rows="1" placeholder="Message Pip & your office crew..." autocomplete="off"></textarea>
+          <button type="button" id="btnExpandPrompt" class="composer-icon-btn" title="Expand message box" aria-label="Expand message box" aria-pressed="false">⤢</button>
+        </div>
+        <div class="composer-bar">
+          <div class="composer-tools">
+            <select id="modeSelect" class="chip-select" title="Edit mode auto-switches to Read for pure questions">
+              <option value="edit" selected>✏️ Edit</option>
+              <option value="read-only">🔒 Read</option>
+            </select>
+            <input id="imageUploadInput" type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden />
+            <button type="button" id="btnAttachImage" class="attach-btn" title="Attach image (or paste / drop)">📷</button>
+            <span class="composer-hint">Enter to send · Shift+Enter for new line</span>
+          </div>
+          <button type="submit" class="btn btn-warm composer-send">Send ↵</button>
+        </div>
       </form>
     </section>
 

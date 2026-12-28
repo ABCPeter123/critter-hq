@@ -291,11 +291,34 @@ body {
 }
 
 .boss-pill {
-  display: flex; align-items: center; gap: 6px; flex-wrap: nowrap;
+  display: flex; flex-direction: column; gap: 6px;
   background: var(--paper); border: 1px solid var(--border);
-  border-radius: 999px; padding: 6px 8px 6px 10px; box-shadow: var(--shadow);
+  border-bottom: 2px solid #d9c5ad;
+  border-radius: 16px; padding: 9px 10px 8px 12px; box-shadow: var(--shadow);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.boss-pill:focus-within {
+  border-color: #d8b588; border-bottom-color: var(--warm);
+  box-shadow: 0 10px 28px rgba(82, 58, 34, 0.12);
 }
 .boss-pill.drag-over { border-color: var(--warm); background: #fff9ef; }
+.composer-top { display: flex; align-items: flex-start; gap: 6px; }
+.composer-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  border-top: 1px solid rgba(229, 214, 195, 0.65); padding-top: 6px;
+}
+.composer-tools { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.composer-hint {
+  font-size: 11px; color: var(--muted); white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; padding-left: 2px;
+}
+.composer-icon-btn {
+  border: 1px solid transparent; background: transparent; color: var(--muted);
+  border-radius: 8px; width: 28px; height: 28px; display: grid; place-items: center;
+  font-size: 14px; cursor: pointer; flex-shrink: 0;
+}
+.composer-icon-btn:hover { background: var(--paper-soft); color: var(--ink); border-color: var(--border); }
+.composer-send { flex-shrink: 0; }
 .attach-btn {
   border: 1px solid transparent; background: var(--paper-soft); color: var(--ink);
   border-radius: 999px; width: 30px; height: 30px; display: grid; place-items: center;
@@ -326,8 +349,13 @@ body {
 }
 .chip-select:hover { border-color: var(--border); }
 #promptInput {
-  flex: 1; min-width: 120px; border: none; background: transparent;
-  color: var(--ink); font-size: 13px; padding: 6px 8px; outline: none;
+  flex: 1; min-width: 0; border: none; background: transparent;
+  color: var(--ink); font-family: inherit; font-size: 13.5px; line-height: 1.48;
+  padding: 4px 2px; outline: none; resize: none;
+  min-height: 28px; max-height: min(200px, 32vh); overflow-y: hidden;
+}
+.boss-pill.expanded #promptInput {
+  min-height: 140px; max-height: 45vh; overflow-y: auto; resize: vertical;
 }
 #promptInput::placeholder { color: #a1917f; }
 
