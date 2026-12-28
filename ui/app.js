@@ -411,15 +411,15 @@
     const adaptiveBar = `
       <div class="rule-row" style="background:#fff7ea;border-color:#ebd6b5">
         <div class="rule-top">
-          <strong>⚡ Auto-Adaptive Effort</strong>
+          <strong>⚡ Auto-Adaptive Model &amp; Effort</strong>
           <label class="switch">
             <input type="checkbox" id="pipAdaptiveToggle" ${adaptiveOn ? "checked" : ""} />
             <span>${adaptiveOn ? "ON (Auto)" : "OFF (Manual)"}</span>
           </label>
         </div>
         <div class="helper-text">${adaptiveOn
-          ? "Live: <b>low</b> (simple) · <b>medium</b> (normal) · <b>high</b> (complex). Turn OFF to lock manual effort below."
-          : "Manual mode: using the exact effort dropdowns selected below."
+          ? "Live: Simple/Mod → <b>hydrogen / sol</b> (low–med) · Complex → <b>helium / terra</b> (high) · Rescue → <b>neon / luna</b>."
+          : "Manual mode: locked to exact models & effort dropdowns below."
         }</div>
       </div>`;
 
@@ -429,9 +429,11 @@
       const modelOpts = (cat.models || []).map((m) => `<option value="${m}" ${cfg.model === m ? "selected" : ""}>${m}</option>`).join("");
       const autoEffLabel = pm.id === "qwen"
         ? "local (0 API tok)"
-        : pm.id === "claude"
-        ? "Auto: low / med"
-        : "Auto: low / med / high";
+        : pm.id === "gemini"
+        ? "Auto: hydro → helium → neon"
+        : pm.id === "codex"
+        ? "Auto: sol → terra → luna"
+        : "Auto: low / med (reserve)";
       const effortCtrl = (adaptiveOn || pm.id === "qwen")
         ? `<span class="soft-chip" style="justify-self:stretch;text-align:center;font-weight:700" title="${adaptiveOn ? "Controlled by Auto-Adaptive Effort" : "Local GPU"}">${autoEffLabel}</span>`
         : `<select data-prov-effort="${pm.id}">${(cat.efforts || []).map((ef) => `<option value="${ef}" ${cfg.effort === ef ? "selected" : ""}>Effort: ${ef}</option>`).join("")}</select>`;
@@ -470,7 +472,16 @@
     const isOn = (id) => Boolean(P[id] && P[id].enabled);
     const labelOf = (id, stage) => {
       const names = { qwen: "🐹 Mochi", gemini: "🐰 Nova", codex: "🦊 Bolt", claude: "🐱 Sage" };
-      const mod = P[id]?.model || "";
+      const baseMod = P[id]?.model || "";
+      const mod = !adaptiveOn
+        ? baseMod
+        : id === "gemini" && stage === "edit"
+        ? `${baseMod} → helium (complex)`
+        : id === "codex" && stage === "review"
+        ? `${baseMod} → astra (complex)`
+        : id === "codex" && stage === "edit"
+        ? `${baseMod} → terra (complex)`
+        : baseMod;
       const eff = id === "qwen"
         ? "local"
         : adaptiveOn
@@ -499,6 +510,27 @@
         <div style="font-size:12px;color:var(--ink);font-weight:600">${escHtml(row.val)}</div>
         ${row.sub ? `<div class="helper-text">${escHtml(row.sub)}</div>` : ""}
       </div>`).join("");
+
+    const foldersEl = byId("extraFoldersList");
+    if (foldersEl) {
+      const folders = currentSettings.extra_folders || [];
+      foldersEl.innerHTML = folders.length
+        ? folders.map((f, idx) => `
+            <div class="rule-row" style="padding:6px 9px">
+              <div class="rule-top">
+                <span style="font-size:11.5px;font-family:monospace;word-break:break-all">📁 ${escHtml(f)}</span>
+                <button type="button" class="btn btn-soft btn-xs" data-rm-folder="${idx}" title="Remove folder access">✕</button>
+              </div>
+            </div>`).join("")
+        : `<div class="helper-text">No extra folders added — agents currently access only this office's workspace.</div>`;
+      foldersEl.querySelectorAll("[data-rm-folder]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const i = Number(btn.dataset.rmFolder);
+          const next = (currentSettings.extra_folders || []).filter((_, idx) => idx !== i);
+          saveSettingsPatch({ extra_folders: next });
+        });
+      });
+    }
   }
 
   const ORCH_LABELS = {
@@ -1062,6 +1094,26 @@
     });
     const out = await res.json();
     if (!out.ok) alert(out.error || "Pip blocked this dispatch — check Crew Rules or Effort Guardrails.");
+  });
+
+  const extraFolderForm = byId("extraFolderForm");
+  extraFolderForm?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!currentOfficeId) return;
+    const inp = byId("extraFolderInput");
+    const pathVal = (inp?.value || "").trim();
+    if (!pathVal) return;
+    const next = [...(currentSettings?.extra_folders || []), pathVal];
+    const res = await fetch(`/api/offices/${currentOfficeId}/settings`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ extra_folders: next }),
+    });
+    const out = await res.json().catch(() => ({ ok: false, error: "Save failed" }));
+    if (!res.ok || !out.ok) { alert(out.error || "Could not add folder."); return; }
+    currentSettings = out.settings;
+    inp.value = "";
+    renderPipControls();
   });
 
   byId("kgSearchForm").addEventListener("submit", async (e) => {

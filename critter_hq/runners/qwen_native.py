@@ -156,12 +156,14 @@ _EDIT_TOOLS: list[dict[str, Any]] = [
 ]
 
 
-def _safe_resolve(cwd: Path, rel: str) -> Path | None:
+def _safe_resolve(cwd: Path, rel: str, extra_roots: list[Path] | None = None) -> Path | None:
     try:
-        root = cwd.resolve()
-        candidate = (root / rel).resolve() if not Path(rel).is_absolute() else Path(rel).resolve()
-        if str(candidate) == str(root) or str(candidate).startswith(str(root) + os.sep):
-            return candidate
+        roots = [cwd.resolve()] + [r.resolve() for r in (extra_roots or []) if r.is_dir()]
+        p_rel = Path(rel)
+        candidate = p_rel.resolve() if p_rel.is_absolute() else (roots[0] / rel).resolve()
+        for root in roots:
+            if str(candidate) == str(root) or str(candidate).startswith(str(root) + os.sep):
+                return candidate
         return None
     except OSError:
         return None
@@ -195,9 +197,9 @@ def _strip_html(raw: str) -> str:
     return txt.strip()
 
 
-def _tool_list_files(cwd: Path, args: dict[str, Any]) -> str:
+def _tool_list_files(cwd: Path, args: dict[str, Any], extra_roots: list[Path] | None = None) -> str:
     sub = str(args.get("subdir") or "").strip()
-    base = _safe_resolve(cwd, sub) if sub else cwd.resolve()
+    base = _safe_resolve(cwd, sub, extra_roots) if sub else cwd.resolve()
     if not base or not base.exists():
         return f"ERROR: Directory not found: {sub}"
     root = cwd.resolve()
@@ -206,13 +208,16 @@ def _tool_list_files(cwd: Path, args: dict[str, Any]) -> str:
         if len(found) >= 80:
             break
         if p.is_file() and not any(part in SKIP_DIRS for part in p.parts):
-            found.append(str(p.relative_to(root)).replace("\\", "/"))
+            try:
+                found.append(str(p.relative_to(root)).replace("\\", "/"))
+            except ValueError:
+                found.append(str(p))
     return "\n".join(found) if found else "(empty directory)"
 
 
-def _tool_read_lines(cwd: Path, args: dict[str, Any]) -> str:
+def _tool_read_lines(cwd: Path, args: dict[str, Any], extra_roots: list[Path] | None = None) -> str:
     rel = str(args.get("path") or "").strip()
-    fp = _safe_resolve(cwd, rel)
+    fp = _safe_resolve(cwd, rel, extra_roots)
     if not fp or not fp.is_file():
         return f"ERROR: File not found: {rel}"
     try:
@@ -226,12 +231,12 @@ def _tool_read_lines(cwd: Path, args: dict[str, Any]) -> str:
     return f"=== {rel} (lines {start}-{end} of {total}) ===\n{body}"
 
 
-def _tool_grep_files(cwd: Path, args: dict[str, Any]) -> str:
+def _tool_grep_files(cwd: Path, args: dict[str, Any], extra_roots: list[Path] | None = None) -> str:
     pat = str(args.get("pattern") or "").strip()
     if not pat:
         return "ERROR: pattern is required."
     sub = str(args.get("subdir") or "").strip()
-    base = _safe_resolve(cwd, sub) if sub else cwd.resolve()
+    base = _safe_resolve(cwd, sub, extra_roots) if sub else cwd.resolve()
     if not base or not base.exists():
         return f"ERROR: Directory not found: {sub}"
     try:
@@ -471,6 +476,7 @@ def execute_native_qwen(
     dispatch_id: str = "",
     cancel_event: threading.Event | None = None,
     max_turns: int = 14,
+    extra_folders: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run a fast, bounded, zero-bloat OpenAI tool-calling loop directly against local llama-server."""
     t0 = time.monotonic()
@@ -479,6 +485,7 @@ def execute_native_qwen(
     eff_base = (base_url or os.environ.get("QWEN_LOCAL_BASE_URL") or DEFAULT_QWEN_BASE_URL).rstrip("/")
     url = f"{eff_base}/chat/completions"
     secrets = [api_key]
+    extra_roots = [Path(p) for p in (extra_folders or []) if p and Path(p).is_dir()]
 
     tools = list(_READ_TOOLS) + (list(_EDIT_TOOLS) if mode in ("edit", "full") else [])
     if mode == "read-only":
@@ -777,11 +784,11 @@ def execute_native_qwen(
 
             _emit({"kind": "tool", "tool": tname, "target": target_lbl, "summary": f"Using {tname}: {target_lbl}"})
             if tname == "list_files":
-                tool_out = _tool_list_files(cwd, args)
+                tool_out = _tool_list_files(cwd, args, extra_roots)
             elif tname == "read_lines":
-                tool_out = _tool_read_lines(cwd, args)
+                tool_out = _tool_read_lines(cwd, args, extra_roots)
             elif tname == "grep_files":
-                tool_out = _tool_grep_files(cwd, args)
+                tool_out = _tool_grep_files(cwd, args, extra_roots)
             elif tname == "web_search":
                 tool_out = _tool_web_search(args)
             elif tname == "github_search":

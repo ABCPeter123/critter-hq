@@ -124,6 +124,14 @@ class TestPolicy(unittest.TestCase):
         self.assertEqual(select_adaptive_effort("codex", "review", "complex", DEFAULT_OFFICE_SETTINGS), "medium")
         self.assertEqual(select_adaptive_effort("claude", "review", "complex", DEFAULT_OFFICE_SETTINGS), "low")
 
+        from critter_hq.core.policy import select_adaptive_model
+        self.assertEqual(select_adaptive_model("gemini", "edit", "simple", DEFAULT_OFFICE_SETTINGS), "gemini-4-hydrogen")
+        self.assertEqual(select_adaptive_model("gemini", "edit", "complex", DEFAULT_OFFICE_SETTINGS), "gemini-helium")
+        self.assertEqual(select_adaptive_model("gemini", "edit", "complex", DEFAULT_OFFICE_SETTINGS, escalated=True), "gemini-4-neon")
+        self.assertEqual(select_adaptive_model("codex", "edit", "complex", DEFAULT_OFFICE_SETTINGS), "gpt-6.1-terra")
+        self.assertEqual(select_adaptive_model("codex", "review", "complex", DEFAULT_OFFICE_SETTINGS), "gpt-6.2-astra")
+        self.assertEqual(select_adaptive_model("codex", "edit", "complex", DEFAULT_OFFICE_SETTINGS, escalated=True), "gpt-6-luna")
+
     def test_quota_guards_cover_all_8_exhaustion_combinations(self) -> None:
         from itertools import product
         from critter_hq.core.policy import (

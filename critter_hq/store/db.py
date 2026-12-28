@@ -427,6 +427,16 @@ class CritterStore:
                         updated[section][k].update(val)
         if isinstance(patch.get("tuning"), dict):
             updated["tuning"].update(patch["tuning"])
+        if isinstance(patch.get("extra_folders"), list):
+            validated: list[str] = []
+            for raw_dir in patch["extra_folders"]:
+                p_str = str(raw_dir or "").strip()
+                if not p_str:
+                    continue
+                if not Path(p_str).is_dir():
+                    raise ValueError(f"Folder not found: {p_str}")
+                validated.append(str(Path(p_str).resolve()))
+            updated["extra_folders"] = validated
         updated = merge_office_settings(updated)
         with self._lock:
             self._conn.execute(

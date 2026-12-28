@@ -78,6 +78,7 @@ class AgentRunner(Protocol):
         log_dir: Path | None = None,
         dispatch_id: str = "",
         cancel_event: threading.Event | None = None,
+        extra_folders: list[str] | None = None,
     ) -> RunResult: ...
 
 
@@ -148,6 +149,7 @@ def build_headless_invocation(
     model: str | None = None,
     effort: str = "low",
     codex_output_file: Path | None = None,
+    extra_folders: list[str] | None = None,
 ) -> tuple[list[str], str | None, dict[str, str], str, list[str]]:
     """Return (argv, stdin_text, env_overrides, effective_model, secrets_to_hide).
 
@@ -201,6 +203,9 @@ def build_headless_invocation(
         ]
         for img_path in extract_attached_image_paths(prompt):
             argv.extend(["-i", str(img_path)])
+        for folder in (extra_folders or []):
+            if folder and Path(folder).is_dir():
+                argv.extend(["--add-dir", str(Path(folder).resolve())])
         if codex_output_file is not None:
             argv.extend(["-o", str(codex_output_file)])
         argv.append("-")  # Read full multiline prompt cleanly from stdin!
@@ -594,6 +599,7 @@ class HeadlessCLIRunner:
         log_dir: Path | None = None,
         dispatch_id: str = "",
         cancel_event: threading.Event | None = None,
+        extra_folders: list[str] | None = None,
     ) -> RunResult:
         norm = normalize_agent(agent)
         if mode not in VALID_MODES:
@@ -618,7 +624,7 @@ class HeadlessCLIRunner:
                     prompt=prompt, cwd=cwd, mode=mode, model=eff_model,
                     base_url=base_url, api_key=api_key, timeout_s=timeout_s,
                     on_progress=on_progress, log_dir=log_dir, dispatch_id=dispatch_id,
-                    cancel_event=cancel_event,
+                    cancel_event=cancel_event, extra_folders=extra_folders,
                 )
                 return RunResult(
                     ok=res["ok"], agent="qwen", model=res["model"], effort="local",
@@ -643,6 +649,7 @@ class HeadlessCLIRunner:
                 model=model,
                 effort=effort,
                 codex_output_file=codex_out,
+                extra_folders=extra_folders,
             )
             env = os.environ.copy()
             env.update(env_overrides)

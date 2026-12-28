@@ -274,6 +274,7 @@ DEFAULT_OFFICE_SETTINGS: dict[str, Any] = {
         "adaptive_effort": True,
         "auto_git_push": True,
     },
+    "extra_folders": [],
 }
 
 AGENT_ALIASES: dict[str, str] = {
@@ -323,6 +324,15 @@ def merge_office_settings(saved: dict[str, Any] | None) -> dict[str, Any]:
             merged["tuning"]["adaptive_effort"] = bool(tuning["adaptive_effort"])
         if "auto_git_push" in tuning:
             merged["tuning"]["auto_git_push"] = bool(tuning["auto_git_push"])
+    if isinstance(saved.get("extra_folders"), list):
+        seen_f: set[str] = set()
+        clean_folders: list[str] = []
+        for item in saved["extra_folders"]:
+            s = str(item or "").strip()
+            if s and s.lower() not in seen_f:
+                seen_f.add(s.lower())
+                clean_folders.append(s)
+        merged["extra_folders"] = clean_folders
     return merged
 
 
@@ -406,6 +416,44 @@ def classify_task_complexity(objective: str) -> str:
     if len(text) <= 32 and clause_cnt == 0 and not any(k in lower for k in ("bug", "fix", "error", "crash", "fail", "valid")):
         return "simple"
     return "moderate"
+
+
+def select_adaptive_model(
+    provider: str,
+    stage: str,
+    complexity: str,
+    settings: dict[str, Any],
+    *,
+    escalated: bool = False,
+) -> str:
+    """Automatically promote model tier by task difficulty when Auto-Adaptive is ON (e.g. hydrogen -> helium/neon, sol -> terra/luna)."""
+    norm = normalize_agent(provider)
+    cfg = merge_office_settings(settings)
+    base_model = str(cfg["providers"].get(norm, {}).get("model") or "").strip()
+    if norm == "qwen":
+        return base_model or DEFAULT_QWEN_MODEL
+    if not cfg["tuning"].get("adaptive_effort", True):
+        return base_model
+
+    st = stage.strip().lower()
+    if norm == "gemini":
+        if escalated:
+            return "gemini-4-neon"
+        if complexity == "complex" and st in ("edit", "plan", "architecture"):
+            return "gemini-helium"
+        return base_model or DEFAULT_GEMINI_MODEL
+
+    if norm == "codex":
+        if escalated:
+            return "gpt-6-luna"
+        if complexity == "complex":
+            return "gpt-6.2-astra" if st == "review" else "gpt-6.1-terra"
+        return base_model or DEFAULT_CODEX_MODEL
+
+    if norm == "claude":
+        return base_model or DEFAULT_CLAUDE_MODEL
+
+    return base_model
 
 
 def select_adaptive_effort(

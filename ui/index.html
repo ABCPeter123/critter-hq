@@ -163,7 +163,17 @@
         </div>
 
         <div class="card-block">
-          <div class="block-title">3. Orchestrator Brain</div>
+          <div class="block-title">3. 📁 Extra Allowed Folders (Search &amp; Access)</div>
+          <p class="helper-text" style="margin:0 0 6px">Give agents in this office access to additional folders outside the main workspace (e.g. caches, shared runtimes, sibling repos).</p>
+          <div id="extraFoldersList" class="rules-stack"></div>
+          <form id="extraFolderForm" class="mini-form" style="margin-top:6px">
+            <input id="extraFolderInput" type="text" placeholder="e.g. E:\JarvisCache or E:\freefall" />
+            <button type="submit" class="btn btn-warm btn-xs">+ Add</button>
+          </form>
+        </div>
+
+        <div class="card-block">
+          <div class="block-title">4. Orchestrator Brain</div>
           <div class="mode-pills" id="orchModeGroup">
             <button type="button" class="mode-pill" data-mode="deterministic">⚡ 0-Token Rules</button>
             <button type="button" class="mode-pill" data-mode="llm-qwen">🐹 Qwen Planner</button>

@@ -33,6 +33,7 @@ from critter_hq.core.policy import (
     plan_quota_reroute,
     resolve_route,
     select_adaptive_effort,
+    select_adaptive_model,
 )
 from critter_hq.kg.indexer import index_office_workspace
 from critter_hq.kg.query import build_context_packet, build_tier0_search_dossier
@@ -564,6 +565,8 @@ class OfficeOrchestrator:
                 "review", settings, mode="read-only", exclude_provider=e_route["provider"], allow_high_cost=allow_high_cost
             )
             r_route = dict(rev_ladder[0])
+            if not model:
+                r_route["model"] = select_adaptive_model(r_route["provider"], "review", complexity, settings)
             if not effort:
                 r_route["effort"] = select_adaptive_effort(
                     r_route["provider"], "review", complexity, settings, allow_high_cost=allow_high_cost
@@ -588,10 +591,15 @@ class OfficeOrchestrator:
             claude_res = [c for c in edit_ladder if c["provider"] == "claude"]
             ordered_paid = gem_paid + codex_paid + claude_res
             e_route = dict(ordered_paid[0] if ordered_paid else edit_ladder[0])
+            if not model:
+                e_route["model"] = select_adaptive_model(e_route["provider"], "edit", complexity, settings)
             if not effort:
                 e_route["effort"] = select_adaptive_effort(
                     e_route["provider"], "edit", complexity, settings, allow_high_cost=allow_high_cost
                 )
+                # Guard: gemini-4-hydrogen on 'high' consistently times out at 180s in headless mode; helium/neon handle it cleanly
+                if e_route["provider"] == "gemini" and e_route["model"] == "gemini-4-hydrogen" and e_route["effort"] == "high":
+                    e_route["effort"] = "medium"
             t_edit = make_task(
                 f"[edit] {obj[:56]}",
                 (
@@ -618,6 +626,8 @@ class OfficeOrchestrator:
                 "review", settings, mode="read-only", exclude_provider=e_route["provider"], allow_high_cost=allow_high_cost
             )
             r_route = dict(rev_ladder[0])
+            if not model:
+                r_route["model"] = select_adaptive_model(r_route["provider"], "review", complexity, settings)
             if not effort:
                 r_route["effort"] = select_adaptive_effort(
                     r_route["provider"], "review", complexity, settings, allow_high_cost=allow_high_cost
@@ -1433,11 +1443,14 @@ class OfficeOrchestrator:
                     "allow_high_cost": allow_high_cost,
                 }
                 if isinstance(self.runner, HeadlessCLIRunner):
+                    office_rec = self.store.get_office(office_id)
+                    extra_dirs = (office_rec["settings"].get("extra_folders") or []) if office_rec else []
                     exec_kwargs.update({
                         "on_progress": on_progress,
                         "log_dir": self.log_dir,
                         "dispatch_id": dispatch_id,
                         "cancel_event": cancel_ev,
+                        "extra_folders": extra_dirs,
                     })
                 result = self.runner.execute(**exec_kwargs)
             finally:
@@ -1750,6 +1763,14 @@ class OfficeOrchestrator:
 
             def _assemble_prompt_for(target_prov: str, extra_failure_note: str = "") -> str:
                 mem_block = f"{ctx_bag['thread_memory']}\n\n" if ctx_bag.get("thread_memory") else ""
+                extra_dirs = [d for d in (settings.get("extra_folders") or []) if d]
+                folders_block = (
+                    "[ADDITIONAL ALLOWED FOLDERS FOR THIS OFFICE — you may read/search these directories too:\n"
+                    + "\n".join(f"- {d}" for d in extra_dirs)
+                    + "]\n\n"
+                    if extra_dirs
+                    else ""
+                )
                 up = upstream_notes + (f"\n\n=== PRIOR ATTEMPT FAILURE (ESCALATED) ===\n{extra_failure_note}" if extra_failure_note else "")
                 if target_prov == "qwen":
                     live_ctx = get_live_qwen_ctx() if isinstance(self.runner, HeadlessCLIRunner) else 32768
@@ -1757,7 +1778,7 @@ class OfficeOrchestrator:
                     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
                     preflight_path = self.checkpoint_dir / f"{stamp}-{task_id}-preflight.md"
                     guarded = guard_and_compact_prompt(
-                        kg_packet=f"{mem_block}{kg_text}{snippet_block}",
+                        kg_packet=f"{folders_block}{mem_block}{kg_text}{snippet_block}",
                         upstream_notes=up,
                         task_prompt=task["prompt"],
                         mode=task["mode"],
@@ -1778,7 +1799,7 @@ class OfficeOrchestrator:
                             body=f"💾 Context guard saved full context to SSD checkpoint so nothing gets lost (compacted to ~{guarded['estimated_tokens']} tok).",
                         )
                     return guarded["prompt"]
-                return f"{mem_block}{kg_text}{up}\n\n=== TASK ({task['mode']}) ===\n{task['prompt']}\n\n{coder_guidance}"
+                return f"{folders_block}{mem_block}{kg_text}{up}\n\n=== TASK ({task['mode']}) ===\n{task['prompt']}\n\n{coder_guidance}"
 
             # Build Escalation Ladder for pipeline tasks (starts at assigned tier, escalates ONLY on failure!)
             # If starting on a paid agent (Turbo mode), escalate to OTHER paid agents FIRST before falling back to local Mochi!
