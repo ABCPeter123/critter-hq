@@ -418,7 +418,7 @@
           </label>
         </div>
         <div class="helper-text">${adaptiveOn
-          ? "Live: Simple/Mod → <b>hydrogen / sol</b> (low–med) · Complex → <b>helium / 6.2-astra</b> (high) · Rescue → <b>neon / 6.3-astra</b>."
+          ? "Live: Simple/Mod → <b>hydrogen / sol</b> · Complex → <b>helium / sol</b> · Rare Rescue → <b>neon / astra</b>."
           : "Manual mode: locked to exact models & effort dropdowns below."
         }</div>
       </div>`;
@@ -432,7 +432,7 @@
         : pm.id === "gemini"
         ? "Auto: hydro → helium → neon"
         : pm.id === "codex"
-        ? "Auto: sol → 6.2-astra → 6.3-astra"
+        ? "Auto: terra/sol (astra rare)"
         : "Auto: low / med (reserve)";
       const effortCtrl = (adaptiveOn || pm.id === "qwen")
         ? `<span class="soft-chip" style="justify-self:stretch;text-align:center;font-weight:700" title="${adaptiveOn ? "Controlled by Auto-Adaptive Effort" : "Local GPU"}">${autoEffLabel}</span>`
@@ -478,9 +478,9 @@
         : id === "gemini" && stage === "edit"
         ? `${baseMod} → helium (complex)`
         : id === "codex" && stage === "review"
-        ? `${baseMod} → 6.2-astra (complex)`
+        ? `${baseMod} (terra on simple)`
         : id === "codex" && stage === "edit"
-        ? `${baseMod} → 6.2-astra (complex)`
+        ? `${baseMod} (astra rare rescue)`
         : baseMod;
       const eff = id === "qwen"
         ? "local"

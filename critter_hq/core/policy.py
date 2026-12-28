@@ -445,9 +445,8 @@ def select_adaptive_model(
 
     if norm == "codex":
         # Ascending rank: gpt-6-luna < gpt-6.1-terra < gpt-6.2-sol < gpt-6.2-astra < gpt-6.3-astra
+        # Keep expensive astra strictly for rare last-resort escalations; gpt-6.2-sol handles normal & complex work.
         if escalated:
-            return "gpt-6.3-astra"
-        if complexity == "complex":
             return "gpt-6.2-astra"
         if complexity == "simple" and st == "review":
             return "gpt-6.1-terra"
@@ -613,7 +612,7 @@ def build_stage_escalation_ladder(
             _entry(2, "gemini", effort_ovr="low"),
             _entry(2, "codex", effort_ovr="low"),
             _entry(3, "gemini", model_ovr="gemini-helium", effort_ovr="medium"),
-            _entry(3, "codex", model_ovr="gpt-6.2-astra", effort_ovr="medium"),
+            _entry(3, "codex", model_ovr="gpt-6.2-sol", effort_ovr="medium"),
             _entry(4, "claude", effort_ovr="low"),
         ]
     elif st == "review":
