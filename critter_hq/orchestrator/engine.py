@@ -1142,18 +1142,18 @@ class OfficeOrchestrator:
                         elif vcs.get("backup_branch"):
                             extra_git = f" (conflict-safe backup branch `{vcs['backup_branch']}`)"
                         vcs_detail = (
-                            f"Auto-saved & pushed commit `{vcs['sha']}` to GitHub (`{vcs['branch']}`{extra_git}, "
-                            f"{len(vcs['files'])} file(s){skip_txt}). Rollback anytime: `{vcs['rollback_cmd']}`"
+                            f"Saved and backed up to GitHub (`{vcs['branch']}`{extra_git}, "
+                            f"{len(vcs['files'])} file(s){skip_txt}, commit `{vcs['sha']}`). Undo anytime: `{vcs['rollback_cmd']}`"
                         )
                     elif vcs.get("push_error"):
                         vcs_detail = (
-                            f"Saved local commit `{vcs['sha']}` ({len(vcs['files'])} file(s){skip_txt}), "
-                            f"but GitHub push failed: {vcs['push_error'][:160]}"
+                            f"Saved locally ({len(vcs['files'])} file(s){skip_txt}, commit `{vcs['sha']}`), "
+                            f"but uploading to GitHub failed: {vcs['push_error'][:160]}"
                         )
                     else:
                         vcs_detail = (
-                            f"Saved local git commit `{vcs['sha']}` ({len(vcs['files'])} file(s){skip_txt}). "
-                            f"Rollback: `{vcs['rollback_cmd']}`"
+                            f"Saved locally ({len(vcs['files'])} file(s){skip_txt}, commit `{vcs['sha']}`). "
+                            f"Undo anytime: `{vcs['rollback_cmd']}`"
                         )
                     vcs_note = f" [commit {vcs['sha']}]"
 
@@ -1168,8 +1168,8 @@ class OfficeOrchestrator:
             changed_py = [f for f in diff_after.get("changed_files", []) if f.startswith("critter_hq/") and f.endswith(".py")]
             if changed_py:
                 extra_note = (
-                    f"Backend Python files changed ({', '.join(f'`{f}`' for f in changed_py[:4])}) — "
-                    "restart the CritterHQ server to load the new backend code live."
+                    f"The backend server code changed ({len(changed_py)} file(s)) — "
+                    "restart CritterHQ so the new updates take effect live."
                 )
 
         # Pip synthesizes all crew reports into one warm, human-friendly final report (using local Qwen when live!)
@@ -1248,6 +1248,7 @@ class OfficeOrchestrator:
                 "agent": cname,
                 "title": str(t.get("title") or ""),
                 "status": str(t.get("status") or ""),
+                "mode": str(t.get("mode") or ""),
                 "output": str(t.get("result_summary") or ""),
                 "error": str(t.get("error_message") or ""),
             })
@@ -1289,20 +1290,49 @@ class OfficeOrchestrator:
                 (r["output"].strip() for r in reversed(crew_reports) if r["output"].strip()),
                 "All tasks finished cleanly.",
             )
-            helpers = list(dict.fromkeys(r["agent"] for r in crew_reports if r["agent"]))
-            parts: list[str] = []
-            if len(crew_reports) == 1 and primary:
-                parts.append(primary)
-            else:
-                if helpers:
-                    parts.append(f"### Summary\n**{', '.join(helpers)}** wrapped up your request.")
-                for r in crew_reports:
-                    if r["output"].strip():
-                        parts.append(f"#### {r['agent']} — {r['title']}\n{_clean_block(r['output'])}")
-            if vcs_detail:
-                parts.append(f"📦 {vcs_detail}")
+            change_reports = [
+                r for r in crew_reports
+                if (r["mode"] and r["mode"] != "read-only")
+                or any(r["title"].lower().startswith(p) for p in ("[edit]", "[fix]", "[implement]", "[build]"))
+            ]
+            parts: list[str] = [f"### The Answer\n{_clean_block(primary)}"]
+
+            if change_reports or vcs_detail:
+                chg_lines: list[str] = []
+                for r in change_reports:
+                    st = r["status"].strip().lower()
+                    out = r["output"].strip()
+                    err = r["error"].strip()
+                    if st in ("completed", "done", "succeeded") and out:
+                        chg_lines.append(f"- **{r['agent']}** ({r['title']}): {_clean_block(out, 300)}")
+                    elif st in ("completed", "done", "succeeded"):
+                        chg_lines.append(f"- **{r['agent']}** ({r['title']}): finished without a detailed summary.")
+                    else:
+                        detail = _clean_block(err or out, 200) if (err or out) else "no outcome reported"
+                        chg_lines.append(f"- **{r['agent']}** ({r['title']}): attempted ({r['status'] or 'unknown'}) — {detail}")
+                if vcs_detail:
+                    chg_lines.append(f"- 📦 {vcs_detail}")
+                if chg_lines:
+                    parts.append("### What Changed\n" + "\n".join(chg_lines))
+
+            completed_count = sum(
+                1 for r in crew_reports if r["status"].strip().lower() in ("completed", "done", "succeeded")
+            )
+            status_lines = [
+                f"- {completed_count} of {len(crew_reports)} step(s) confirmed completed."
+            ]
             if extra_note:
-                parts.append(f"⚠️ {extra_note}")
+                status_lines.append(f"- ⚠️ {extra_note}")
+            parts.append("### How Things Are Working\n" + "\n".join(status_lines))
+
+            if len(crew_reports) > 1:
+                note_blocks = [
+                    f"#### {r['agent']} — {r['title']}\n{_clean_block(r['output'])}"
+                    for r in crew_reports
+                    if r["output"].strip()
+                ]
+                if note_blocks:
+                    parts.append("### Team Notes\n\n" + "\n\n".join(note_blocks))
             return "\n\n".join(parts)
 
         err_lines = [
@@ -1310,10 +1340,14 @@ class OfficeOrchestrator:
             for r in crew_reports
             if r["error"].strip()
         ]
-        body = "We hit a snag on that run — here is what the crew reported:\n" + (
-            "\n".join(err_lines) if err_lines else "- Check the Corkboard card or Monitor logs for details."
-        )
-        return body
+        parts = [
+            "### The Answer\nWe ran into a snag before finishing your request.",
+            "### How Things Are Working\n" + (
+                "\n".join(err_lines) if err_lines else "- A step did not complete cleanly."
+            ),
+            "### Next Steps\n- Check the Corkboard card or Monitor logs for what happened, then retry or adjust the request.",
+        ]
+        return "\n\n".join(parts)
 
     @staticmethod
     def _short_crew_handoff(title: str, output: str) -> str:

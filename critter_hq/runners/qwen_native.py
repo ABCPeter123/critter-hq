@@ -850,41 +850,55 @@ def synthesize_pip_report(
     url = f"{eff_base}/chat/completions"
 
     report_blocks: list[str] = []
+    has_changes = False
     for item in crew_reports[:8]:
         who = item.get("agent") or "Crew"
         title = item.get("title") or "Task"
         st = item.get("status") or "completed"
+        mode = (item.get("mode") or "").strip().lower()
+        if mode and mode != "read-only":
+            has_changes = True
+        mode_tag = f", {mode}" if mode else ""
         body = (item.get("output") or item.get("error") or "").strip()
         if len(body) > 2200:
             body = body[:2200] + "\n... [truncated]"
-        report_blocks.append(f"--- {who} ({title}) [{st}] ---\n{body}")
+        report_blocks.append(f"--- {who} ({title}) [{st}{mode_tag}] ---\n{body}")
 
     sys_prompt = (
-        "You are Pip the Owl, a sharp, practical engineering lead reporting directly to the Boss (like Antigravity). "
-        "Your crew just handed you their raw technical notes. Write the FINAL human-readable answer to the Boss.\n"
+        "You are Pip the Owl, a friendly, clear-spoken team lead reporting directly to the Boss. "
+        "Your crew just handed you raw technical notes. Rewrite them into a crisp, plain-English FINAL report "
+        "so the Boss can understand everything in 5 seconds without decoding technical jargon.\n"
+        "Structure (use these exact Markdown headings; skip 'What Changed' or 'Next Steps' if not applicable):\n"
+        "### The Answer\n"
+        "- In 1-2 plain-English sentences, directly answer what the Boss asked (or confirm the request is done / explain the snag).\n"
+        "### What Changed\n"
+        "- Only include if files, settings, or behavior were actually changed or fixed. Explain WHAT is now different or fixed "
+        "in terms of real behavior the Boss cares about — NEVER just list filenames or say 'updated X.py'.\n"
+        "### How Things Are Working\n"
+        "- Plainly state the current state of the system: are things working well right now? What was actually checked/verified "
+        "(e.g., checks passed, no errors found) vs not checked? If a restart is needed or anything is still broken, say so clearly.\n"
+        "### Next Steps\n"
+        "- Only include if the Boss needs to do something (e.g., restart the server) or asked for a command to run.\n"
         "Rules:\n"
-        "- LEAD WITH THE REAL ANSWER in the first 1-2 sentences! If the Boss asked WHY something broke or HOW to fix it, "
-        "explain the actual real-world cause in plain English (e.g., another local GPU server using VRAM, a port conflict, "
-        "or a missing config) — NEVER just recite 'line X has an if-statement' without explaining what actually caused it.\n"
-        "- Give concrete, actionable next steps or copy-pasteable commands when relevant.\n"
-        "- Format cleanly in Markdown: short `###` headings only when helpful, concise bullet points, inline `code` for "
-        "paths/flags, and fenced code blocks with language tags (```powershell, ```python) for runnable commands.\n"
-        "- Keep EVERY exact command, file path, and verified fact from the crew's notes; NEVER invent commands or files.\n"
-        "- If a crew member FAILED or TIMED OUT, be 100% honest: state plainly WHICH crew member (e.g. Mochi) timed out "
-        "while researching/working — NEVER falsely claim the Boss's own app crashed or timed out!\n"
-        "- If a git commit/push or restart note is given, include it cleanly at the end.\n"
+        "- Write in everyday, jargon-free English. Avoid dumping raw code snippets, line numbers, function/class names, "
+        "or long lists of file paths — translate technical details into plain explanations of what happened and why it matters.\n"
+        "- NEVER invent facts, fixes, test results, commands, or file paths that are not in the crew's notes. "
+        "Only mention a specific file path or command if the Boss explicitly asked for it or genuinely needs to run it.\n"
+        "- If a crew member FAILED or TIMED OUT, be 100% honest: state plainly WHICH crew member (e.g. Mochi) hit the snag "
+        "while working — NEVER falsely claim the Boss's own app crashed or timed out.\n"
+        "- Translate any save/backup or restart note into plain English (keep commit IDs or undo commands compact if given).\n"
         "- Output ONLY the final Markdown report for the Boss (no preamble like 'Here is the report:')."
     )
     user_parts = [
-        f"Active Office Workspace: {workspace_path or '(not specified)'}",
         f"Boss asked: {objective}",
         f"Run outcome: {'SUCCESS' if succeeded else 'CREW HIT A SNAG'}",
+        f"Changes attempted: {'yes' if has_changes else 'check crew reports below (may be question-only)'}",
         "Crew reports:\n" + ("\n\n".join(report_blocks) if report_blocks else "(No detailed crew output recorded.)"),
     ]
     if vcs_note:
-        user_parts.append(f"Git version control note: {vcs_note}")
+        user_parts.append(f"Backup / save status: {vcs_note}")
     if extra_note:
-        user_parts.append(f"Important note: {extra_note}")
+        user_parts.append(f"System status note: {extra_note}")
 
     payload = {
         "model": eff_model,

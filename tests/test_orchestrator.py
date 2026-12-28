@@ -276,7 +276,10 @@ class TestOrchestrator(unittest.TestCase):
             settings=self.office["settings"],
             workspace_path=str(self.office["workspace_path"]),
         )
-        # Must include clean headings, full review output, and NEVER cut off inside "sentence"
+        # Must include plain-English sections, clean headings, full review output, and NEVER cut off inside "sentence"
+        self.assertIn("### The Answer", report)
+        self.assertIn("### What Changed", report)
+        self.assertIn("### How Things Are Working", report)
         self.assertIn("#### Nova", report)
         self.assertIn("#### Sage", report)
         self.assertIn("APPROVED", report)
