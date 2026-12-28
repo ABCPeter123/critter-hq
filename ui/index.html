@@ -261,8 +261,8 @@
                 <input id="rngKgChars" type="range" min="800" max="6000" step="200" value="2200" />
               </label>
               <label class="tune-row">
-                <span>Per-Task Timeout: <strong id="lblTimeout">180</strong>s</span>
-                <input id="rngTimeout" type="range" min="30" max="600" step="30" value="180" />
+                <span>Idle Stall Timeout: <strong id="lblTimeout">600</strong>s <small>(auto-extends up to 30m while active)</small></span>
+                <input id="rngTimeout" type="range" min="60" max="1800" step="60" value="600" />
               </label>
               <label class="toggle-line">
                 <input id="chkAdaptiveEffort" type="checkbox" checked />

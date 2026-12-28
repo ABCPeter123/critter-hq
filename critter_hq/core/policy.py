@@ -269,7 +269,7 @@ DEFAULT_OFFICE_SETTINGS: dict[str, Any] = {
     },
     "tuning": {
         "kg_packet_chars": 2200,
-        "task_timeout_s": 180,
+        "task_timeout_s": 600,
         "allow_high_cost": False,
         "adaptive_effort": True,
         "auto_git_push": True,
@@ -317,7 +317,7 @@ def merge_office_settings(saved: dict[str, Any] | None) -> dict[str, Any]:
         if "kg_packet_chars" in tuning:
             merged["tuning"]["kg_packet_chars"] = max(600, min(8000, int(tuning["kg_packet_chars"])))
         if "task_timeout_s" in tuning:
-            merged["tuning"]["task_timeout_s"] = max(20, min(600, int(tuning["task_timeout_s"])))
+            merged["tuning"]["task_timeout_s"] = max(20, min(3600, int(tuning["task_timeout_s"])))
         if "allow_high_cost" in tuning:
             merged["tuning"]["allow_high_cost"] = bool(tuning["allow_high_cost"])
         if "adaptive_effort" in tuning:

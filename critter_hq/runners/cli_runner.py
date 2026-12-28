@@ -762,9 +762,12 @@ class HeadlessCLIRunner:
                             pass
                     threading.Thread(target=_write_stdin, daemon=True).start()
 
+                last_activity = [t0]
+
                 def _drain_stderr() -> None:
                     assert proc.stderr is not None
                     for line in proc.stderr:
+                        last_activity[0] = time.monotonic()
                         stderr_lines.append(line.rstrip("\r\n"))
 
                 loop_broken = False
@@ -778,6 +781,7 @@ class HeadlessCLIRunner:
                     for raw_line in proc.stdout:
                         if timed_out or cancelled or loop_broken:
                             break
+                        last_activity[0] = time.monotonic()
                         line = raw_line.rstrip("\r\n")
                         stdout_lines.append(line)
                         stripped = line.strip()
@@ -827,14 +831,18 @@ class HeadlessCLIRunner:
                 t_out.start()
 
                 last_hb = t0
-                deadline = t0 + timeout_s
+                # Activity-aware timeout: never kill an agent mid-work on a long project!
+                # Allow up to max(timeout_s * 3, 1800)s while actively streaming, and kill only if truly idle for timeout_s.
+                idle_limit = float(timeout_s)
+                hard_ceiling = float(max(timeout_s * 3, 1800)) if timeout_s >= 60 else float(timeout_s)
                 while proc.poll() is None:
                     now = time.monotonic()
                     if cancel_event and cancel_event.is_set():
                         cancelled = True
                         _kill_process_tree(pid)
                         break
-                    if now >= deadline:
+                    idle_s = now - last_activity[0]
+                    if idle_s >= idle_limit or (now - t0) >= hard_ceiling:
                         timed_out = True
                         _kill_process_tree(pid)
                         break
