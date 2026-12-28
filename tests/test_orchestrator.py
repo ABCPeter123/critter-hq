@@ -387,9 +387,24 @@ class TestOrchestrator(unittest.TestCase):
         self.assertNotIn("Freefall Speed", ui_prompt)
         self.assertNotIn("Explain start_mic latency", ui_prompt)
 
-        # Memory stays strictly lightweight (<= 750 chars)
+        # Memory stays strictly lightweight (<= 750 chars) and strips noisy Pip status chatter
+        self.store.post_message(office_id=oid, thread_id=t_speed["thread_id"], sender="Pip", msg_type="chat", body="Hey Mochi (local-agent), can you grab this one?")
+        self.store.post_message(office_id=oid, thread_id=t_speed["thread_id"], sender="Pip", msg_type="chat", body="🧪 [test] failed (scripts/ci.py)")
         mem = self.store.build_thread_memory(oid, t_speed["thread_id"], max_chars=750)
         self.assertLessEqual(len(mem), 750)
+        self.assertNotIn("Hey Mochi", mem)
+        self.assertNotIn("🧪 [test] failed", mem)
+
+        # Bug-diagnosis read-only questions route to Nova (low) instead of 4B Mochi
+        _, diag_tasks = orch.plan_tasks(
+            office_id=oid,
+            objective="The UI is mismatched in the floor plan where agents are not aligned, please check.",
+            strategy="auto",
+            mode="edit",
+        )
+        self.assertEqual(diag_tasks[0]["mode"], "read-only")
+        self.assertTrue(diag_tasks[0]["assigned_agent"].startswith("gemini|"))
+        self.assertTrue(diag_tasks[0]["assigned_agent"].endswith("|low"))
 
 
 if __name__ == "__main__":

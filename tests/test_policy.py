@@ -80,6 +80,10 @@ class TestPolicy(unittest.TestCase):
         self.assertFalse(is_read_only_question("add luna and terra to codex models"))
         self.assertFalse(is_read_only_question("improve jarvis's speed and freefalls speed"))
         self.assertFalse(is_read_only_question("can you plan the solution to improve the speed and impement it"))
+        from critter_hq.core.policy import is_bug_diagnosis_question
+        self.assertTrue(is_bug_diagnosis_question("The UI is mismatched in the floor plan, please check"))
+        self.assertTrue(is_bug_diagnosis_question("why is jarvis slow?"))
+        self.assertFalse(is_bug_diagnosis_question("tell me the commands to run jarvis"))
 
     def test_stage_escalation_ladder_starts_lowest_functional_and_respects_disabled(self) -> None:
         from critter_hq.core.policy import build_stage_escalation_ladder

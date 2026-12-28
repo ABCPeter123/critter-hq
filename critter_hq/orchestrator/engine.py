@@ -26,6 +26,7 @@ from critter_hq.core.policy import (
     classify_task_complexity,
     classify_task_type,
     evaluate_provider_quotas,
+    is_bug_diagnosis_question,
     is_quota_exhausted_error,
     is_read_only_question,
     normalize_agent,
@@ -657,9 +658,19 @@ class OfficeOrchestrator:
                 allow_high_cost=allow_high_cost,
             )
             # Smart Q&A shortcut: if Boss asks a pure question ("tell me the command to run jarvis"),
-            # answer quickly in read-only mode on the cheapest agent even if the UI dropdown was left on Edit!
+            # answer quickly in read-only mode even if the UI dropdown was left on Edit!
+            # Route real bug/UI/performance diagnoses to Nova (low effort, fast & accurate) instead of 4B Mochi.
             if mode != "read-only" and is_read_only_question(objective):
-                tasks.append(make_task(objective[:72], objective, primary, "read-only"))
+                qa_route = primary
+                if is_bug_diagnosis_question(objective) and primary["provider"] == "qwen" and settings["providers"]["gemini"]["enabled"]:
+                    qa_route = resolve_route(
+                        settings,
+                        task_type="analysis",
+                        explicit_provider="gemini",
+                        effort_override="low",
+                        allow_high_cost=allow_high_cost,
+                    )
+                tasks.append(make_task(objective[:72], objective, qa_route, "read-only"))
             # Fast Paid-First Turbo Pipeline for real EDIT tasks (skips slow 2-min local search/plan waves!)
             elif mode != "read-only":
                 tasks.extend(_build_turbo_edit_dag(objective, mode))
@@ -1567,10 +1578,13 @@ class OfficeOrchestrator:
                 allow_high_cost=allow_high_cost, timeout_s=timeout_s, original_task_prompt=fix_prompt,
             )
             self.store.set_agent_presence(office_id, p, state="sleeping", station="nap_zone", bubble="Zzz...")
-            if fix_res.ok:
-                run_context["last_editor_provider"] = p
+            if fix_res.ok or fix_res.timed_out:
+                if fix_res.ok:
+                    run_context["last_editor_provider"] = p
+                # Even on timeout, the fixer may have already saved a working fix on disk — re-check CI (0 tokens) before escalating!
                 test_res = run_deterministic_test_stage(workspace, timeout_s=min(120, timeout_s))
                 if test_res["ok"]:
+                    run_context["last_editor_provider"] = p
                     summary = f"PASSED after escalated fix by {cname} ({cand['model']}/{cand['effort']}, {test_res['duration_s']}s)\n{test_res['output'][-800:]}"
                     self.store.update_task(task_id, status="completed", result_summary=summary)
                     self.store.post_message(
@@ -1578,6 +1592,8 @@ class OfficeOrchestrator:
                         body=f"🧪 [test] PASSED after escalated fix by {cname} ({test_res['duration_s']}s): `{test_res['command']}`",
                     )
                     return True
+                # Refresh error snippet so the next fixer never chases a stale failure
+                compressed_err = test_res["output"][-2200:]
 
         err = f"Automated tests failed ({test_res['command']}):\n{test_res['output'][-1200:]}"
         self.store.update_task(task_id, status="failed", error_message=err)

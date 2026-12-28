@@ -1142,13 +1142,14 @@ class CritterStore:
                 continue
             sender = str(r["sender"] or "")
             mtype = str(r["msg_type"] or "")
-            # Keep Boss requests and Pip's final reports / key answers — skip noisy status chatter
+            # Keep Boss requests and Pip's final reports / substantive answers — skip noisy status chatter
             is_boss = sender.lower() == "boss"
             is_pip_report = sender == "Pip" and mtype == "final_report"
-            is_pip_chat = sender == "Pip" and mtype == "chat" and not str(r["body"] or "").startswith(("🚀", "🔋", "🛑", "🦉", "⚡"))
+            raw = str(r["body"] or "").strip()
+            _noise_prefixes = ("🚀", "🔋", "🛑", "🦉", "⚡", "🧪", "🔍", "💾", "📦", "✅", "🎉", "⚠️", "Hey ", "Morning everyone")
+            is_pip_chat = sender == "Pip" and mtype == "chat" and not raw.startswith(_noise_prefixes)
             if not (is_boss or is_pip_report or is_pip_chat):
                 continue
-            raw = str(r["body"] or "").strip()
             if not raw:
                 continue
             # Strip code fences and collapse whitespace for maximum token efficiency

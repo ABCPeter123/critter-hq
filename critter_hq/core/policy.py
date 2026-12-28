@@ -345,6 +345,19 @@ _MUTATION_KEYWORDS = (
 )
 
 
+_BUG_DIAGNOSIS_HINTS = (
+    "mismatched", "misaligned", "not aligned", "not working", "doesn't work", "doesnt work",
+    "broken", "wrong", "bug", "crash", "error", "slow", "lag", "stuck", "failing", "failed",
+    "why is", "why does", "why did", "what caused", "root cause", "bottleneck", "please check",
+)
+
+
+def is_bug_diagnosis_question(objective: str) -> bool:
+    """Return True if a read-only question is a real bug/UI/performance diagnosis (needs Nova low, not 4B Mochi)."""
+    lower = " ".join((objective or "").lower().split())
+    return any(k in lower for k in _BUG_DIAGNOSIS_HINTS)
+
+
 def is_read_only_question(objective: str) -> bool:
     """Return True if the Boss prompt is a pure question/lookup/chat rather than a file-edit request."""
     lower = " ".join(objective.lower().split())
