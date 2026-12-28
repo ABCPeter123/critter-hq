@@ -1129,7 +1129,7 @@
 
 
   function drawDoor() {
-    const x = canvas.width / 2;
+    const x = ZONES.door.nx * canvas.width;
     const y = canvas.height;
     const width = 104 - 80 * doorHoverProgress;
     drawRoundBox(x-74, y-34, 148, 30, 9, "#e6c391", "#8c613b");
