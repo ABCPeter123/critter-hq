@@ -1026,3 +1026,144 @@ def classify_complexity_with_qwen(
         return None
     except Exception:
         return None
+
+
+def assess_progress_with_qwen(
+    *,
+    objective: str,
+    agent_name: str,
+    elapsed_s: float,
+    recent_events: list[dict[str, Any]],
+    model: str | None = None,
+    base_url: str | None = None,
+    api_key: str = "local-agent",
+    timeout_s: float = 6.0,
+) -> dict[str, str] | None:
+    """Lightweight local-Qwen supervisor (0 API cost): decides if a long-running teammate is making real progress or stuck."""
+    eff_model = model or os.environ.get("QWEN_LOCAL_MODEL") or DEFAULT_QWEN_MODEL
+    eff_base = (base_url or os.environ.get("QWEN_LOCAL_BASE_URL") or DEFAULT_QWEN_BASE_URL).rstrip("/")
+    url = f"{eff_base}/chat/completions"
+    ev_lines = [
+        f"[{e.get('elapsed_s', '?')}s] {e.get('kind', '')}: {str(e.get('summary') or e.get('target') or '')[:120]}"
+        for e in (recent_events or [])[-12:]
+    ]
+    events_txt = "\n".join(ev_lines) if ev_lines else "(no stream events yet)"
+    payload = {
+        "model": eff_model,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You are Pip's lightweight progress watchdog monitoring a teammate agent. "
+                    "Given the task objective, elapsed time, and recent activity events, decide if the teammate is "
+                    "making REAL forward progress (reading new files, editing, testing, reasoning on a complex task) "
+                    "or is STUCK (repeating the same failing action, looping with zero progress, or hung with no activity). "
+                    "Be generous to legitimate long work — only say stuck when clearly looping or frozen. "
+                    'Respond ONLY with JSON: {"status":"progressing"|"stuck","reason":"<=15 words"}'
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"Teammate: {agent_name} ({int(elapsed_s)}s elapsed)\nObjective: {objective[:260]}\nRecent events:\n{events_txt}",
+            },
+        ],
+        "temperature": 0.0,
+        "max_tokens": 64,
+        "cache_prompt": True,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        msg = ((data.get("choices") or [{}])[0]).get("message") or {}
+        raw = re.sub(r"<think>.*?</think>", "", str(msg.get("content") or ""), flags=re.DOTALL).strip()
+        s, e_idx = raw.find("{"), raw.rfind("}")
+        if s >= 0 and e_idx > s:
+            obj = json.loads(raw[s : e_idx + 1])
+            st = str(obj.get("status") or "").strip().lower()
+            if st in ("progressing", "stuck"):
+                return {"status": st, "reason": str(obj.get("reason") or "")[:120]}
+        return None
+    except Exception:
+        return None
+
+
+def split_parallel_subtasks_with_qwen(
+    *,
+    objective: str,
+    kg_summary: str,
+    model: str | None = None,
+    base_url: str | None = None,
+    api_key: str = "local-agent",
+    timeout_s: float = 8.0,
+) -> list[dict[str, Any]] | None:
+    """Ask local Qwen (0 API cost) if a complex task cleanly splits into 2 disjoint parallel workstreams for Nova + Bolt."""
+    text = " ".join((objective or "").strip().split())
+    if len(text) < 70:
+        return None
+    eff_model = model or os.environ.get("QWEN_LOCAL_MODEL") or DEFAULT_QWEN_MODEL
+    eff_base = (base_url or os.environ.get("QWEN_LOCAL_BASE_URL") or DEFAULT_QWEN_BASE_URL).rstrip("/")
+    url = f"{eff_base}/chat/completions"
+    payload = {
+        "model": eff_model,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You are Pip, a multi-agent orchestrator. Decide if a complex coding request cleanly splits into "
+                    "EXACTLY 2 independent, NON-OVERLAPPING parallel subtasks so two agents can edit different files at the same time without conflicts "
+                    "(for example: one agent handles backend/routing logic while the other handles UI/logging/tests). "
+                    "If the task is single-part or both parts must edit the same file, return {\"parallel\": false}. "
+                    'Otherwise return ONLY JSON: {"parallel": true, "subtasks": ['
+                    '{"title": "short title", "scope": "exact files/area owned (do NOT touch teammate files)", "prompt": "clear focused instructions"},'
+                    '{"title": "short title", "scope": "exact files/area owned (do NOT touch teammate files)", "prompt": "clear focused instructions"}]}'
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"Objective: {text[:1200]}\nKnown workspace context:\n{kg_summary[:1200]}",
+            },
+        ],
+        "temperature": 0.0,
+        "max_tokens": 420,
+        "cache_prompt": True,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        msg = ((data.get("choices") or [{}])[0]).get("message") or {}
+        raw = re.sub(r"<think>.*?</think>", "", str(msg.get("content") or ""), flags=re.DOTALL).strip()
+        s, e_idx = raw.find("{"), raw.rfind("}")
+        if s < 0 or e_idx <= s:
+            return None
+        parsed = json.loads(raw[s : e_idx + 1])
+        if not isinstance(parsed, dict) or not parsed.get("parallel"):
+            return None
+        subs = parsed.get("subtasks")
+        if not isinstance(subs, list) or len(subs) != 2:
+            return None
+        cleaned: list[dict[str, Any]] = []
+        for item in subs:
+            if not isinstance(item, dict):
+                continue
+            t = str(item.get("title") or "").strip()[:72]
+            sc = str(item.get("scope") or "").strip()[:160]
+            pr = str(item.get("prompt") or "").strip()[:800]
+            if t and pr:
+                cleaned.append({"title": t, "scope": sc, "prompt": pr})
+        return cleaned if len(cleaned) == 2 else None
+    except Exception:
+        return None

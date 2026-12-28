@@ -37,7 +37,7 @@ from critter_hq.core.policy import (
     redact_secrets,
     validate_cost_policy,
 )
-from critter_hq.runners.qwen_native import execute_native_qwen
+from critter_hq.runners.qwen_native import assess_progress_with_qwen, execute_native_qwen
 
 SANDBOX_LAUNCHER = Path(r"E:\workspace\orca-qwen-sandbox\start_shared_qwen.py")
 
@@ -831,8 +831,11 @@ class HeadlessCLIRunner:
                 t_out.start()
 
                 last_hb = t0
-                # Activity-aware timeout: never kill an agent mid-work on a long project!
-                # Allow up to max(timeout_s * 3, 1800)s while actively streaming, and kill only if truly idle for timeout_s.
+                last_watchdog = t0
+                stuck_strikes = 0
+                watchdog_abort_reason = ""
+                # Activity-aware timeout + lightweight local-Qwen progress watchdog:
+                # Never kill a teammate making real progress on a long project; abort early only if Qwen confirms it's stuck (2x) or truly hung!
                 idle_limit = float(timeout_s)
                 hard_ceiling = float(max(timeout_s * 3, 1800)) if timeout_s >= 60 else float(timeout_s)
                 while proc.poll() is None:
@@ -841,6 +844,43 @@ class HeadlessCLIRunner:
                         cancelled = True
                         _kill_process_tree(pid)
                         break
+                    # Lightweight local-Qwen progress check every 60s once a paid agent has worked >= 90s
+                    if norm != "qwen" and timeout_s >= 60 and (now - t0) >= 90.0 and (now - last_watchdog) >= 60.0:
+                        last_watchdog = now
+                        verdict = assess_progress_with_qwen(
+                            objective=prompt[:260],
+                            agent_name=f"{norm} ({eff_model})",
+                            elapsed_s=now - t0,
+                            recent_events=list(stream_events[-12:]),
+                            api_key=resolve_qwen_api_key(),
+                        )
+                        if verdict:
+                            if verdict["status"] == "progressing":
+                                stuck_strikes = 0
+                                last_activity[0] = now  # Confirmed real progress — keep working!
+                                if on_progress:
+                                    on_progress({
+                                        "kind": "watchdog",
+                                        "status": "progressing",
+                                        "pid": pid,
+                                        "elapsed_s": round(now - t0, 1),
+                                        "summary": f"Progress OK ({verdict['reason'] or 'active work'})",
+                                    })
+                            elif verdict["status"] == "stuck":
+                                stuck_strikes += 1
+                                if on_progress:
+                                    on_progress({
+                                        "kind": "watchdog",
+                                        "status": "stuck",
+                                        "pid": pid,
+                                        "elapsed_s": round(now - t0, 1),
+                                        "summary": f"Stuck check {stuck_strikes}/2: {verdict['reason']}",
+                                    })
+                                if stuck_strikes >= 2:
+                                    timed_out = True
+                                    watchdog_abort_reason = verdict["reason"] or "Confirmed stuck by local Qwen watchdog"
+                                    _kill_process_tree(pid)
+                                    break
                     idle_s = now - last_activity[0]
                     if idle_s >= idle_limit or (now - t0) >= hard_ceiling:
                         timed_out = True
@@ -878,7 +918,12 @@ class HeadlessCLIRunner:
             output_clean = redact_secrets(raw_output, secrets_to_hide)
             stderr_clean = redact_secrets(clean_stderr_lines(stderr_lines), secrets_to_hide)
             if timed_out:
-                stderr_clean = (stderr_clean + f"\nTimed out after {timeout_s}s.").strip()
+                t_msg = (
+                    f"Aborted by Qwen progress watchdog: {watchdog_abort_reason}"
+                    if watchdog_abort_reason
+                    else f"Timed out after {timeout_s}s."
+                )
+                stderr_clean = (stderr_clean + f"\n{t_msg}").strip()
             if cancelled:
                 stderr_clean = (stderr_clean + "\nStopped by Boss.").strip()
             if loop_broken and "Aborted repetitive tool loop" not in stderr_clean:

@@ -47,7 +47,12 @@ from critter_hq.runners.cli_runner import (
     run_deterministic_test_stage,
 )
 from critter_hq.runners.git_vcs import auto_commit_and_push, create_pre_edit_checkpoint
-from critter_hq.runners.qwen_native import classify_complexity_with_qwen, compress_log_with_qwen, synthesize_pip_report
+from critter_hq.runners.qwen_native import (
+    classify_complexity_with_qwen,
+    compress_log_with_qwen,
+    split_parallel_subtasks_with_qwen,
+    synthesize_pip_report,
+)
 from critter_hq.store.db import CritterStore
 
 
@@ -590,7 +595,7 @@ class OfficeOrchestrator:
             return dag
 
         def _build_turbo_edit_dag(obj: str, edit_mode: str) -> list[dict[str, Any]]:
-            """Fast 3-wave paid-first pipeline with automatic complexity-based model & effort (low / medium / high)."""
+            """Fast paid-first pipeline with automatic complexity-based model/effort AND parallel multi-agent teamwork for large tasks."""
             complexity = _resolve_complexity(obj)
             edit_ladder = build_stage_escalation_ladder("edit", settings, mode=edit_mode, allow_high_cost=allow_high_cost)
             # Prefer cheapest + fastest paid agent: Nova (gemini) first, then Bolt (codex), keeping Claude in reserve!
@@ -608,18 +613,73 @@ class OfficeOrchestrator:
                 # Guard: gemini-4-hydrogen on 'high' consistently times out at 180s in headless mode; helium/neon handle it cleanly
                 if e_route["provider"] == "gemini" and e_route["model"] == "gemini-4-hydrogen" and e_route["effort"] == "high":
                     e_route["effort"] = "medium"
-            t_edit = make_task(
-                f"[edit] {obj[:56]}",
-                (
-                    f"STAGE 1 [edit] — Using the preloaded Knowledge Graph file slices below, apply the exact, "
-                    f"minimal, surgical edits needed to complete: {obj}\n"
-                    "Spend at most 3-4 quick targeted reads, then apply edits immediately. "
-                    "Do NOT scan unrelated directories or run slow full test suites (the automated [test] stage runs next). "
-                    "Reply concisely with the exact files changed and why."
-                ),
-                e_route,
-                edit_mode,
-            )
+
+            # Parallel Multi-Agent Teamwork: for complex multi-part tasks when >= 2 paid agents (Nova + Bolt) are enabled,
+            # ask free local Qwen if the work cleanly splits into 2 disjoint non-overlapping file/area streams!
+            parallel_splits: list[dict[str, Any]] | None = None
+            second_paid = next((c for c in ordered_paid if c["provider"] != e_route["provider"] and c["provider"] != "claude"), None)
+            if (
+                complexity == "complex"
+                and second_paid is not None
+                and isinstance(self.runner, HeadlessCLIRunner)
+                and settings["providers"]["qwen"]["enabled"]
+            ):
+                kg_hint = build_context_packet(self.store, office_id, obj, max_chars=1200)["packet"]
+                parallel_splits = split_parallel_subtasks_with_qwen(
+                    objective=obj, kg_summary=kg_hint, api_key=resolve_qwen_api_key()
+                )
+
+            if parallel_splits and second_paid is not None:
+                s1, s2 = parallel_splits[0], parallel_splits[1]
+                r2 = dict(second_paid)
+                if not model:
+                    r2["model"] = select_adaptive_model(r2["provider"], "edit", complexity, settings)
+                if not effort:
+                    r2["effort"] = select_adaptive_effort(
+                        r2["provider"], "edit", complexity, settings, allow_high_cost=allow_high_cost
+                    )
+                c1_name = CREW_BY_ID[e_route["provider"]].creature_name
+                c2_name = CREW_BY_ID[r2["provider"]].creature_name
+                t_e1 = make_task(
+                    f"[edit] {s1['title'][:52]}",
+                    (
+                        f"STAGE 1A [parallel edit] — You are working IN PARALLEL with teammate {c2_name} (who owns: {s2['scope'] or s2['title']}).\n"
+                        f"YOUR ASSIGNED SCOPE (edit ONLY these files/areas so you never conflict): {s1['scope'] or s1['title']}\n\n"
+                        f"SUBTASK: {s1['prompt']}\n\n"
+                        "Apply surgical edits immediately. Do NOT touch your teammate's files or run slow full test suites."
+                    ),
+                    e_route,
+                    edit_mode,
+                )
+                t_e2 = make_task(
+                    f"[edit] {s2['title'][:52]}",
+                    (
+                        f"STAGE 1B [parallel edit] — You are working IN PARALLEL with teammate {c1_name} (who owns: {s1['scope'] or s1['title']}).\n"
+                        f"YOUR ASSIGNED SCOPE (edit ONLY these files/areas so you never conflict): {s2['scope'] or s2['title']}\n\n"
+                        f"SUBTASK: {s2['prompt']}\n\n"
+                        "Apply surgical edits immediately. Do NOT touch your teammate's files or run slow full test suites."
+                    ),
+                    r2,
+                    edit_mode,
+                )
+                edit_ids = [t_e1["task_id"], t_e2["task_id"]]
+                edit_tasks = [t_e1, t_e2]
+            else:
+                t_edit = make_task(
+                    f"[edit] {obj[:56]}",
+                    (
+                        f"STAGE 1 [edit] — Using the preloaded Knowledge Graph file slices below, apply the exact, "
+                        f"minimal, surgical edits needed to complete: {obj}\n"
+                        "Spend at most 3-4 quick targeted reads, then apply edits immediately. "
+                        "Do NOT scan unrelated directories or run slow full test suites (the automated [test] stage runs next). "
+                        "Reply concisely with the exact files changed and why."
+                    ),
+                    e_route,
+                    edit_mode,
+                )
+                edit_ids = [t_edit["task_id"]]
+                edit_tasks = [t_edit]
+
             t_test = self.store.create_task(
                 run_id=run_id,
                 office_id=office_id,
@@ -627,7 +687,7 @@ class OfficeOrchestrator:
                 prompt=f"STAGE 2 [test] — Run fast targeted tests & verify zero regressions for: {obj}",
                 assigned_agent="orchestrator|deterministic-ci|zero-token",
                 mode="read-only",
-                deps=[t_edit["task_id"]],
+                deps=edit_ids,
                 lease_paths=[],
             )
             rev_ladder = build_stage_escalation_ladder(
@@ -647,7 +707,7 @@ class OfficeOrchestrator:
                 "read-only",
                 deps=[t_test["task_id"]],
             )
-            return [t_edit, t_test, t_rev]
+            return [*edit_tasks, t_test, t_rev]
 
         def _pick_planner(preferred: str | None = None) -> dict[str, str] | None:
             order = [preferred] if preferred else ["gemini", "codex"]
@@ -1431,6 +1491,13 @@ class OfficeOrchestrator:
                         office_id, presence_id, state=work_state,
                         bubble=f"💭 {summary[:72]}",
                         active_task_id=task_id, mirror_to_chat=False, run_id=run_id,
+                    )
+                elif kind == "watchdog":
+                    w_stat = str(ev.get("status") or "")
+                    self.store.set_agent_presence(
+                        office_id, "orchestrator", state="reviewing", station="boss_desk",
+                        bubble=f"🦉 Watchdog ({creature}): {summary[:90]}",
+                        active_task_id=task_id, mirror_to_chat=(w_stat == "stuck"), run_id=run_id,
                     )
                 elif kind == "heartbeat":
                     self.store.set_agent_presence(

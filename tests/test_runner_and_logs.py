@@ -453,6 +453,38 @@ class TestRunnerAndDiagnostics(unittest.TestCase):
                 self.assertIn("ATTACHED IMAGE(S):", argv_g[-1])
                 self.assertIn(str(img), argv_g[-1])
 
+    def test_qwen_progress_watchdog_and_parallel_splitter(self) -> None:
+        import json
+        from critter_hq.runners.qwen_native import assess_progress_with_qwen, split_parallel_subtasks_with_qwen
+
+        class _Resp:
+            def __init__(self, payload: dict):
+                self._raw = json.dumps(payload).encode("utf-8")
+            def read(self): return self._raw
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        prog_resp = {"choices": [{"message": {"content": '{"status":"progressing","reason":"editing parser cleanly"}'}}]}
+        with mock.patch("urllib.request.urlopen", return_value=_Resp(prog_resp)):
+            v = assess_progress_with_qwen(objective="Refactor auth", agent_name="gemini", elapsed_s=120, recent_events=[])
+            self.assertEqual(v["status"], "progressing")
+
+        split_resp = {"choices": [{"message": {"content": json.dumps({
+            "parallel": True,
+            "subtasks": [
+                {"title": "Backend routing", "scope": "jarvis_browser.py", "prompt": "Add maps URL builder"},
+                {"title": "UI timestamps", "scope": "developer_panel.jsx", "prompt": "Render duration badges"},
+            ],
+        })}}]}
+        with mock.patch("urllib.request.urlopen", return_value=_Resp(split_resp)):
+            parts = split_parallel_subtasks_with_qwen(
+                objective="Fix Google Maps browser routing and also add millisecond timestamps to the developer UI panel",
+                kg_summary="jarvis_browser.py, developer_panel.jsx",
+            )
+            self.assertIsNotNone(parts)
+            self.assertEqual(len(parts), 2)
+            self.assertEqual(parts[0]["scope"], "jarvis_browser.py")
+
 
 if __name__ == "__main__":
     unittest.main()
