@@ -27,6 +27,11 @@ SKIP_DIRS = frozenset({
     ".data",
     ".qwen",
     "vendor",
+    "jarvis-data",
+    "jarvis-parakeet",
+    "venvs",
+    "models",
+    "runtimes",
 })
 
 EXT_TO_LANG: dict[str, str] = {
