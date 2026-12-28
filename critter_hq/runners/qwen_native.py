@@ -502,9 +502,28 @@ def execute_native_qwen(
     has_blueprint = "TARGET:" in prompt and "REPLACEMENT:" in prompt
     disable_thinking = mode in ("edit", "full") and has_blueprint
 
+    # Multimodal vision support: if Boss attached image(s), pass them as OpenAI image_url parts to local Qwen (--mmproj)
+    user_content: Any = prompt
+    img_matches = re.findall(r"\[Attached image:\s*([^\]]+?)\]", prompt or "", flags=re.IGNORECASE)
+    if img_matches:
+        import base64 as _b64
+        parts: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+        mime_map = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp"}
+        for raw_p in img_matches[:3]:
+            ip = Path(raw_p.strip().strip('"').strip("'"))
+            mime = mime_map.get(ip.suffix.lower())
+            if mime and ip.is_file() and ip.stat().st_size <= 8 * 1024 * 1024:
+                try:
+                    b64 = _b64.b64encode(ip.read_bytes()).decode("ascii")
+                    parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
+                except OSError:
+                    pass
+        if len(parts) > 1:
+            user_content = parts
+
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": sys_prompt},
-        {"role": "user", "content": prompt},
+        {"role": "user", "content": user_content},
     ]
 
     stream_events: list[dict[str, Any]] = []

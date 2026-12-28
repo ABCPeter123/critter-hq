@@ -662,7 +662,8 @@ class OfficeOrchestrator:
             # Route real bug/UI/performance diagnoses to Nova (low effort, fast & accurate) instead of 4B Mochi.
             if mode != "read-only" and is_read_only_question(objective):
                 qa_route = primary
-                if is_bug_diagnosis_question(objective) and primary["provider"] == "qwen" and settings["providers"]["gemini"]["enabled"]:
+                needs_vision_or_diag = is_bug_diagnosis_question(objective) or ("[Attached image:" in objective)
+                if needs_vision_or_diag and primary["provider"] == "qwen" and settings["providers"]["gemini"]["enabled"]:
                     qa_route = resolve_route(
                         settings,
                         task_type="analysis",

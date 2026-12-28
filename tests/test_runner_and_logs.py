@@ -436,6 +436,20 @@ class TestRunnerAndDiagnostics(unittest.TestCase):
             # Working tree must NOT be left mid-rebase!
             self.assertFalse((repo_a / ".git" / "rebase-merge").exists())
 
+    def test_attached_images_wired_into_codex_and_gemini_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            img = Path(td) / "ui_shot.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+            prompt = f"Fix the alignment shown here\n[Attached image: {img}]"
+            with mock.patch("critter_hq.runners.cli_runner.resolve_executable", return_value=["codex"]):
+                argv_c, _, _, _, _ = build_headless_invocation(agent="codex", prompt=prompt, cwd=Path(td), mode="edit")
+                self.assertIn("-i", argv_c)
+                self.assertIn(str(img), argv_c)
+            with mock.patch("critter_hq.runners.cli_runner.resolve_executable", return_value=["agy"]):
+                argv_g, _, _, _, _ = build_headless_invocation(agent="gemini", prompt=prompt, cwd=Path(td), mode="edit")
+                self.assertIn("ATTACHED IMAGE(S):", argv_g[-1])
+                self.assertIn(str(img), argv_g[-1])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -164,6 +164,16 @@ class TestServerE2E(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertTrue(del_ok["deleted"])
 
+        # 7. Image upload & serving endpoint works end-to-end
+        png_1x1 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        status, up = self._post(f"/api/offices/{oid}/uploads", {"filename": "shot.png", "data_url": png_1x1})
+        self.assertEqual(status, 201)
+        self.assertTrue(up["ok"])
+        self.assertTrue(Path(up["path"]).is_file())
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}{up['url']}", timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertTrue(resp.read().startswith(b"\x89PNG"))
+
 
 if __name__ == "__main__":
     unittest.main()

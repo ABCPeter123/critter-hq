@@ -199,6 +199,8 @@ def build_headless_invocation(
             "--skip-git-repo-check",
             "--json",
         ]
+        for img_path in extract_attached_image_paths(prompt):
+            argv.extend(["-i", str(img_path)])
         if codex_output_file is not None:
             argv.extend(["-o", str(codex_output_file)])
         argv.append("-")  # Read full multiline prompt cleanly from stdin!
@@ -214,10 +216,18 @@ def build_headless_invocation(
         # Note: agy ignores `--mode plan` when `--disable-slash-commands` is set, and in headless `--print` mode
         # auto-denies `read_file` outside the workspace unless `--dangerously-skip-permissions` is passed.
         eff_args = [] if norm == "claude" else ["--effort", effort]
+        attached_imgs = extract_attached_image_paths(prompt)
+        img_hint = (
+            "[ATTACHED IMAGE(S): " + ", ".join(str(p) for p in attached_imgs) +
+            " — Call view_file on the attached image path(s) FIRST to visually inspect them before answering or editing.]\n\n"
+            if attached_imgs
+            else ""
+        )
         if mode == "read-only":
             guarded_prompt = (
                 "[READ-ONLY MODE: Use built-in file tools (view_file, grep_search, find_by_name, list_dir) and web tools "
-                "(search_web, read_url_content) when external docs/GitHub research helps. NEVER call run_command or write/edit tools.]\n\n" + prompt
+                "(search_web, read_url_content) when external docs/GitHub research helps. NEVER call run_command or write/edit tools.]\n\n"
+                + img_hint + prompt
             )
             argv = [
                 *prefix,
@@ -232,9 +242,10 @@ def build_headless_invocation(
             agy_mode = "accept-edits" if mode == "edit" else "auto"
             guarded_prompt = (
                 "[EDIT MODE: Use view_file, grep_search, search_web, read_url_content, replace_file_content, multi_replace_file_content, write_to_file. "
-                "Do NOT call run_command; verification tests run in the dedicated Test stage.]\n\n" + prompt
+                "Do NOT call run_command; verification tests run in the dedicated Test stage.]\n\n"
+                + img_hint + prompt
                 if mode == "edit"
-                else prompt
+                else (img_hint + prompt)
             )
             argv = [
                 *prefix,
@@ -249,6 +260,29 @@ def build_headless_invocation(
         return argv, None, env_overrides, eff_model, secrets_to_hide
 
     raise ValueError(f"Unsupported runner agent: {norm}")
+
+
+_ATTACHED_IMG_RE = re.compile(r"\[Attached image:\s*([^\]]+?)\]", re.IGNORECASE)
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+
+
+def extract_attached_image_paths(prompt: str, max_images: int = 4) -> list[Path]:
+    """Extract existing local image file paths referenced by `[Attached image: ...]` markers."""
+    found: list[Path] = []
+    seen: set[str] = set()
+    for m in _ATTACHED_IMG_RE.finditer(prompt or ""):
+        raw = m.group(1).strip().strip('"').strip("'")
+        if not raw:
+            continue
+        p = Path(raw)
+        key = str(p).lower()
+        if key in seen or p.suffix.lower() not in _IMAGE_EXTS or not p.is_file():
+            continue
+        seen.add(key)
+        found.append(p)
+        if len(found) >= max_images:
+            break
+    return found
 
 
 def _is_pid_alive(pid: int) -> bool:

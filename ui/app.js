@@ -92,7 +92,8 @@
 
   function renderBossMessage(raw) {
     const tokens = [];
-    const withImgs = String(raw || "").replace(/!\[([^\]]*)\]\((\/api\/offices\/[^)\s]+\/uploads\/[^)\s]+)\)/g, (_, alt, url) => {
+    const cleaned = String(raw || "").replace(/\n?\[Attached image:[^\]]+\]/gi, "").trim();
+    const withImgs = cleaned.replace(/!\[([^\]]*)\]\((\/api\/offices\/[^)\s]+\/uploads\/[^)\s]+)\)/g, (_, alt, url) => {
       tokens.push(`<a class="chat-upload-link" href="${escHtml(url)}" target="_blank" rel="noopener"><img class="chat-upload-img" src="${escHtml(url)}" alt="${escHtml(alt || "Uploaded image")}" /></a>`);
       return `\u0000I${tokens.length - 1}\u0000`;
     });
@@ -1002,7 +1003,7 @@
     const file = imageUploadInput.files && imageUploadInput.files[0];
     if (file) setPendingImage(file);
   });
-  promptInputEl?.addEventListener("paste", (e) => {
+  document.addEventListener("paste", (e) => {
     const items = e.clipboardData?.items || [];
     for (const item of items) {
       if (item.type && item.type.startsWith("image/")) {
@@ -1011,13 +1012,15 @@
       }
     }
   });
-  bossForm?.addEventListener("dragover", (e) => { e.preventDefault(); bossForm.classList.add("drag-over"); });
-  bossForm?.addEventListener("dragleave", () => bossForm.classList.remove("drag-over"));
-  bossForm?.addEventListener("drop", (e) => {
-    e.preventDefault();
-    bossForm.classList.remove("drag-over");
-    const file = e.dataTransfer?.files && e.dataTransfer.files[0];
-    if (file) setPendingImage(file);
+  [bossForm, chatFeed].forEach((zone) => {
+    zone?.addEventListener("dragover", (e) => { e.preventDefault(); bossForm?.classList.add("drag-over"); });
+    zone?.addEventListener("dragleave", () => bossForm?.classList.remove("drag-over"));
+    zone?.addEventListener("drop", (e) => {
+      e.preventDefault();
+      bossForm?.classList.remove("drag-over");
+      const file = e.dataTransfer?.files && e.dataTransfer.files[0];
+      if (file) setPendingImage(file);
+    });
   });
 
   bossForm.addEventListener("submit", async (e) => {
@@ -1027,16 +1030,21 @@
     if (!objective && !pendingImage) return;
     const imgToUpload = pendingImage;
     if (imgToUpload) {
-      const upRes = await fetch(`/api/offices/${currentOfficeId}/uploads`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ filename: imgToUpload.name, data_url: imgToUpload.dataUrl }),
-      });
-      const up = await upRes.json();
-      if (!up.ok) { alert(up.error || "Image upload failed."); return; }
-      const baseText = objective || "Analyze the attached image.";
-      objective = `${baseText}\n[Attached image: ${up.path}]\n![${up.filename}](${up.url})`;
-      clearPendingImage();
+      try {
+        const upRes = await fetch(`/api/offices/${currentOfficeId}/uploads`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ filename: imgToUpload.name, data_url: imgToUpload.dataUrl }),
+        });
+        const up = await upRes.json().catch(() => ({ ok: false, error: `HTTP ${upRes.status}` }));
+        if (!upRes.ok || !up.ok) { alert(up.error || "Image upload failed."); return; }
+        const baseText = objective || "Analyze the attached image.";
+        objective = `${baseText}\n[Attached image: ${up.path}]\n![${up.filename}](${up.url})`;
+        clearPendingImage();
+      } catch (err) {
+        alert(`Image upload failed: ${err?.message || err}`);
+        return;
+      }
     }
     promptInputEl.value = "";
     setChatView("thread");
