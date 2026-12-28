@@ -237,7 +237,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
     "codex": {
         "label": "Bolt (Codex)",
         "cost_tier": "Paid (5h rolling quota)",
-        "models": ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra", "gpt-6.1-terra", "gpt-6-luna"],
+        "models": ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"],
         "efforts": ["low", "medium", "high"],
     },
     "gemini": {
@@ -444,10 +444,13 @@ def select_adaptive_model(
         return base_model or DEFAULT_GEMINI_MODEL
 
     if norm == "codex":
+        # Ascending rank: gpt-6-luna < gpt-6.1-terra < gpt-6.2-sol < gpt-6.2-astra < gpt-6.3-astra
         if escalated:
-            return "gpt-6-luna"
+            return "gpt-6.3-astra"
         if complexity == "complex":
-            return "gpt-6.2-astra" if st == "review" else "gpt-6.1-terra"
+            return "gpt-6.2-astra"
+        if complexity == "simple" and st == "review":
+            return "gpt-6.1-terra"
         return base_model or DEFAULT_CODEX_MODEL
 
     if norm == "claude":
