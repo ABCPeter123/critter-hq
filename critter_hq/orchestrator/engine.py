@@ -47,7 +47,7 @@ from critter_hq.runners.cli_runner import (
     run_deterministic_test_stage,
 )
 from critter_hq.runners.git_vcs import auto_commit_and_push, create_pre_edit_checkpoint
-from critter_hq.runners.qwen_native import compress_log_with_qwen, synthesize_pip_report
+from critter_hq.runners.qwen_native import classify_complexity_with_qwen, compress_log_with_qwen, synthesize_pip_report
 from critter_hq.store.db import CritterStore
 
 
@@ -474,6 +474,14 @@ class OfficeOrchestrator:
                 f"BOSS OBJECTIVE: {obj}"
             )
 
+        def _resolve_complexity(obj: str) -> str:
+            """Use fast local Qwen (0 API cost) when online, falling back seamlessly to 0-token heuristic."""
+            if isinstance(self.runner, HeadlessCLIRunner) and settings["providers"]["qwen"]["enabled"]:
+                q_cls = classify_complexity_with_qwen(obj, api_key=resolve_qwen_api_key())
+                if q_cls in ("simple", "moderate", "complex"):
+                    return q_cls
+            return classify_task_complexity(obj)
+
         def _build_5stage_dag(obj: str, edit_mode: str) -> list[dict[str, Any]]:
             """Build the optimal 5-Stage Escalating Multi-Agent DAG:
             Wave 1 (Parallel!): [search] (Mochi local) + [plan] (Nova/Bolt low) + [plan:checks] (Bolt/Nova low when all 3 enabled)
@@ -500,7 +508,7 @@ class OfficeOrchestrator:
                 used_wave1_provs.add("qwen")
 
             # 1b. Implementation Blueprint Planner (lowest enabled paid tier, runs IN PARALLEL with Mochi search!)
-            complexity = classify_task_complexity(obj)
+            complexity = _resolve_complexity(obj)
             plan_paid = [c for c in plan_ladder if c["provider"] != "qwen"]
             if plan_paid:
                 p1 = dict(plan_paid[0])
@@ -582,8 +590,8 @@ class OfficeOrchestrator:
             return dag
 
         def _build_turbo_edit_dag(obj: str, edit_mode: str) -> list[dict[str, Any]]:
-            """Fast 3-wave paid-first pipeline with automatic complexity-based effort (low / medium / high)."""
-            complexity = classify_task_complexity(obj)
+            """Fast 3-wave paid-first pipeline with automatic complexity-based model & effort (low / medium / high)."""
+            complexity = _resolve_complexity(obj)
             edit_ladder = build_stage_escalation_ladder("edit", settings, mode=edit_mode, allow_high_cost=allow_high_cost)
             # Prefer cheapest + fastest paid agent: Nova (gemini) first, then Bolt (codex), keeping Claude in reserve!
             gem_paid = [c for c in edit_ladder if c["provider"] == "gemini"]

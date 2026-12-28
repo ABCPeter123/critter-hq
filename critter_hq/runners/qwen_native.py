@@ -972,3 +972,57 @@ def compress_log_with_qwen(
         pass
     # Deterministic fallback: keep last 20 lines capped at 1800 chars
     return "\n".join(trimmed.splitlines()[-20:])[-1800:]
+
+
+def classify_complexity_with_qwen(
+    objective: str,
+    *,
+    model: str | None = None,
+    base_url: str | None = None,
+    api_key: str = "local-agent",
+    timeout_s: float = 5.0,
+) -> str | None:
+    """Fast 0-API-cost local Qwen classifier returning 'simple' | 'moderate' | 'complex' (or None on offline/error)."""
+    text = " ".join((objective or "").strip().split())
+    if not text:
+        return "simple"
+    eff_model = model or os.environ.get("QWEN_LOCAL_MODEL") or DEFAULT_QWEN_MODEL
+    eff_base = (base_url or os.environ.get("QWEN_LOCAL_BASE_URL") or DEFAULT_QWEN_BASE_URL).rstrip("/")
+    url = f"{eff_base}/chat/completions"
+    payload = {
+        "model": eff_model,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "Classify the coding task difficulty as exactly ONE word: simple, moderate, or complex.\n"
+                    "- simple: typo, text/label/CSS tweak, tiny 1-line fix, rename, or single config tweak.\n"
+                    "- moderate: standard feature, normal bug fix, or pasted terminal error with a localized fix.\n"
+                    "- complex: multi-file refactor/architecture, concurrency/security, deep latency/root-cause investigation, or 3+ distinct requirements.\n"
+                    "Reply with ONLY one word: simple, moderate, or complex."
+                ),
+            },
+            {"role": "user", "content": text[:1200]},
+        ],
+        "temperature": 0.0,
+        "max_tokens": 12,
+        "cache_prompt": True,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        msg = ((data.get("choices") or [{}])[0]).get("message") or {}
+        ans = re.sub(r"<think>.*?</think>", "", str(msg.get("content") or ""), flags=re.DOTALL).strip().lower()
+        for label in ("complex", "moderate", "simple"):
+            if label in ans:
+                return label
+        return None
+    except Exception:
+        return None
