@@ -80,6 +80,7 @@ class TestPolicy(unittest.TestCase):
         self.assertFalse(is_read_only_question("add luna and terra to codex models"))
         self.assertFalse(is_read_only_question("improve jarvis's speed and freefalls speed"))
         self.assertFalse(is_read_only_question("can you plan the solution to improve the speed and impement it"))
+        self.assertFalse(is_read_only_question("you didnt finish my last prompt, finish it"))
         from critter_hq.core.policy import is_bug_diagnosis_question
         self.assertTrue(is_bug_diagnosis_question("The UI is mismatched in the floor plan, please check"))
         self.assertTrue(is_bug_diagnosis_question("why is jarvis slow?"))

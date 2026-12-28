@@ -342,6 +342,7 @@ _MUTATION_KEYWORDS = (
     "rename", "migrate", "install", "commit", "push", "enable ", "disable ",
     "display", "support ", "switch ", "i want ", "incorporate", "refactor", "redesign",
     "improve", "optimize", "speed up", "faster", "accelerate", "boost", "upgrade", "apply ",
+    "finish", "complete", "continue", "retry", "resume", "do it",
 )
 
 

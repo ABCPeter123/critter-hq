@@ -1146,7 +1146,7 @@ class CritterStore:
             is_boss = sender.lower() == "boss"
             is_pip_report = sender == "Pip" and mtype == "final_report"
             raw = str(r["body"] or "").strip()
-            _noise_prefixes = ("🚀", "🔋", "🛑", "🦉", "⚡", "🧪", "🔍", "💾", "📦", "✅", "🎉", "⚠️", "Hey ", "Morning everyone")
+            _noise_prefixes = ("🚀", "🔋", "🛑", "🦉", "⚡", "🧪", "🔍", "💾", "📦", "✅", "🎉", "⚠️", "⬆️", "🧐", "🔄", "Hey ", "Morning everyone")
             is_pip_chat = sender == "Pip" and mtype == "chat" and not raw.startswith(_noise_prefixes)
             if not (is_boss or is_pip_report or is_pip_chat):
                 continue

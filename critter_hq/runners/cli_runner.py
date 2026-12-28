@@ -241,8 +241,10 @@ def build_headless_invocation(
         else:
             agy_mode = "accept-edits" if mode == "edit" else "auto"
             guarded_prompt = (
-                "[EDIT MODE: Use view_file, grep_search, search_web, read_url_content, replace_file_content, multi_replace_file_content, write_to_file. "
-                "Do NOT call run_command; verification tests run in the dedicated Test stage.]\n\n"
+                "[EDIT MODE: Use view_file, list_dir, find_by_name, grep_search, search_web, read_url_content, "
+                "replace_file_content, multi_replace_file_content, write_to_file. "
+                "You may use quick read-only run_command ONLY to inspect external logs/directories (e.g. Get-ChildItem); "
+                "do NOT run slow full test suites (verification tests run in the dedicated Test stage).]\n\n"
                 + img_hint + prompt
                 if mode == "edit"
                 else (img_hint + prompt)
