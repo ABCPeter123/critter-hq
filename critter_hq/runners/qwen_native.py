@@ -508,6 +508,7 @@ def execute_native_qwen(
     cancel_event: threading.Event | None = None,
     max_turns: int = 20,
     extra_folders: list[str] | None = None,
+    context_only: bool = False,
 ) -> dict[str, Any]:
     """Run a fast, bounded, zero-bloat OpenAI tool-calling loop directly against local llama-server."""
     t0 = time.monotonic()
@@ -523,7 +524,13 @@ def execute_native_qwen(
         tools.append({"type": "function", "function": {"name": "run_tests",
             "description": "Run up to six Python unittest test_*.py files in the workspace, with a 60-second limit.",
             "parameters": {"type": "object", "properties": {"files": {"type": "array", "items": {"type": "string"}}}, "required": ["files"]}}})
-    if mode == "read-only":
+    if context_only and mode == "read-only":
+        sys_prompt = (
+            "You are Mochi, a fast, strict local code reviewer and planner. "
+            "All diffs, test outputs, and context are already provided in the prompt — do NOT ask for tools. "
+            "Respond concisely and directly (e.g. APPROVED or CHANGES_REQUIRED with exact concrete reasons)."
+        )
+    elif mode == "read-only":
         sys_prompt = (
             "You are Mochi, a fast, surgical local codebase scout & researcher. "
             "Use `list_files`, `grep_files`, `read_lines` for local code, and `web_search`, `github_search`, `fetch_url` "
@@ -542,7 +549,10 @@ def execute_native_qwen(
 
     # JARVIS stability setting: disable hidden <think> burn on mechanical blueprint edits (3-4x faster, zero JSON truncation!)
     has_blueprint = "TARGET:" in prompt and "REPLACEMENT:" in prompt
-    disable_thinking = mode in ("edit", "full") and has_blueprint
+    single_turn_ctx = bool(context_only and mode == "read-only")
+    disable_thinking = single_turn_ctx or (mode in ("edit", "full") and has_blueprint)
+    if single_turn_ctx:
+        max_turns = 1
 
     # Multimodal vision support: if Boss attached image(s), pass them as OpenAI image_url parts to local Qwen (--mmproj)
     user_content: Any = prompt
@@ -578,7 +588,7 @@ def execute_native_qwen(
     final_output = ""
     tool_sig_counts: dict[str, int] = {}
     dup_calls = 0
-    force_final_answer = False
+    force_final_answer = single_turn_ctx
     json_retries = 0
     nudged_no_edit = False
 
@@ -682,7 +692,7 @@ def execute_native_qwen(
         payload: dict[str, Any] = {
             "model": eff_model,
             "temperature": 0.0,
-            "max_tokens": 3200,
+            "max_tokens": 1200 if single_turn_ctx else 3200,
             "cache_prompt": True,
             "messages": messages,
         }

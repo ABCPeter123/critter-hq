@@ -799,6 +799,40 @@ class TestRunnerAndDiagnostics(unittest.TestCase):
             self.assertEqual(len(parts), 2)
             self.assertEqual(parts[0]["scope"], "jarvis_browser.py")
 
+    def test_qwen_context_only_review_is_single_turn_without_tools(self) -> None:
+        import json
+        from critter_hq.runners.qwen_native import execute_native_qwen
+
+        seen_payloads: list[dict] = []
+
+        class _Resp:
+            def __init__(self, payload: dict):
+                self._raw = json.dumps(payload).encode("utf-8")
+            def read(self): return self._raw
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        def fake_open(req, timeout=30):
+            seen_payloads.append(json.loads(req.data.decode("utf-8")))
+            return _Resp({
+                "choices": [{"message": {"content": "APPROVED\nDiff and tests look clean."}}],
+                "usage": {"prompt_tokens": 900, "completion_tokens": 25},
+            })
+
+        with tempfile.TemporaryDirectory() as td, mock.patch("urllib.request.urlopen", side_effect=fake_open):
+            res = execute_native_qwen(
+                prompt="STAGE 5 [review]\nGit diff:\n+def ok(): return True\nTests: 3 passed.",
+                cwd=Path(td),
+                mode="read-only",
+                context_only=True,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(len(seen_payloads), 1)
+            self.assertNotIn("tools", seen_payloads[0])
+            self.assertEqual(seen_payloads[0].get("chat_template_kwargs"), {"enable_thinking": False})
+            self.assertEqual(seen_payloads[0].get("max_tokens"), 1200)
+            self.assertIn("APPROVED", res["output"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1754,7 +1754,7 @@ class OfficeOrchestrator:
                         "cancel_event": cancel_ev,
                         "extra_folders": extra_dirs,
                         "budget_id": run_id,
-                        "context_only": context_only and provider == "codex",
+                        "context_only": context_only and provider in ("codex", "qwen"),
                     })
                 if cancel_ev.is_set():
                     result = RunResult(ok=False, agent=provider, model=model_name, effort=eff_name,
@@ -2294,7 +2294,7 @@ class OfficeOrchestrator:
                     timeout_s=(min(timeout_s, 55) if str(task["title"]).startswith("[scout]") else
                                min(timeout_s, 120) if cur_prov == "qwen" and stage == "edit" and len(attempts_plan) > 1 else timeout_s),
                     original_task_prompt=task["prompt"],
-                    context_only=(cur_prov == "codex" and stage in ("review", "advisor", "plan") and task["mode"] == "read-only"),
+                    context_only=(cur_prov in ("codex", "qwen") and stage in ("review", "advisor", "plan") and task["mode"] == "read-only"),
                 )
                 with self._cancel_lock:
                     if run_id in self._cancelled_runs:

@@ -755,6 +755,7 @@ class HeadlessCLIRunner:
                     base_url=base_url, api_key=api_key, timeout_s=timeout_s,
                     on_progress=on_progress, log_dir=log_dir, dispatch_id=dispatch_id,
                     cancel_event=cancel_event, extra_folders=extra_folders,
+                    context_only=context_only,
                 )
                 return RunResult(
                     ok=res["ok"], agent="qwen", model=res["model"], effort="local",
