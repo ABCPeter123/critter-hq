@@ -1164,6 +1164,41 @@ class TestOrchestrator(unittest.TestCase):
             "mode": "read-only", "result_summary": answer}], succeeded=True, settings={})
         self.assertEqual(report, answer)
 
+    def test_smart_strategy_tier_adaptive_and_quota_balanced(self) -> None:
+        runner = FakeRunner()
+        orch = OfficeOrchestrator(self.store, runner=runner)
+        oid = self.office["office_id"]
+
+        # Tier 1 Simple -> 2 tasks (1 paid call + 0-tok CI)
+        _, t_simple = orch.plan_tasks(office_id=oid, objective="Fix typo in button label", strategy="smart", mode="edit")
+        self.assertEqual([t["title"].split()[0] for t in t_simple], ["[edit]", "[test]"])
+        self.assertTrue(t_simple[0]["assigned_agent"].endswith("|low"))
+
+        # Tier 2 Moderate -> 3 tasks (edit + 0-tok CI + cross-model review)
+        _, t_mod = orch.plan_tasks(
+            office_id=oid,
+            objective="Add a dark mode toggle switch in settings and persist the theme preference",
+            strategy="smart",
+            mode="edit",
+        )
+        self.assertEqual([t["title"].split()[0] for t in t_mod], ["[edit]", "[test]", "[review]"])
+
+        # Quota-Balanced distribution: when Codex has >=15% more 5h quota remaining than Gemini, Bolt leads [edit] and Nova reviews!
+        bal_quotas = {
+            "gemini": {"available": True, "five_hour": {"remaining_percent": 50.0}},
+            "codex": {"available": True, "five_hour": {"remaining_percent": 90.0}},
+            "claude": {"available": True, "five_hour": {"remaining_percent": 20.0}},
+        }
+        orch_bal = OfficeOrchestrator(self.store, runner=FakeRunner(), quota_provider=lambda: bal_quotas)
+        _, t_bal = orch_bal.plan_tasks(
+            office_id=oid,
+            objective="Add a dark mode toggle switch in settings and persist the theme preference",
+            strategy="smart",
+            mode="edit",
+        )
+        self.assertTrue(t_bal[0]["assigned_agent"].startswith("codex|"))
+        self.assertTrue(t_bal[2]["assigned_agent"].startswith("gemini|"))
+
 
 if __name__ == "__main__":
     unittest.main()

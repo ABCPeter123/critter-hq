@@ -649,8 +649,8 @@ def execute_native_qwen(
 
         _prune_old_tool_messages(messages, keep_recent=6)
         elapsed_now = time.monotonic() - t0
-        # Never let read-only Q&A burn 180s in endless exploration — force a clean synthesized answer!
-        if not force_final_answer and mode == "read-only" and (turn >= 7 or elapsed_now >= min(70.0, timeout_s * 0.55)):
+        # Never let read-only Q&A burn 100s+ in endless exploration — KG slices are already preloaded!
+        if not force_final_answer and mode == "read-only" and (turn >= 4 or elapsed_now >= min(32.0, timeout_s * 0.45)):
             force_final_answer = True
             messages.append({
                 "role": "user",
@@ -1056,8 +1056,8 @@ def classify_complexity_with_qwen(
                 "role": "system",
                 "content": (
                     "Classify the coding task difficulty as exactly ONE word: simple, moderate, or complex.\n"
-                    "- simple: typo, text/label/CSS tweak, tiny 1-line fix, rename, or single config tweak.\n"
-                    "- moderate: standard feature, normal bug fix, or pasted terminal error with a localized fix.\n"
+                    "- simple: typo, text/label/CSS tweak, rename, single config tweak, or a small localized single-function validation/bug fix (even if it also adds a small unit test).\n"
+                    "- moderate: new feature across 2+ source files, new CLI flags or API routes, non-trivial logic change, or multi-part bug fix.\n"
                     "- complex: multi-file refactor/architecture, concurrency/security, deep latency/root-cause investigation, or 3+ distinct requirements.\n"
                     "Reply with ONLY one word: simple, moderate, or complex."
                 ),

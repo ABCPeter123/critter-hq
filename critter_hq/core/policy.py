@@ -132,6 +132,46 @@ def evaluate_provider_quotas(
     }
 
 
+def choose_balanced_editor_order(
+    settings: dict[str, Any],
+    quota_status: dict[str, Any] | None = None,
+) -> list[str]:
+    """Distribute primary edit load across Gemini (Nova) and Codex (Bolt) based on live 5h remaining quota.
+
+    - Keeps scarce Claude strictly in reserve escalation.
+    - When Codex has >=15 percentage points more remaining 5h quota than Gemini, Bolt takes primary [edit]
+      and Nova takes lightweight diff-only [review] so both subscriptions drain evenly.
+    - Otherwise Nova leads [edit] (7:1 token efficiency) and Bolt handles tiny single-turn context_only [review].
+    """
+    cfg = merge_office_settings(settings)
+    provs = cfg["providers"]
+    enabled = {p for p in ("gemini", "codex", "claude", "qwen") if provs.get(p, {}).get("enabled", False)}
+    rem = (quota_status or {}).get("remaining_pct") or {}
+    exhausted = set((quota_status or {}).get("exhausted") or ())
+
+    gem_ok = "gemini" in enabled and "gemini" not in exhausted
+    codex_ok = "codex" in enabled and "codex" not in exhausted
+
+    order: list[str] = []
+    if gem_ok and codex_ok:
+        g_rem = rem.get("gemini")
+        c_rem = rem.get("codex")
+        if g_rem is not None and c_rem is not None and (float(c_rem) >= float(g_rem) + 15.0):
+            order.extend(["codex", "gemini"])
+        else:
+            order.extend(["gemini", "codex"])
+    elif gem_ok:
+        order.append("gemini")
+    elif codex_ok:
+        order.append("codex")
+
+    if "qwen" in enabled:
+        order.append("qwen")
+    if "claude" in enabled and "claude" not in exhausted:
+        order.append("claude")
+    return order
+
+
 def plan_quota_reroute(exhausted_paid: set[str]) -> dict[str, Any]:
     """Explicit deterministic rerouting plan for EVERY combination of {gemini, codex, claude} exhaustion."""
     ex = frozenset(p for p in exhausted_paid if p in ("gemini", "codex", "claude"))
@@ -365,16 +405,40 @@ _BUG_DIAGNOSIS_HINTS = (
 )
 
 
+_PURE_QUESTION_START = re.compile(
+    r"^(?:(?:hey\s+\w+[, ]+|hi[, ]+|hello[, ]+|yo[, ]+)?(?:please\s+)?"
+    r"(?:(?:can|could|would)\s+you\s+(?:tell\s+me|explain|describe|summarize|list|show\s+me|check\s+(?:if|whether|what|how|why))\b|"
+    r"(?:what|which|where|when|who|why|does|do|is|are|did|has|have)\b|"
+    r"how\s+(?:do|does|is|are|can\s+i|to)\b|"
+    r"(?:tell\s+me|explain|describe|summarize|list|show\s+me)\b))"
+)
+
+_EXPLICIT_EDIT_CLAUSE = re.compile(
+    r"\b(?:please\s+(?:fix|add|change|update|implement|impement|edit|create|remove|delete|refactor|write|patch|build|enable|disable|install|push|commit|optimize|improve)|"
+    r"(?:can|could|would)\s+you\s+(?:fix|add|change|update|implement|impement|edit|create|remove|delete|refactor|write|patch|build|enable|disable|allow|permit|install|push|commit|optimize|improve)|"
+    r"(?:and|also|then)\s+(?:please\s+)?(?:fix|add|change|update|implement|impement|edit|create|remove|delete|refactor|write|patch|build|enable|disable|optimize|improve)\b|"
+    r"i\s+want\s+(?:you\s+to|to\s+add|to\s+change|to\s+fix|to\s+have)|"
+    r"make\s+it\s+|go\s+ahead\s+and\s+)\b"
+)
+
+
 def _requests_mutation(text: str) -> bool:
     lower = " ".join((text or "").lower().split())
+    if _PURE_QUESTION_START.match(lower) and not _EXPLICIT_EDIT_CLAUSE.search(lower):
+        return False
     return (any(k in lower for k in _MUTATION_KEYWORDS) or
             bool(re.match(r"^(?:(?:hey\s+\w+[, ]+)?(?:please\s+)?(?:can|could|would)\s+you\s+|please\s+)?(?:allow|permit)\b", lower)))
+
+
+_BUG_DIAGNOSIS_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(k) for k in _BUG_DIAGNOSIS_HINTS) + r")\b"
+)
 
 
 def is_bug_diagnosis_question(objective: str) -> bool:
     """Return True if a read-only question is a real bug/UI/performance diagnosis (needs Nova low, not 4B Mochi)."""
     lower = " ".join((objective or "").lower().split())
-    return any(k in lower for k in _BUG_DIAGNOSIS_HINTS)
+    return bool(_BUG_DIAGNOSIS_RE.search(lower))
 
 
 def is_read_only_question(objective: str) -> bool:

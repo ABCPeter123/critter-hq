@@ -504,7 +504,7 @@ def _make_handler(app: CritterApp):
                         res = app.orchestrator.submit_prompt_async(
                             office_id=office_id,
                             objective=objective,
-                            strategy=str(body.get("strategy") or "auto"),
+                            strategy=str(body.get("strategy") or "smart"),
                             mode=str(body.get("mode") or "read-only"),
                             effort=body.get("effort") or None,
                             model=body.get("model") or None,

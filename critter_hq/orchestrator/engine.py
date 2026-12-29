@@ -24,6 +24,7 @@ from critter_hq.core.policy import (
     QUOTA_COOLDOWN_S,
     apply_quota_guards,
     build_stage_escalation_ladder,
+    choose_balanced_editor_order,
     classify_task_complexity,
     classify_task_type,
     evaluate_provider_quotas,
@@ -50,7 +51,7 @@ from critter_hq.runners.cli_runner import (
     run_deterministic_test_stage,
     try_optional_local_triage,
 )
-from critter_hq.runners.qwen_native import classify_complexity_with_qwen
+from critter_hq.runners.qwen_native import classify_complexity_with_qwen, split_parallel_subtasks_with_qwen
 from critter_hq.store.db import CritterStore
 
 
@@ -58,7 +59,7 @@ def _unresolved_approval(output: str) -> str:
     """Do not accept an approval that explicitly lists unfinished or unverified work."""
     section = False
     for raw in str(output or '').splitlines():
-        line = raw.strip().replace('**', '').replace('`', '')
+        line = raw.strip().replace('**', '').replace('', '')
         # A reviewer can put the limitation in a paragraph or bold label instead
         # of a Markdown heading. These are still explicit contradictions.
         if re.search(r"\b(?:not|never|hasn['’]t|haven['’]t)\b(?:\s+[\w'-]+){0,5}\s+(?:wired|connected|implemented|tested|verified|performed|run|supported)\b", line, re.I):
@@ -74,7 +75,6 @@ def _unresolved_approval(output: str) -> str:
         if re.search(r'\b(?:not (?:yet )?(?:wired|connected|implemented|tested|verified|run|supported)|unverified|cannot|missing|incomplete|unavailable)\b', line, re.I):
             return re.sub(r'^[-*•]\s*', '', line)[:600]
     return ''
-
 
 def _run_relevant_checks(workspace: Path, timeout_s: int, context: dict[str, Any]) -> dict[str, Any]:
     initial = context.get("initial_dirty_files")
@@ -645,9 +645,172 @@ class OfficeOrchestrator:
                     )
             return None
 
+        def _build_smart_auto_dag(obj: str, edit_mode: str) -> list[dict[str, Any]]:
+            """Tier-Adaptive Direct-Execution + Quota-Balanced Multi-Agent Pipeline (beats single-agent speed & quality!):
+            - Simple edit:   2 stages (1 cohesive paid call [low] -> 0-tok CI + auto-fix). Zero bureaucracy!
+            - Moderate edit: 3 stages (1 cohesive paid call [medium] -> 0-tok CI -> 1-turn context_only cross-model review).
+            - Complex edit:  3 stages + Parallel Teamwork (local Qwen checks for 2 disjoint scopes -> Nova || Bolt in parallel,
+                             or cohesive helium/sol lead -> 0-tok CI -> 1-turn context_only cross-model review).
+            - Balances primary edit spend between Gemini (Nova) and Codex (Bolt) using live 5h remaining quota!
+            """
+            q_cls = (
+                classify_complexity_with_qwen(obj, api_key=resolve_qwen_api_key())
+                if (isinstance(self.runner, HeadlessCLIRunner) and settings["providers"]["qwen"]["enabled"])
+                else None
+            )
+            complexity = q_cls if q_cls in ("simple", "moderate", "complex") else classify_task_complexity(obj)
+            edit_ladder = build_stage_escalation_ladder("edit", settings, mode=edit_mode, allow_high_cost=allow_high_cost)
+            if not edit_ladder:
+                raise ValueError("All agents are disabled in this office. Enable at least one in the Pip tab.")
+
+            balanced_order = choose_balanced_editor_order(settings, quota_status)
+            by_prov: dict[str, dict[str, Any]] = {}
+            for c in edit_ladder:
+                by_prov.setdefault(c["provider"], c)
+            ordered_routes = [dict(by_prov[p]) for p in balanced_order if p in by_prov] or [dict(edit_ladder[0])]
+
+            lead = dict(ordered_routes[0])
+            if not model:
+                lead["model"] = select_adaptive_model(lead["provider"], "edit", complexity, settings)
+            if not effort:
+                lead["effort"] = select_adaptive_effort(
+                    lead["provider"], "edit", complexity, settings, allow_high_cost=allow_high_cost
+                )
+                if lead["provider"] == "gemini" and lead["model"] == "gemini-4-hydrogen" and lead["effort"] == "high":
+                    lead["effort"] = "medium"
+
+            # Tier 3 Complex Parallel Teamwork: if splittable into 2 disjoint scopes & both Nova and Bolt are healthy!
+            parallel_splits: list[dict[str, Any]] | None = None
+            second_route = next((r for r in ordered_routes if r["provider"] != lead["provider"] and r["provider"] in ("gemini", "codex")), None)
+            if (
+                complexity == "complex"
+                and second_route is not None
+                and isinstance(self.runner, HeadlessCLIRunner)
+                and settings["providers"]["qwen"]["enabled"]
+            ):
+                kg_hint = build_context_packet(self.store, office_id, obj, max_chars=1200)["packet"]
+                parallel_splits = split_parallel_subtasks_with_qwen(
+                    objective=obj, kg_summary=kg_hint, api_key=resolve_qwen_api_key()
+                )
+
+            edit_tasks: list[dict[str, Any]] = []
+            if parallel_splits and second_route is not None:
+                s1, s2 = parallel_splits[0], parallel_splits[1]
+                r2 = dict(second_route)
+                if not model:
+                    r2["model"] = select_adaptive_model(r2["provider"], "edit", complexity, settings)
+                if not effort:
+                    r2["effort"] = select_adaptive_effort(
+                        r2["provider"], "edit", complexity, settings, allow_high_cost=allow_high_cost
+                    )
+                c1_name = CREW_BY_ID[lead["provider"]].creature_name
+                c2_name = CREW_BY_ID[r2["provider"]].creature_name
+                t1 = make_task(
+                    f"[edit] {s1['title'][:52]}",
+                    (
+                        f"PARALLEL EDIT (Part 1/2) — Teammate {c2_name} owns: {s2['scope'] or s2['title']}.\n"
+                        f"YOUR SCOPE (edit ONLY these files/areas): {s1['scope'] or s1['title']}\n\n"
+                        f"SUBTASK: {s1['prompt']}\n\n"
+                        "Apply clean, surgical edits and run a quick focused check. Include '## What changed' (plain language, <=3 bullets), '## Verification', and '## Remaining'."
+                    ),
+                    lead,
+                    edit_mode,
+                )
+                t2 = make_task(
+                    f"[edit] {s2['title'][:52]}",
+                    (
+                        f"PARALLEL EDIT (Part 2/2) — Teammate {c1_name} owns: {s1['scope'] or s1['title']}.\n"
+                        f"YOUR SCOPE (edit ONLY these files/areas): {s2['scope'] or s2['title']}\n\n"
+                        f"SUBTASK: {s2['prompt']}\n\n"
+                        "Apply clean, surgical edits and run a quick focused check. Include '## What changed' (plain language, <=3 bullets), '## Verification', and '## Remaining'."
+                    ),
+                    r2,
+                    edit_mode,
+                )
+                edit_tasks = [t1, t2]
+            else:
+                t_edit = make_task(
+                    f"[edit] {obj[:56]}",
+                    (
+                        f"DIRECT EDIT ({complexity}) — Using the preloaded Knowledge Graph file slices above, "
+                        f"inspect only the exact target files, implement the full request cleanly, and run a fast focused check.\n"
+                        "Include a '## What changed' section (<=3 plain-language bullets describing user-visible behavior), "
+                        "'## Verification', and '## Remaining'.\n\n"
+                        f"ORIGINAL REQUEST: {obj}"
+                    ),
+                    lead,
+                    edit_mode,
+                )
+                edit_tasks = [t_edit]
+
+            edit_ids = [t["task_id"] for t in edit_tasks]
+            t_test = self.store.create_task(
+                run_id=run_id,
+                office_id=office_id,
+                title="[test] Automated verification [0-tok CI]",
+                prompt=f"Run automated verification for: {obj}",
+                assigned_agent="orchestrator|deterministic-ci|zero-token",
+                mode="read-only",
+                deps=edit_ids,
+                lease_paths=[],
+            )
+            # Tier 1 Simple edits finish right after 0-tok CI passes (1 paid call total — single-agent speed + CI safety!)
+            if complexity == "simple":
+                return [*edit_tasks, t_test]
+
+            # Tier 2 Moderate & Tier 3 Complex get an ultra-lean 1-turn cross-model diff review!
+            rev_ladder = build_stage_escalation_ladder(
+                "review", settings, mode="read-only", exclude_provider=lead["provider"], allow_high_cost=allow_high_cost
+            )
+            r_route = dict(rev_ladder[0])
+            if not model:
+                r_route["model"] = select_adaptive_model(r_route["provider"], "review", complexity, settings)
+            if not effort:
+                r_route["effort"] = select_adaptive_effort(
+                    r_route["provider"], "review", complexity, settings, allow_high_cost=allow_high_cost
+                )
+            t_rev = make_task(
+                f"[review] {obj[:56]}",
+                _review_prompt(obj),
+                r_route,
+                "read-only",
+                deps=[t_test["task_id"], *edit_ids],
+            )
+            return [*edit_tasks, t_test, t_rev]
+
         tasks = []
-        if strategy_key == "5-stage":
+        if strategy_key in ("5-stage", "advisor"):
             tasks.extend(_build_advisor_dag(objective, mode))
+
+        elif strategy_key == "smart":
+            primary = resolve_route(
+                settings,
+                task_type=inferred_type,
+                model_override=model,
+                effort_override=effort,
+                allow_high_cost=allow_high_cost,
+            )
+            if is_read_only_question(objective) and (mode != "read-only" or is_bug_diagnosis_question(objective)):
+                qa_route = primary
+                needs_vision_or_diag = is_bug_diagnosis_question(objective) or ("[Attached image:" in objective)
+                capable = next((p for p in choose_balanced_editor_order(settings, quota_status) if p in ("gemini", "codex")), None)
+                if needs_vision_or_diag and primary["provider"] == "qwen" and capable:
+                    qa_route = resolve_route(
+                        settings,
+                        task_type="analysis",
+                        explicit_provider=capable,
+                        effort_override="low",
+                        allow_high_cost=allow_high_cost,
+                    )
+                tasks.append(make_task(objective[:72], objective, qa_route, "read-only"))
+            elif mode != "read-only":
+                tasks.extend(_build_smart_auto_dag(objective, mode))
+            elif inferred_type == "review":
+                review_ladder = build_stage_escalation_ladder("review", settings, mode="read-only", allow_high_cost=allow_high_cost)
+                review_route = next((r for r in review_ladder if r["provider"] in ("codex", "gemini") and r["effort"] == "low"), primary)
+                tasks.append(make_task(objective[:72], objective, review_route, "read-only"))
+            else:
+                tasks.append(make_task(objective[:72], objective, primary, mode))
 
         elif strategy_key == "auto":
             primary = resolve_route(
@@ -1285,7 +1448,7 @@ class OfficeOrchestrator:
                 answer = answer[:6000].rsplit("\n", 1)[0].rstrip() + "\n\n[Response shortened. The full answer is in the task card.]"
             return answer or "No answer was recorded."
         if succeeded:
-            chosen = advisor or find_stage("[review]") or (tasks[-1] if tasks else {})
+            chosen = advisor or find_stage("[review]") or editor or (tasks[-1] if tasks else {})
             summary = brief(str(chosen.get("result_summary") or ""))
             lines = ["**Outcome:** " + (summary or "The run finished; check the task cards for evidence.")]
         else:

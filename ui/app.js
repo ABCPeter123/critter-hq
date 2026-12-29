@@ -1127,7 +1127,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           objective,
-          strategy: "auto",
+          strategy: "smart",
           mode: byId("modeSelect").value,
           thread_id: currentThreadId,
           model: null,

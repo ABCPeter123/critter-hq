@@ -84,10 +84,15 @@ class TestPolicy(unittest.TestCase):
         self.assertFalse(is_read_only_question("Allow mobile users to access the control"))
         self.assertFalse(is_read_only_question("Could you allow mobile access?"))
         self.assertTrue(is_read_only_question("Does this allow mobile access?"))
+        self.assertTrue(is_read_only_question("What CLI flags does cli.py currently support and what file stores the tasks?"))
+        self.assertTrue(is_read_only_question("What does the monitor display right now?"))
+        self.assertTrue(is_read_only_question("Did it push the last commit?"))
+        self.assertFalse(is_read_only_question("What caused the crash and please fix it"))
         from critter_hq.core.policy import is_bug_diagnosis_question
         self.assertTrue(is_bug_diagnosis_question("The UI is mismatched in the floor plan, please check"))
         self.assertTrue(is_bug_diagnosis_question("why is jarvis slow?"))
         self.assertFalse(is_bug_diagnosis_question("tell me the commands to run jarvis"))
+        self.assertFalse(is_bug_diagnosis_question("What CLI flags does cli.py currently support?"))
 
     def test_stage_escalation_ladder_starts_lowest_functional_and_respects_disabled(self) -> None:
         from critter_hq.core.policy import build_stage_escalation_ladder
@@ -200,6 +205,13 @@ class TestPolicy(unittest.TestCase):
         self.assertIn("gemini", low_qs["low"])
         low_eff = apply_quota_guards(DEFAULT_OFFICE_SETTINGS, low_qs)
         self.assertEqual(low_eff["providers"]["gemini"]["effort"], "low")
+
+        # Live quota balancing distributes primary edits to Codex when Codex has >=15% more 5h quota remaining
+        from critter_hq.core.policy import choose_balanced_editor_order
+        q_bal_codex = evaluate_provider_quotas(_make_q({"gemini": 55.0, "codex": 92.0, "claude": 50.0}))
+        self.assertEqual(choose_balanced_editor_order(DEFAULT_OFFICE_SETTINGS, q_bal_codex)[:2], ["codex", "gemini"])
+        q_bal_gem = evaluate_provider_quotas(_make_q({"gemini": 85.0, "codex": 80.0, "claude": 50.0}))
+        self.assertEqual(choose_balanced_editor_order(DEFAULT_OFFICE_SETTINGS, q_bal_gem)[:2], ["gemini", "codex"])
 
 
 if __name__ == "__main__":
