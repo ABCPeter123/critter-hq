@@ -30,7 +30,7 @@ AGENT_STATES = (
 )
 
 ORCHESTRATOR_MODES = (
-    "deterministic",  # Fast 0-token rule-based DAG router (default)
+    "deterministic",  # Rule-based routing with an advisor-led edit pipeline (default)
     "llm-qwen",       # Pip asks local free Qwen to decompose complex goals into sub-agent DAGs
     "llm-gemini",     # Pip asks Gemini low-effort to decompose complex goals into sub-agent DAGs
     "llm-terra",      # Pip asks Codex (gpt-6.1-terra) low-effort to decompose complex goals into sub-agent DAGs

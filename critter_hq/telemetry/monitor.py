@@ -5,6 +5,7 @@ import ctypes
 import datetime as dt
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -115,6 +116,8 @@ def _read_codex_quota(sessions_dir: Path | None = None, now_epoch: float | None 
     except OSError as exc:
         return {"available": False, "source": "codex-session", "error": str(exc)}
 
+    newest: dict[str, Any] | None = None
+    newest_ts = float('-inf')
     for fpath in files:
         try:
             # Read tail chunks first (rollout files can be multi-MB; latest rate_limits is near EOF)
@@ -151,7 +154,7 @@ def _read_codex_quota(sessions_dir: Path | None = None, now_epoch: float | None 
                     else:
                         weekly = entry
                 if five_hour or weekly:
-                    return {
+                    candidate = {
                         "available": True,
                         "source": "codex-session",
                         "plan_type": str(rl.get("plan_type") or "subscription").title(),
@@ -159,10 +162,101 @@ def _read_codex_quota(sessions_dir: Path | None = None, now_epoch: float | None 
                         "five_hour": five_hour,
                         "weekly": weekly,
                     }
+                    timestamp = _parse_iso_epoch(candidate["as_of"])
+                    if timestamp is not None and timestamp > newest_ts:
+                        newest, newest_ts = candidate, timestamp
+                    break
         except OSError:
             continue
 
-    return {"available": False, "source": "codex-session", "error": "No Codex rate-limit snapshot found yet"}
+    return newest or {"available": False, "source": "codex-session", "error": "No Codex rate-limit snapshot found yet"}
+
+
+def _parse_codex_live_quota(result: dict[str, Any], now_epoch: float | None = None) -> dict[str, Any]:
+    now = time.time() if now_epoch is None else now_epoch
+    limits = result.get('rateLimits') or {}
+    five_hour = weekly = None
+    for bucket in (limits.get('primary'), limits.get('secondary')):
+        if not isinstance(bucket, dict) or bucket.get('usedPercent') is None or bucket.get('resetsAt') is None:
+            continue
+        minutes = int(bucket.get('windowDurationMins') or 0)
+        window = _build_window_quota(remaining_percent=100 - float(bucket['usedPercent']),
+                                     reset_epoch=float(bucket['resetsAt']), now_epoch=now)
+        if minutes == 300:
+            five_hour = window
+        elif minutes > 360:
+            weekly = window
+    if not five_hour:
+        return {'available': False, 'source': 'codex-app-server', 'error': 'No five-hour rate limit returned'}
+    return {'available': True, 'source': 'codex-app-server', 'plan_type': str(limits.get('planType') or 'subscription').title(),
+            'as_of': dt.datetime.fromtimestamp(now, tz=dt.timezone.utc).isoformat().replace('+00:00', 'Z'),
+            'five_hour': five_hour, 'weekly': weekly}
+
+
+def _read_codex_quota_live(timeout_s: float = 8.0) -> dict[str, Any]:
+    """Read account rate limits through Codex app-server; never starts an inference turn."""
+    cmd = shutil.which('codex.cmd') or shutil.which('codex')
+    if not cmd:
+        return {'available': False, 'source': 'codex-app-server', 'error': 'Codex CLI unavailable'}
+    proc = None
+    try:
+        proc = subprocess.Popen([cmd, 'app-server'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True, encoding='utf-8', errors='replace',
+                                creationflags=_CREATE_NO_WINDOW)
+        messages: queue.Queue = queue.Queue()
+        def read() -> None:
+            try:
+                for line in proc.stdout:
+                    try:
+                        messages.put(json.loads(line))
+                    except ValueError:
+                        continue
+            finally:
+                messages.put(None)
+        threading.Thread(target=read, daemon=True, name='critter-codex-quota-reader').start()
+        def send(value: dict[str, Any]) -> None:
+            proc.stdin.write(json.dumps(value) + '\n')
+            proc.stdin.flush()
+        send({'id': 1, 'method': 'initialize', 'params': {'clientInfo': {'name': 'critter_hq', 'title': 'CritterHQ', 'version': '1.0'}}})
+        deadline = time.monotonic() + timeout_s
+        initialized = False
+        while time.monotonic() < deadline:
+            try:
+                msg = messages.get(timeout=max(0.01, deadline - time.monotonic()))
+            except queue.Empty:
+                break
+            if msg is None:
+                break
+            if not isinstance(msg, dict):
+                continue
+            if msg.get('id') == 1 and not initialized:
+                if msg.get('error'):
+                    break
+                initialized = True
+                send({'method': 'initialized', 'params': {}})
+                send({'id': 2, 'method': 'account/rateLimits/read'})
+            elif msg.get('id') == 2:
+                if isinstance(msg.get('result'), dict):
+                    return _parse_codex_live_quota(msg['result'])
+                break
+    except (OSError, ValueError, TypeError, BrokenPipeError):
+        pass
+    finally:
+        if proc is not None:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+                proc.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                if os.name == 'nt':
+                    try:
+                        subprocess.run(['taskkill', '/PID', str(proc.pid), '/T', '/F'],
+                                       capture_output=True, timeout=3, creationflags=_CREATE_NO_WINDOW)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                try: proc.kill()
+                except OSError: pass
+    return {'available': False, 'source': 'codex-app-server', 'error': 'Live quota unavailable'}
 
 
 def _parse_agy_group_quota(groups: list[Any], match_substr: str, default_label: str, now_ts: float) -> dict[str, Any]:
@@ -265,8 +359,36 @@ class TelemetryCollector:
         self._last_cpu_times: tuple[int, int, int] | None = None
         self._cached_hw: tuple[float, dict[str, Any]] | None = None
         self._cached_codex_quota: tuple[float, dict[str, Any]] | None = None
+        self._live_guard_quota: tuple[float, dict[str, Any]] | None = None
+        self._live_guard_refreshing = False
+        self._last_guard_refresh = 0.0
         self._cached_gemini_quota: tuple[float, dict[str, Any]] | None = None
         self._gemini_refreshing = False
+
+    def get_codex_guard_quota(self) -> dict[str, Any]:
+        """Return newest observed quota while refreshing live data in the background."""
+        now = time.monotonic()
+        with self._lock:
+            if not self._live_guard_refreshing and now - self._last_guard_refresh >= 20:
+                self._live_guard_refreshing = True
+                self._last_guard_refresh = now
+                def refresh() -> None:
+                    try:
+                        value = _read_codex_quota_live()
+                        if value.get('available'):
+                            with self._lock:
+                                self._live_guard_quota = (time.monotonic(), value)
+                    finally:
+                        with self._lock:
+                            self._live_guard_refreshing = False
+                threading.Thread(target=refresh, daemon=True, name='critter-codex-quota-refresh').start()
+            live = self._live_guard_quota[1] if self._live_guard_quota else {}
+        local = _read_codex_quota()
+        if not live:
+            return local
+        if not local.get('available'):
+            return live
+        return max((local, live), key=lambda value: _parse_iso_epoch(value.get('as_of')) or 0)
 
     def _read_ram(self) -> dict[str, Any]:
         if sys.platform == "win32":

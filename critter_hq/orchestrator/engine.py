@@ -4,6 +4,7 @@ from __future__ import annotations
 import concurrent.futures
 import datetime as dt
 import json
+import re
 import threading
 import time
 import urllib.parse
@@ -42,18 +43,56 @@ from critter_hq.runners.cli_runner import (
     HeadlessCLIRunner,
     RunResult,
     get_git_diff_summary,
+    snapshot_worktree,
+    snapshot_changed_file_hashes,
     get_live_qwen_ctx,
     resolve_qwen_api_key,
     run_deterministic_test_stage,
+    try_optional_local_triage,
 )
-from critter_hq.runners.git_vcs import auto_commit_and_push, create_pre_edit_checkpoint
-from critter_hq.runners.qwen_native import (
-    classify_complexity_with_qwen,
-    compress_log_with_qwen,
-    split_parallel_subtasks_with_qwen,
-    synthesize_pip_report,
-)
+from critter_hq.runners.qwen_native import classify_complexity_with_qwen
 from critter_hq.store.db import CritterStore
+
+
+def _unresolved_approval(output: str) -> str:
+    """Do not accept an approval that explicitly lists unfinished or unverified work."""
+    section = False
+    for raw in str(output or '').splitlines():
+        line = raw.strip().replace('**', '').replace('`', '')
+        # A reviewer can put the limitation in a paragraph or bold label instead
+        # of a Markdown heading. These are still explicit contradictions.
+        if re.search(r"\b(?:not|never|hasn['’]t|haven['’]t)\b(?:\s+[\w'-]+){0,5}\s+(?:wired|connected|implemented|tested|verified|performed|run|supported)\b", line, re.I):
+            return re.sub(r'^[-*•]\s*', '', line)[:600]
+        if line.startswith('#'):
+            heading = line.lstrip('# ').lower()
+            section = bool(re.search(r'\b(?:remaining|outstanding|unverified|limitations?|next steps?)\b', heading))
+            continue
+        if not section or not line:
+            continue
+        if re.fullmatch(r'[-*•\s]*(?:no (?:known |remaining )?(?:issues|gaps|blockers)|none|not required)[.!\s]*', line, re.I):
+            continue
+        if re.search(r'\b(?:not (?:yet )?(?:wired|connected|implemented|tested|verified|run|supported)|unverified|cannot|missing|incomplete|unavailable)\b', line, re.I):
+            return re.sub(r'^[-*•]\s*', '', line)[:600]
+    return ''
+
+
+def _run_relevant_checks(workspace: Path, timeout_s: int, context: dict[str, Any]) -> dict[str, Any]:
+    initial = context.get("initial_dirty_files")
+    current = snapshot_changed_file_hashes(workspace) if initial is not None else None
+    changed = sorted(name for name in initial.keys() | current.keys()
+                     if initial.get(name) != current.get(name)) if current is not None else None
+    kwargs: dict[str, Any] = {"timeout_s": min(120, timeout_s)}
+    if changed is not None:
+        kwargs["changed_files"] = changed
+    return run_deterministic_test_stage(workspace, **kwargs)
+
+
+def _actionable_code_finding(output: str) -> bool:
+    """Only auto-repair specific implementation findings, not missing user/device access."""
+    return bool(re.search(r"\b(?:bug|broken|crash(?:es)?|rejects?|returns?\s+403|"
+                          r"not\s+(?:wired|connected|implemented|supported)|missing\s+(?:endpoint|handler|validation|wiring)|"
+                          r"(?:endpoint|button|handler|route|code|function|implementation)\s+(?:fails?|is\s+missing|does\s+not|doesn't|cannot)|"
+                          r"remains?\s+empty)\b", output or "", re.I))
 
 
 class OfficeOrchestrator:
@@ -76,6 +115,7 @@ class OfficeOrchestrator:
         self._bg_threads: list[threading.Thread] = []
         self._cancel_lock = threading.Lock()
         self._cancel_events: dict[str, list[threading.Event]] = {}
+        self._cancelled_runs: set[str] = set()
 
     def _mark_quota_exhausted(self, provider: str, cooldown_s: float = QUOTA_COOLDOWN_S) -> None:
         if provider in ("gemini", "codex", "claude"):
@@ -104,9 +144,14 @@ class OfficeOrchestrator:
     def stop_office_runs(self, office_id: str) -> int:
         """Immediately & safely halt all active agents, pending tasks, and leases in ONLY this office."""
         with self._cancel_lock:
+            with self.store._lock:
+                rows = self.store.conn.execute(
+                    "SELECT run_id FROM runs WHERE office_id = ? AND status IN ('queued', 'running')", (office_id,)
+                ).fetchall()
+            self._cancelled_runs.update(row["run_id"] for row in rows)
             events = list(self._cancel_events.get(office_id, []))
-        for ev in events:
-            ev.set()
+            for ev in events:
+                ev.set()
 
         # Cancel any pending/ready/dispatched tasks & active runs in THIS office only so next waves never start!
         cancelled_tasks = 0
@@ -362,6 +407,8 @@ class OfficeOrchestrator:
         raw_settings = office["settings"]
         settings, quota_status = self._effective_settings_for_quotas(raw_settings)
         strategy_key = strategy.strip().lower()
+        if strategy_key == "5-stage" and mode == "read-only":
+            raise ValueError("The five-stage implementation workflow needs edit mode. Choose auto for read-only analysis.")
         orch_mode = office.get("orchestrator_mode") or "deterministic"
         inferred_type = task_type or classify_task_type(objective)
         run = self.store.create_run(office_id, objective, strategy=strategy_key, thread_id=thread_id)
@@ -400,7 +447,7 @@ class OfficeOrchestrator:
                 lease_paths=leases if t_mode != "read-only" else [],
             )
 
-        if strategy_key == "auto" and orch_mode in ("llm-qwen", "llm-gemini", "llm-terra", "llm-luna"):
+        if strategy_key == "auto" and mode == "read-only" and orch_mode in ("llm-qwen", "llm-gemini", "llm-terra", "llm-luna"):
             planner_map = {
                 "llm-qwen": ("qwen", None),
                 "llm-gemini": ("gemini", None),
@@ -467,247 +514,122 @@ class OfficeOrchestrator:
 
         def _review_prompt(obj: str) -> str:
             return (
-                "STAGE 5 [review] — Independent diff-only verification. Do NOT edit files.\n"
-                "Inspect the GIT DIFF and AUTOMATED TEST RESULT below against the Boss objective & acceptance criteria.\n"
+                "STAGE 5 [review] — Verify the implementation against the original request. Do NOT edit files.\n"
+                "Inspect the GIT DIFF and AUTOMATED TEST RESULT below, then read relevant source and tests as needed. "
+                "The diff can be truncated or omit new files, so do not approve based on it alone.\n"
                 "Verify strictly:\n"
-                "1. Every requirement in the Boss objective is genuinely wired end-to-end (backend + API + UI where applicable).\n"
+                "1. Trace each requested behavior from its real entry point through integrations and output. "
+                "A mock, helper, documented setup or function definition alone does not prove a live path is connected. "
+                "Identify missing wiring and verification; do not approve unsupported requirements.\n"
+                "For each newly exposed control, check its action or API and verify the relevant user's session is allowed to use it. "
+                "A visible button is not evidence that the backend accepts its request.\n"
                 "2. No invented/unverified model IDs, config keys, or broken references were introduced.\n"
                 "3. Only flag `CHANGES_REQUIRED:` for real functional bugs, wrong IDs, missing requirements, security issues, or failing tests — NOT style/docstring nitpicks.\n"
+                "For each finding, begin with the user-visible impact in plain language, then give evidence. "
+                "Add a concise 'Next steps:' line explaining what remains; avoid filenames unless essential.\n"
                 "Start your very first line with EITHER:\n"
                 "- `APPROVED` — if all requirements are met cleanly with no regressions, followed by 2–3 concise bullets; OR\n"
                 "- `CHANGES_REQUIRED:` — followed by exact concrete blocking defects and exact file/line fixes needed.\n\n"
                 f"BOSS OBJECTIVE: {obj}"
             )
 
-        def _resolve_complexity(obj: str) -> str:
-            """Use fast local Qwen (0 API cost) when online, falling back seamlessly to 0-token heuristic."""
-            if isinstance(self.runner, HeadlessCLIRunner) and settings["providers"]["qwen"]["enabled"]:
-                q_cls = classify_complexity_with_qwen(obj, api_key=resolve_qwen_api_key())
-                if q_cls in ("simple", "moderate", "complex"):
-                    return q_cls
-            return classify_task_complexity(obj)
-
-        def _build_5stage_dag(obj: str, edit_mode: str) -> list[dict[str, Any]]:
-            """Build the optimal 5-Stage Escalating Multi-Agent DAG:
-            Wave 1 (Parallel!): [search] (Mochi local) + [plan] (Nova/Bolt low) + [plan:checks] (Bolt/Nova low when all 3 enabled)
-            Wave 2: [edit] (Tier 1 Mochi -> automatic escalation ladder on failure!)
-            Wave 3: [test] (Tier 0 Pip deterministic test runner, 0 LLM tokens -> auto fail/escalate/fix/retest!)
-            Wave 4: [review] (Independent diff-only verifier -> auto fix loop if CHANGES_REQUIRED!)
-            """
-            search_ladder = build_stage_escalation_ladder("search", settings, mode="read-only", allow_high_cost=allow_high_cost)
-            plan_ladder = build_stage_escalation_ladder("plan", settings, mode=edit_mode, allow_high_cost=allow_high_cost)
+        def _build_advisor_dag(obj: str, edit_mode: str) -> list[dict[str, Any]]:
+            """Search, advisor plan, implementation, tests, independent review, advisor decision."""
+            search = self.store.create_task(
+                run_id=run_id, office_id=office_id, title="[search] Workspace evidence [0-tok]",
+                prompt=obj, assigned_agent="orchestrator|local-search|zero-token", mode="read-only",
+                deps=[], lease_paths=[])
+            advisor_ladder = build_stage_escalation_ladder("review", settings, mode="read-only", allow_high_cost=allow_high_cost)
+            if not advisor_ladder:
+                raise ValueError("All agents are disabled in this office.")
+            preferred = {"llm-qwen": "qwen", "llm-gemini": "gemini", "llm-terra": "codex", "llm-luna": "codex"}.get(orch_mode)
+            preferred_route = next((r for r in advisor_ladder if r["provider"] == preferred), None) if preferred else None
+            advisor = dict(preferred_route or next((r for r in advisor_ladder if r["provider"] in ("codex", "gemini") and r["effort"] == "low"), advisor_ladder[0]))
+            if preferred_route and orch_mode in ("llm-terra", "llm-luna"):
+                advisor["model"] = "gpt-6.1-terra" if orch_mode == "llm-terra" else "gpt-6-luna"
+            # Use one paid scout and bounded local triage in parallel with deterministic search.
+            scouts = []
+            paid_scout = next((r for r in advisor_ladder if r["provider"] == "gemini" and r["effort"] == "low"),
+                              next((r for r in advisor_ladder if r["provider"] == "codex" and r["effort"] == "low"), None))
+            # A second full scout by the model likely to become the advisor
+            # duplicates context and spends quota without adding independence.
+            if paid_scout and paid_scout["provider"] == advisor["provider"]:
+                paid_scout = None
+            elif (paid_scout and advisor["provider"] == "codex" and paid_scout["provider"] == "gemini"
+                  and isinstance(self.runner, HeadlessCLIRunner) and self.runner.codex_preflight()):
+                paid_scout = None
+            qwen_scout = next((r for r in advisor_ladder if r["provider"] == "qwen"), None)
+            for route in (paid_scout, qwen_scout):
+                if not route:
+                    continue
+                provider = route["provider"]
+                focus = ("Identify implementation, entry points, risks and relevant tests."
+                         if provider != "qwen" else "Triage the supplied workspace evidence and identify useful files and uncertainties.")
+                scouts.append(make_task(
+                    f"[scout] {provider} independent analysis: {obj[:32]}",
+                    "Read-only independent analysis. " + focus + " Report concise findings and paths. "
+                    "Do not edit files. State uncertainty and missing evidence.\n\n" + f"ORIGINAL REQUEST: {obj}",
+                    route, "read-only"))
+            plan = make_task(
+                f"[plan] Advisor plan: {obj[:45]}",
+                "You are the central advisor for this run. Use the supplied search dossier and scout evidence. "
+                "Inspect only missing evidence that is essential to the plan; avoid repeating broad searches or reading entire files. "
+                "Identify uncertainties instead of guessing. "
+                "Produce a concrete implementation plan covering every part of the original request, relevant files, "
+                "constraints, acceptance criteria, focused tests, integration risks and known unknowns. "
+                "Use these exact Markdown headings: ## Objective, ## Steps, ## Checks, ## Risks. "
+                "Give the implementation worker actionable steps, but do not invent facts or edit files.\n\n"
+                f"ORIGINAL REQUEST: {obj}", advisor, "read-only", deps=[search["task_id"], *[t["task_id"] for t in scouts]])
             edit_ladder = build_stage_escalation_ladder("edit", settings, mode=edit_mode, allow_high_cost=allow_high_cost)
-            if not edit_ladder:
-                raise ValueError("All agents are disabled in this office. Enable at least one in the Pip tab.")
-
-            dag: list[dict[str, Any]] = []
-            wave1_ids: list[str] = []
-            used_wave1_provs: set[str] = set()
-
-            # 1a. High-token Search Scout on free local GPU (Mochi) when qwen is enabled
-            if search_ladder and search_ladder[0]["provider"] == "qwen":
-                s_route = search_ladder[0]
-                t_search = make_task(f"[search] {obj[:56]}", _search_prompt(obj), s_route, "read-only")
-                dag.append(t_search)
-                wave1_ids.append(t_search["task_id"])
-                used_wave1_provs.add("qwen")
-
-            # 1b. Implementation Blueprint Planner (lowest enabled paid tier, runs IN PARALLEL with Mochi search!)
-            complexity = _resolve_complexity(obj)
-            plan_paid = [c for c in plan_ladder if c["provider"] != "qwen"]
-            if plan_paid:
-                p1 = dict(plan_paid[0])
-                if not effort:
-                    p1["effort"] = select_adaptive_effort(
-                        p1["provider"], "plan", complexity, settings, allow_high_cost=allow_high_cost
-                    )
-                t_plan = make_task(f"[plan] {obj[:56]}", _blueprint_prompt(obj), p1, "read-only")
-                dag.append(t_plan)
-                wave1_ids.append(t_plan["task_id"])
-                used_wave1_provs.add(p1["provider"])
-
-                # 1c. When ALL 3 agents are enabled, wake the 3rd critter IN PARALLEL for Acceptance & Risk Checks!
-                p2_list = [c for c in plan_paid if c["provider"] not in used_wave1_provs]
-                if p2_list:
-                    p2 = dict(p2_list[0])
-                    if not effort:
-                        p2["effort"] = select_adaptive_effort(
-                            p2["provider"], "review", complexity, settings, allow_high_cost=allow_high_cost
-                        )
-                    t_chk = make_task(f"[plan] Checks: {obj[:48]}", _acceptance_prompt(obj), p2, "read-only")
-                    dag.append(t_chk)
-                    wave1_ids.append(t_chk["task_id"])
-                    used_wave1_provs.add(p2["provider"])
-            elif not wave1_ids:
-                # Fallback if only one non-qwen provider is enabled
-                p_only = dict(plan_ladder[0])
-                if not effort:
-                    p_only["effort"] = select_adaptive_effort(
-                        p_only["provider"], "plan", complexity, settings, allow_high_cost=allow_high_cost
-                    )
-                t_plan = make_task(f"[plan] {obj[:56]}", _blueprint_prompt(obj), p_only, "read-only")
-                dag.append(t_plan)
-                wave1_ids.append(t_plan["task_id"])
-
-            # 2. Edit Stage: starts at lowest functional tier (Tier 1 Mochi if enabled), escalates automatically on failure!
-            e_route = edit_ladder[0]
-            t_edit = make_task(
-                f"[edit] {obj[:56]}",
-                f"STAGE 3 [edit] — Execute the exact Implementation Blueprint & Verbatim Context from your teammates to complete: {obj}",
-                e_route,
-                edit_mode,
-                deps=wave1_ids,
-            )
-            dag.append(t_edit)
-
-            # 3. Test Stage: Tier 0 deterministic zero-LLM-token automated test runner (with auto-escalating fix loop!)
-            t_test = self.store.create_task(
-                run_id=run_id,
-                office_id=office_id,
-                title=f"[test] Automated verification [0-tok CI]",
-                prompt=f"STAGE 4 [test] — Run automated test suite & verify zero regressions for: {obj}",
-                assigned_agent="orchestrator|deterministic-ci|zero-token",
-                mode="read-only",
-                deps=[t_edit["task_id"]],
-                lease_paths=[],
-            )
-            dag.append(t_test)
-
-            # 4. Review Stage: Independent diff-only verification (picks a different provider family from editor!)
-            rev_ladder = build_stage_escalation_ladder(
-                "review", settings, mode="read-only", exclude_provider=e_route["provider"], allow_high_cost=allow_high_cost
-            )
-            r_route = dict(rev_ladder[0])
+            q_cls = classify_complexity_with_qwen(obj, api_key=resolve_qwen_api_key()) if (isinstance(self.runner, HeadlessCLIRunner) and settings["providers"]["qwen"]["enabled"]) else None
+            complexity = q_cls if q_cls in ("simple", "moderate", "complex") else classify_task_complexity(obj)
+            # Never force 4B local Qwen onto primary [edit] when a capable paid editor (Nova/Bolt) is enabled!
+            gem_ed = [r for r in edit_ladder if r["provider"] == "gemini"]
+            codex_ed = [r for r in edit_ladder if r["provider"] == "codex"]
+            claude_ed = [r for r in edit_ladder if r["provider"] == "claude"]
+            ordered_ed = gem_ed + codex_ed
+            editor = dict(ordered_ed[0] if ordered_ed else edit_ladder[0])
             if not model:
-                r_route["model"] = select_adaptive_model(r_route["provider"], "review", complexity, settings)
+                editor["model"] = select_adaptive_model(editor["provider"], "edit", complexity, settings)
             if not effort:
-                r_route["effort"] = select_adaptive_effort(
-                    r_route["provider"], "review", complexity, settings, allow_high_cost=allow_high_cost
+                editor["effort"] = select_adaptive_effort(
+                    editor["provider"], "edit", complexity, settings, allow_high_cost=allow_high_cost
                 )
-            t_rev = make_task(
-                f"[review] {obj[:56]}",
-                _review_prompt(obj),
-                r_route,
-                "read-only",
-                deps=[t_test["task_id"]],
-            )
-            dag.append(t_rev)
-            return dag
-
-        def _build_turbo_edit_dag(obj: str, edit_mode: str) -> list[dict[str, Any]]:
-            """Fast paid-first pipeline with automatic complexity-based model/effort AND parallel multi-agent teamwork for large tasks."""
-            complexity = _resolve_complexity(obj)
-            edit_ladder = build_stage_escalation_ladder("edit", settings, mode=edit_mode, allow_high_cost=allow_high_cost)
-            # Prefer cheapest + fastest paid agent: Nova (gemini) first, then Bolt (codex), keeping Claude in reserve!
-            gem_paid = [c for c in edit_ladder if c["provider"] == "gemini"]
-            codex_paid = [c for c in edit_ladder if c["provider"] == "codex"]
-            claude_res = [c for c in edit_ladder if c["provider"] == "claude"]
-            ordered_paid = gem_paid + codex_paid + claude_res
-            e_route = dict(ordered_paid[0] if ordered_paid else edit_ladder[0])
+                if editor["provider"] == "gemini" and editor["model"] == "gemini-4-hydrogen" and editor["effort"] == "high":
+                    editor["effort"] = "medium"
+            edit = make_task(
+                f"[edit] Implement advisor plan: {obj[:39]}",
+                "Implement the central advisor's plan and the full original request. Inspect current code rather than blindly applying a plan. "
+                "Run focused tests and report exact changes, test results and remaining gaps. "
+                "Include a section titled '## What changed' with up to three short, plain-language bullets "
+                "describing the user-visible behavior actually changed, not filenames or implementation details. "
+                "Include separate '## Verification' and '## Remaining' sections; distinguish tests from live verification.\n\n"
+                f"ORIGINAL REQUEST: {obj}", editor, edit_mode, deps=[plan["task_id"]])
+            test = self.store.create_task(
+                run_id=run_id, office_id=office_id, title="[test] Automated verification [0-tok CI]",
+                prompt=f"Run available automated verification for: {obj}",
+                assigned_agent="orchestrator|deterministic-ci|zero-token", mode="read-only", deps=[edit["task_id"]], lease_paths=[])
+            rev_ladder = build_stage_escalation_ladder("review", settings, mode="read-only", exclude_provider=editor["provider"], allow_high_cost=allow_high_cost)
+            reviewer = dict(rev_ladder[0])
             if not model:
-                e_route["model"] = select_adaptive_model(e_route["provider"], "edit", complexity, settings)
+                reviewer["model"] = select_adaptive_model(reviewer["provider"], "review", complexity, settings)
             if not effort:
-                e_route["effort"] = select_adaptive_effort(
-                    e_route["provider"], "edit", complexity, settings, allow_high_cost=allow_high_cost
+                reviewer["effort"] = select_adaptive_effort(
+                    reviewer["provider"], "review", complexity, settings, allow_high_cost=allow_high_cost
                 )
-                # Guard: gemini-4-hydrogen on 'high' consistently times out at 180s in headless mode; helium/neon handle it cleanly
-                if e_route["provider"] == "gemini" and e_route["model"] == "gemini-4-hydrogen" and e_route["effort"] == "high":
-                    e_route["effort"] = "medium"
-
-            # Parallel Multi-Agent Teamwork: for complex multi-part tasks when >= 2 paid agents (Nova + Bolt) are enabled,
-            # ask free local Qwen if the work cleanly splits into 2 disjoint non-overlapping file/area streams!
-            parallel_splits: list[dict[str, Any]] | None = None
-            second_paid = next((c for c in ordered_paid if c["provider"] != e_route["provider"] and c["provider"] != "claude"), None)
-            if (
-                complexity == "complex"
-                and second_paid is not None
-                and isinstance(self.runner, HeadlessCLIRunner)
-                and settings["providers"]["qwen"]["enabled"]
-            ):
-                kg_hint = build_context_packet(self.store, office_id, obj, max_chars=1200)["packet"]
-                parallel_splits = split_parallel_subtasks_with_qwen(
-                    objective=obj, kg_summary=kg_hint, api_key=resolve_qwen_api_key()
-                )
-
-            if parallel_splits and second_paid is not None:
-                s1, s2 = parallel_splits[0], parallel_splits[1]
-                r2 = dict(second_paid)
-                if not model:
-                    r2["model"] = select_adaptive_model(r2["provider"], "edit", complexity, settings)
-                if not effort:
-                    r2["effort"] = select_adaptive_effort(
-                        r2["provider"], "edit", complexity, settings, allow_high_cost=allow_high_cost
-                    )
-                c1_name = CREW_BY_ID[e_route["provider"]].creature_name
-                c2_name = CREW_BY_ID[r2["provider"]].creature_name
-                t_e1 = make_task(
-                    f"[edit] {s1['title'][:52]}",
-                    (
-                        f"STAGE 1A [parallel edit] — You are working IN PARALLEL with teammate {c2_name} (who owns: {s2['scope'] or s2['title']}).\n"
-                        f"YOUR ASSIGNED SCOPE (edit ONLY these files/areas so you never conflict): {s1['scope'] or s1['title']}\n\n"
-                        f"SUBTASK: {s1['prompt']}\n\n"
-                        "Apply surgical edits immediately. Do NOT touch your teammate's files or run slow full test suites."
-                    ),
-                    e_route,
-                    edit_mode,
-                )
-                t_e2 = make_task(
-                    f"[edit] {s2['title'][:52]}",
-                    (
-                        f"STAGE 1B [parallel edit] — You are working IN PARALLEL with teammate {c1_name} (who owns: {s1['scope'] or s1['title']}).\n"
-                        f"YOUR ASSIGNED SCOPE (edit ONLY these files/areas so you never conflict): {s2['scope'] or s2['title']}\n\n"
-                        f"SUBTASK: {s2['prompt']}\n\n"
-                        "Apply surgical edits immediately. Do NOT touch your teammate's files or run slow full test suites."
-                    ),
-                    r2,
-                    edit_mode,
-                )
-                edit_ids = [t_e1["task_id"], t_e2["task_id"]]
-                edit_tasks = [t_e1, t_e2]
-            else:
-                t_edit = make_task(
-                    f"[edit] {obj[:56]}",
-                    (
-                        f"STAGE 1 [edit] — Using the preloaded Knowledge Graph file slices below, apply the exact, "
-                        f"minimal, surgical edits needed to complete: {obj}\n"
-                        "Spend at most 3-4 quick targeted reads, then apply edits immediately. "
-                        "Do NOT scan unrelated directories or run slow full test suites (the automated [test] stage runs next). "
-                        "Reply concisely with the exact files changed and why."
-                    ),
-                    e_route,
-                    edit_mode,
-                )
-                edit_ids = [t_edit["task_id"]]
-                edit_tasks = [t_edit]
-
-            t_test = self.store.create_task(
-                run_id=run_id,
-                office_id=office_id,
-                title="[test] Automated verification [0-tok CI]",
-                prompt=f"STAGE 2 [test] — Run fast targeted tests & verify zero regressions for: {obj}",
-                assigned_agent="orchestrator|deterministic-ci|zero-token",
-                mode="read-only",
-                deps=edit_ids,
-                lease_paths=[],
-            )
-            rev_ladder = build_stage_escalation_ladder(
-                "review", settings, mode="read-only", exclude_provider=e_route["provider"], allow_high_cost=allow_high_cost
-            )
-            r_route = dict(rev_ladder[0])
-            if not model:
-                r_route["model"] = select_adaptive_model(r_route["provider"], "review", complexity, settings)
-            if not effort:
-                r_route["effort"] = select_adaptive_effort(
-                    r_route["provider"], "review", complexity, settings, allow_high_cost=allow_high_cost
-                )
-            t_rev = make_task(
-                f"[review] {obj[:56]}",
-                _review_prompt(obj),
-                r_route,
-                "read-only",
-                deps=[t_test["task_id"]],
-            )
-            return [*edit_tasks, t_test, t_rev]
+            review = make_task(f"[review] {obj[:56]}", _review_prompt(obj), reviewer, "read-only", deps=[test["task_id"], plan["task_id"], edit["task_id"]])
+            final = make_task(
+                f"[advisor] Final decision: {obj[:43]}",
+                "STAGE 6 [advisor] — You are the same central advisor who planned this task. "
+                "Inspect the original plan, implementation report, actual test output, reviewer verdict and current changes. "
+                "Check every part of the original request against evidence. Never infer success from an agent claiming it alone. "
+                "Start with APPROVED when the requested code changes and automated tests pass cleanly — list any human/physical-device "
+                "checks that cannot be run headlessly (e.g. testing on a physical phone, mic, or live browser) under Next Steps instead of rejecting. "
+                "Only start with CHANGES_REQUIRED: for real code defects, missing code requirements, or failing automated tests. "
+                "Explain the user-visible impact in plain language and include concise next steps, avoiding filenames unless essential.\n\n"
+                f"ORIGINAL REQUEST: {obj}", advisor, "read-only",
+                deps=[search["task_id"], *[t["task_id"] for t in scouts], plan["task_id"], edit["task_id"], test["task_id"], review["task_id"]])
+            return [search, *scouts, plan, edit, test, review, final]
 
         def _pick_planner(preferred: str | None = None) -> dict[str, str] | None:
             order = [preferred] if preferred else ["gemini", "codex"]
@@ -725,7 +647,7 @@ class OfficeOrchestrator:
 
         tasks = []
         if strategy_key == "5-stage":
-            tasks.extend(_build_5stage_dag(objective, "edit" if mode == "read-only" else mode))
+            tasks.extend(_build_advisor_dag(objective, mode))
 
         elif strategy_key == "auto":
             primary = resolve_route(
@@ -738,36 +660,27 @@ class OfficeOrchestrator:
             # Smart Q&A shortcut: if Boss asks a pure question ("tell me the command to run jarvis"),
             # answer quickly in read-only mode even if the UI dropdown was left on Edit!
             # Route real bug/UI/performance diagnoses to Nova (low effort, fast & accurate) instead of 4B Mochi.
-            if mode != "read-only" and is_read_only_question(objective):
+            if is_read_only_question(objective) and (mode != "read-only" or is_bug_diagnosis_question(objective)):
                 qa_route = primary
                 needs_vision_or_diag = is_bug_diagnosis_question(objective) or ("[Attached image:" in objective)
-                if needs_vision_or_diag and primary["provider"] == "qwen" and settings["providers"]["gemini"]["enabled"]:
+                capable = next((p for p in ("gemini", "codex") if settings["providers"].get(p, {}).get("enabled")), None)
+                if needs_vision_or_diag and primary["provider"] == "qwen" and capable:
                     qa_route = resolve_route(
                         settings,
                         task_type="analysis",
-                        explicit_provider="gemini",
+                        explicit_provider=capable,
                         effort_override="low",
                         allow_high_cost=allow_high_cost,
                     )
                 tasks.append(make_task(objective[:72], objective, qa_route, "read-only"))
             # Fast Paid-First Turbo Pipeline for real EDIT tasks (skips slow 2-min local search/plan waves!)
             elif mode != "read-only":
-                tasks.extend(_build_turbo_edit_dag(objective, mode))
+                tasks.extend(_build_advisor_dag(objective, mode))
             elif inferred_type == "review":
-                # Do a free local pass if qwen is enabled and different from reviewer, then review!
-                if settings["providers"]["qwen"]["enabled"] and primary["provider"] != "qwen":
-                    first = resolve_route(settings, task_type="analysis", explicit_provider="qwen")
-                    t1 = make_task(f"First look: {objective[:52]}", objective, first, mode)
-                    t2 = make_task(
-                        f"Review: {objective[:52]}",
-                        f"Review the primary findings for accuracy, edge cases, and missing evidence on: {objective}",
-                        primary,
-                        "read-only",
-                        deps=[t1["task_id"]],
-                    )
-                    tasks.extend([t1, t2])
-                else:
-                    tasks.append(make_task(objective[:72], objective, primary, mode))
+                # Start independent reviews directly on a low-effort paid reviewer when available.
+                review_ladder = build_stage_escalation_ladder("review", settings, mode="read-only", allow_high_cost=allow_high_cost)
+                review_route = next((r for r in review_ladder if r["provider"] in ("codex", "gemini") and r["effort"] == "low"), primary)
+                tasks.append(make_task(objective[:72], objective, review_route, "read-only"))
             else:
                 tasks.append(make_task(objective[:72], objective, primary, mode))
 
@@ -961,7 +874,7 @@ class OfficeOrchestrator:
         run_row = self.store.conn.execute("SELECT objective, thread_id FROM runs WHERE run_id = ?", (run_id,)).fetchone()
         objective_text = run_row["objective"] if run_row else run_id
         thread_id = (run_row["thread_id"] if run_row and run_row["thread_id"] else "general")
-        thread_memory = self.store.build_thread_memory(office_id, thread_id, max_chars=750, exclude_run_id=run_id)
+        thread_memory = self.store.build_thread_memory(office_id, thread_id, max_chars=3000, exclude_run_id=run_id)
         self.store.post_message(
             office_id=office_id,
             run_id=run_id,
@@ -974,7 +887,7 @@ class OfficeOrchestrator:
         )
 
         index_office_workspace(self.store, office_id, workspace)
-        # Compact shared PipelineState + lightweight per-group-chat memory (~185 tok max)
+        # Preserve recent requests and outcomes in a bounded per-chat handoff.
         run_context: dict[str, Any] = {
             "objective": objective_text,
             "thread_id": thread_id,
@@ -988,19 +901,50 @@ class OfficeOrchestrator:
                 "test_status": "not_run",
                 "review_status": "not_run",
             },
+            "initial_dirty_files": snapshot_changed_file_hashes(workspace),
         }
 
         all_succeeded = True
         with concurrent.futures.ThreadPoolExecutor(max_workers=5, thread_name_prefix="critter-worker") as pool:
             while True:
+                with self._cancel_lock:
+                    if run_id in self._cancelled_runs:
+                        all_succeeded = False
+                        break
                 tasks = self.store.list_tasks(office_id, run_id=run_id)
                 by_id = {t["task_id"]: t for t in tasks}
 
                 ready_batch: list[dict[str, Any]] = []
+                statuses_changed = False
                 for task in tasks:
                     if task["status"] == "pending":
+                        missing_deps = [d for d in task["deps"] if d not in by_id]
+                        if missing_deps:
+                            self.store.update_task(task["task_id"], status="failed",
+                                error_message="Blocked because a required task is missing from this run.")
+                            if not str(task["title"]).startswith("[scout]"):
+                                all_succeeded = False
+                            statuses_changed = True
+                            continue
                         dep_objs = [by_id[d] for d in task["deps"] if d in by_id]
                         dep_statuses = [d["status"] for d in dep_objs]
+                        if str(task["title"]).startswith("[plan] Advisor plan:"):
+                            if any(s in ("pending", "ready", "dispatched") for s in dep_statuses):
+                                continue
+                            search_deps = [d for d in dep_objs if str(d["title"]).startswith("[search]")]
+                            if search_deps and all(d["status"] == "completed" for d in search_deps):
+                                task = self.store.update_task(task["task_id"], status="ready")
+                                ready_batch.append(task)
+                            else:
+                                self.store.update_task(task["task_id"], status="failed", error_message="Workspace search did not complete.")
+                                all_succeeded = False
+                                statuses_changed = True
+                            continue
+                        if str(task["title"]).startswith("[advisor]"):
+                            if not any(s in ("pending", "ready", "dispatched") for s in dep_statuses):
+                                task = self.store.update_task(task["task_id"], status="ready")
+                                ready_batch.append(task)
+                            continue
                         # For multi-dep Wave 1 -> [edit]: allow [edit] to proceed as long as at least ONE upstream
                         # discovery/plan task succeeded and none are still pending/running!
                         is_multi_wave1 = len(dep_objs) > 1 and str(task["title"]).startswith("[edit]")
@@ -1015,11 +959,13 @@ class OfficeOrchestrator:
                                     task["task_id"], status="failed", error_message="All upstream search/plan tasks failed."
                                 )
                                 all_succeeded = False
-                        elif any(s in ("failed", "circuit_broken") for s in dep_statuses):
+                                statuses_changed = True
+                        elif any(s in ("failed", "circuit_broken", "cancelled") for s in dep_statuses):
                             self.store.update_task(
                                 task["task_id"], status="failed", error_message="Blocked because upstream dependency failed."
                             )
                             all_succeeded = False
+                            statuses_changed = True
                         elif all(s == "completed" for s in dep_statuses):
                             task = self.store.update_task(task["task_id"], status="ready")
                             ready_batch.append(task)
@@ -1027,6 +973,18 @@ class OfficeOrchestrator:
                         ready_batch.append(task)
 
                 if not ready_batch:
+                    if statuses_changed:
+                        continue
+                    for task in tasks:
+                        if task["status"] in ("pending", "ready", "dispatched"):
+                            self.store.update_task(task["task_id"], status="failed",
+                                error_message="The task could not run because its dependencies did not resolve.")
+                            if not str(task["title"]).startswith("[scout]"):
+                                all_succeeded = False
+                        elif task["status"] in ("failed", "circuit_broken", "cancelled") and not str(task["title"]).startswith("[scout]"):
+                            all_succeeded = False
+                    if not tasks:
+                        all_succeeded = False
                     break
 
                 presence_by_id = {p["agent_id"]: p for p in self.store.get_office_presence(office_id)}
@@ -1092,7 +1050,7 @@ class OfficeOrchestrator:
                         body=chat_body,
                     )
 
-                futures = [
+                futures = {
                     pool.submit(
                         self._run_single_task,
                         office_id=office_id,
@@ -1107,56 +1065,38 @@ class OfficeOrchestrator:
                         timeout_s=eff_timeout,
                         run_context=run_context,
                     )
-                    for task, presence_id, is_ephemeral in wave_assignments
-                ]
+                    : task for task, presence_id, is_ephemeral in wave_assignments
+                }
                 for fut in concurrent.futures.as_completed(futures):
+                    wave_task = futures[fut]
+                    optional_scout = str(wave_task["title"]).startswith("[scout]")
                     try:
-                        if not fut.result():
+                        if not fut.result() and not optional_scout:
                             all_succeeded = False
                     except Exception as exc:
-                        all_succeeded = False
+                        self.store.update_task(wave_task["task_id"], status="failed", error_message=f"Worker exception: {exc}")
+                        if not optional_scout:
+                            all_succeeded = False
                         self.store.post_message(
                             office_id=office_id, run_id=run_id, sender="Pip", recipient="Boss",
                             msg_type="escalation", body=f"Worker hit an unexpected error: {exc}",
                         )
 
-        final_status = "completed" if all_succeeded else "failed"
-        self.store.update_run_status(run_id, office_id, final_status)
+        with self._cancel_lock:
+            was_cancelled = run_id in self._cancelled_runs
+            final_status = "cancelled" if was_cancelled else ("completed" if all_succeeded else "failed")
+            self.store.update_run_status(run_id, office_id, final_status)
         done_tasks = self.store.list_tasks(office_id, run_id=run_id)
+        if was_cancelled:
+            with self._cancel_lock:
+                self._cancelled_runs.discard(run_id)
+            return {"run_id": run_id, "status": "cancelled", "tasks": done_tasks,
+                    "completed_at": dt.datetime.now(dt.timezone.utc).isoformat()}
         vcs_note = ""
         vcs_detail = ""
         extra_note = ""
 
         if all_succeeded:
-            had_edit = any(t.get("mode") != "read-only" for t in done_tasks)
-            if had_edit and isinstance(self.runner, HeadlessCLIRunner):
-                auto_push = bool(settings["tuning"].get("auto_git_push", True))
-                vcs = auto_commit_and_push(workspace, objective_text, run_id, push=auto_push)
-                if vcs.get("committed"):
-                    skip_cnt = len(vcs.get("skipped") or [])
-                    skip_txt = f", skipped {skip_cnt} cache/memory file(s)" if skip_cnt else ""
-                    if vcs.get("pushed"):
-                        extra_git = ""
-                        if vcs.get("rebased"):
-                            extra_git = " (auto-rebased onto latest remote)"
-                        elif vcs.get("backup_branch"):
-                            extra_git = f" (conflict-safe backup branch `{vcs['backup_branch']}`)"
-                        vcs_detail = (
-                            f"Saved and backed up to GitHub (`{vcs['branch']}`{extra_git}, "
-                            f"{len(vcs['files'])} file(s){skip_txt}, commit `{vcs['sha']}`). Undo anytime: `{vcs['rollback_cmd']}`"
-                        )
-                    elif vcs.get("push_error"):
-                        vcs_detail = (
-                            f"Saved locally ({len(vcs['files'])} file(s){skip_txt}, commit `{vcs['sha']}`), "
-                            f"but uploading to GitHub failed: {vcs['push_error'][:160]}"
-                        )
-                    else:
-                        vcs_detail = (
-                            f"Saved locally ({len(vcs['files'])} file(s){skip_txt}, commit `{vcs['sha']}`). "
-                            f"Undo anytime: `{vcs['rollback_cmd']}`"
-                        )
-                    vcs_note = f" [commit {vcs['sha']}]"
-
             self.store.add_milestone(
                 office_id,
                 f"Completed: {objective_text[:80]}{vcs_note}",
@@ -1239,115 +1179,199 @@ class OfficeOrchestrator:
         vcs_detail: str = "",
         extra_note: str = "",
     ) -> str:
-        """Synthesize crew handoffs into a clean, human-readable Markdown report from Pip."""
-        crew_reports: list[dict[str, str]] = []
-        for t in tasks:
-            prov = normalize_agent(str(t.get("assigned_agent") or "qwen").split("|")[0])
-            cname = CREW_BY_ID[prov].creature_name if prov in CREW_BY_ID else prov
-            crew_reports.append({
-                "agent": cname,
-                "title": str(t.get("title") or ""),
-                "status": str(t.get("status") or ""),
-                "mode": str(t.get("mode") or ""),
-                "output": str(t.get("result_summary") or ""),
-                "error": str(t.get("error_message") or ""),
-            })
+        """Summarize the user-facing work and its evidence without another model call."""
+        def clean_line(raw: str) -> str:
+            text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", str(raw or ""))
+            text = text.replace("**", "").replace("`", "").strip()
+            text = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", text)
+            text = re.sub(r"^(?:APPROVED|CHANGES_REQUIRED)\s*:?\s*", "", text, flags=re.I)
+            text = re.sub(r"^(?:[A-Za-z]:[\\/]|[./\\])*[\w.\\/-]+\.(?:py|js|jsx|ts|tsx|md|html|css|json)(?::\d+)?\s*[:—-]\s*", "", text, flags=re.I)
+            text = re.sub(r"\s+in\s+(?:[A-Za-z]:[\\/])?[\w.\\/-]+\.(?:py|js|jsx|ts|tsx|md|html|css|json)(?::\d+)?", "", text, flags=re.I)
+            text = re.sub(r"(?:[A-Za-z]:[\\/])?[\w.\\/-]+\.(?:py|js|jsx|ts|tsx|md|html|css|json)(?::\d+)?", "the implementation", text, flags=re.I)
+            return re.sub(r"\s+", " ", text).strip()
 
-        # Use local Qwen (0 cloud tokens) for natural human-friendly synthesis in live runs!
-        if isinstance(self.runner, HeadlessCLIRunner) and crew_reports:
-            qwen_cfg = settings.get("providers", {}).get("qwen", {})
-            qwen_model = str(qwen_cfg.get("model") or "") or None
-            synthesized = synthesize_pip_report(
-                objective=objective,
-                crew_reports=crew_reports,
-                succeeded=succeeded,
-                workspace_path=workspace_path,
-                vcs_note=vcs_detail,
-                extra_note=extra_note,
-                model=qwen_model,
-                api_key=resolve_qwen_api_key(),
-                timeout_s=24,
-            )
-            if synthesized:
-                return synthesized
+        def brief(raw: str, limit: int = 270) -> str:
+            text = str(raw or "")
+            for line in text.splitlines():
+                line = clean_line(line)
+                if not line or line.startswith(("#", "```")):
+                    continue
+                first = re.split(r"(?<=[.!?])\s+", line, maxsplit=1)[0]
+                if len(first) > limit:
+                    first = first[:limit].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
+                return first
+            return ""
 
-        # Fast deterministic Markdown fallback (offline Qwen or unit tests) — NEVER slice mid-word!
-        def _clean_block(text: str, max_len: int = 1200) -> str:
-            t = text.strip()
-            if len(t) <= max_len:
-                return t
-            cut = t[:max_len]
-            # Prefer ending at a newline or sentence boundary, never chopping a word in half
-            for sep in ("\n\n", "\n", ". "):
-                idx = cut.rfind(sep)
-                if idx > max_len * 0.55:
-                    return cut[: idx + (1 if sep == ". " else 0)].rstrip() + "\n… *(expand the Corkboard card for full details)*"
-            sp = cut.rfind(" ")
-            return (cut[:sp] if sp > max_len * 0.5 else cut).rstrip() + "… *(expand the Corkboard card for full details)*"
+        def find_stage(prefix: str) -> dict[str, Any] | None:
+            return next((t for t in reversed(tasks) if str(t.get("title") or "").lower().startswith(prefix)), None)
 
+        def change_points(raw: str) -> list[str]:
+            lines = str(raw or "").splitlines()
+            wanted = re.compile(r"^(?:what changed|changes(?: made)?|user(?:-facing)? summary|summary|implemented)\s*:?$", re.I)
+            headings = [i for i, line in enumerate(lines) if line.strip().startswith("#") and wanted.match(line.strip().lstrip("# "))]
+            if headings:
+                start = headings[0] + 1
+                end = next((i for i in range(start, len(lines)) if lines[i].strip().startswith("#")), len(lines))
+                candidates = lines[start:end]
+                heading = lines[headings[0]].strip().lstrip("# ").strip().lower()
+                file_list = any(re.search(r"\.(?:py|jsx?|tsx?|md|html|css|json)(?:[:)`\]]|\s|$)", line, re.I) for line in candidates)
+                if heading in ("changes", "changes made") and file_list:
+                    candidates = [line for line in lines[:headings[0]] if line.strip() and not line.strip().startswith("#")][:2]
+            else:
+                # Legacy reports often begin with one plain-language overview before file-by-file details.
+                candidates = []
+                for line in lines:
+                    if line.strip().startswith(("#", "```")):
+                        break
+                    if line.strip():
+                        candidates.append(line)
+                        if len(candidates) >= 3:
+                            break
+            points: list[str] = []
+            for line in candidates:
+                item = clean_line(line)
+                if not item or item.endswith(":") or re.fullmatch(r"[\w./\\-]+\.[A-Za-z0-9]+", item):
+                    continue
+                if re.match(r"^(?:tests?|verification|remaining|files? (?:changed|modified)|no changes)\b", item, re.I):
+                    continue
+                if len(item) > 240:
+                    item = item[:240].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
+                if item.casefold() not in {p.casefold() for p in points}:
+                    points.append(item)
+                if len(points) == 3:
+                    break
+            return points
+
+        def remaining_points(raw: str) -> list[str]:
+            lines = str(raw or "").splitlines()
+            start = next((i + 1 for i, line in enumerate(lines)
+                          if re.match(r"^#+\s*(?:remaining(?: gaps| issues| work)?|limitations|not yet verified)\s*:?\s*$", line.strip(), re.I)), None)
+            if start is None:
+                return []
+            end = next((i for i in range(start, len(lines)) if lines[i].strip().startswith("#")), len(lines))
+            points = []
+            for line in lines[start:end]:
+                item = clean_line(line)
+                if not item or re.match(r"^(?:none|nothing|n/?a|no (?:known |remaining )?(?:issues|gaps|limitations))\b", item, re.I):
+                    continue
+                if len(item) > 230:
+                    item = item[:230].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
+                points.append(item)
+                if len(points) == 2:
+                    break
+            return points
+
+        def issue_detail(raw: str, limit: int = 230) -> str:
+            pattern = re.compile(r"\b(?:not|cannot|can't|incomplete|missing|empty|unavailable|unverified|failed|fails|without|requires?|doesn't|no)\b", re.I)
+            for line in str(raw or "").splitlines():
+                if re.match(r"^\s*(?:next steps?|#{1,6}\s*)\s*:", line, re.I):
+                    continue
+                sentences = re.split(r"(?<=[.!?])\s+", clean_line(line))
+                for index, sentence in enumerate(sentences):
+                    if sentence and pattern.search(sentence):
+                        if index and re.match(r"^(?:these|this|those|they|without (?:them|it|this|those))\b", sentence, re.I):
+                            previous = sentences[index - 1]
+                            if len(previous) + len(sentence) + 1 <= limit:
+                                sentence = previous + " " + sentence
+                        return sentence if len(sentence) <= limit else sentence[:limit].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
+            return brief(raw, limit)
+
+        advisor = find_stage("[advisor]")
+        tester = find_stage("[test]")
+        editor = find_stage("[edit]") or next((t for t in reversed(tasks) if t.get("mode") == "edit"), None)
+        if succeeded and len(tasks) == 1 and tasks[0].get("mode") == "read-only":
+            answer = str(tasks[0].get("result_summary") or "").strip()
+            if len(answer) > 6000:
+                answer = answer[:6000].rsplit("\n", 1)[0].rstrip() + "\n\n[Response shortened. The full answer is in the task card.]"
+            return answer or "No answer was recorded."
         if succeeded:
-            primary = next(
-                (r["output"].strip() for r in reversed(crew_reports) if r["output"].strip()),
-                "All tasks finished cleanly.",
-            )
-            change_reports = [
-                r for r in crew_reports
-                if (r["mode"] and r["mode"] != "read-only")
-                or any(r["title"].lower().startswith(p) for p in ("[edit]", "[fix]", "[implement]", "[build]"))
-            ]
-            parts: list[str] = [f"### The Answer\n{_clean_block(primary)}"]
+            chosen = advisor or find_stage("[review]") or (tasks[-1] if tasks else {})
+            summary = brief(str(chosen.get("result_summary") or ""))
+            lines = ["**Outcome:** " + (summary or "The run finished; check the task cards for evidence.")]
+        else:
+            failed = advisor if advisor and advisor.get("status") == "failed" else next(
+                (t for t in reversed(tasks) if t.get("status") in ("failed", "circuit_broken")
+                 and not str(t.get("title") or "").startswith("[scout]")), {})
+            raw = str(failed.get("error_message") or failed.get("result_summary") or "")
+            review = find_stage("[review]")
+            if raw.lower().startswith("review did not pass") and review:
+                raw = str(review.get("error_message") or review.get("result_summary") or raw)
+            raw = re.sub(r"^Independent re-review did not approve:\s*", "", raw, flags=re.I)
+            # Prefer the concrete failure over an introductory status sentence.
+            if not advisor and "failed:" in raw.lower():
+                raw = raw[raw.lower().rfind("failed:") + len("failed:"):].strip()
+            detail = issue_detail(raw)
+            lines = ["**Outcome:** Incomplete." + (" " + detail if detail else " The run did not finish.")]
 
-            if change_reports or vcs_detail:
-                chg_lines: list[str] = []
-                for r in change_reports:
-                    st = r["status"].strip().lower()
-                    out = r["output"].strip()
-                    err = r["error"].strip()
-                    if st in ("completed", "done", "succeeded") and out:
-                        chg_lines.append(f"- **{r['agent']}** ({r['title']}): {_clean_block(out, 300)}")
-                    elif st in ("completed", "done", "succeeded"):
-                        chg_lines.append(f"- **{r['agent']}** ({r['title']}): finished without a detailed summary.")
-                    else:
-                        detail = _clean_block(err or out, 200) if (err or out) else "no outcome reported"
-                        chg_lines.append(f"- **{r['agent']}** ({r['title']}): attempted ({r['status'] or 'unknown'}) — {detail}")
-                if vcs_detail:
-                    chg_lines.append(f"- 📦 {vcs_detail}")
-                if chg_lines:
-                    parts.append("### What Changed\n" + "\n".join(chg_lines))
+        if editor:
+            points = change_points(str(editor.get("result_summary") or ""))
+            if points:
+                label = "**What changed:**" if succeeded else "**Work reported:**"
+                lines.append(label + "\n" + "\n".join("- " + point for point in points))
+            elif editor.get("status") == "completed":
+                lines.append("**What changed:** The implementation worker did not provide a clear summary of the changes.")
 
-            completed_count = sum(
-                1 for r in crew_reports if r["status"].strip().lower() in ("completed", "done", "succeeded")
-            )
-            status_lines = [
-                f"- {completed_count} of {len(crew_reports)} step(s) confirmed completed."
-            ]
-            if extra_note:
-                status_lines.append(f"- ⚠️ {extra_note}")
-            parts.append("### How Things Are Working\n" + "\n".join(status_lines))
+        if succeeded and editor:
+            remaining = remaining_points(str(editor.get("result_summary") or ""))
+            if remaining:
+                lines.append("**Still to verify:**\n" + "\n".join("- " + point for point in remaining))
+        elif not succeeded:
+            blockers = []
+            active_section = None
+            for line in raw.splitlines():
+                heading = re.match(r"^\s*#{1,6}\s*(.+?)\s*:?\s*$", line)
+                if heading:
+                    title = heading.group(1).strip().rstrip(":").lower()
+                    active_section = bool(re.search(r"\b(?:unverified|unresolved|remaining|blockers?|issues?|limitations?)\b", title))
+                    continue
+                if not re.match(r"^\s*[-*•]\s+", line):
+                    continue
+                if active_section is False:
+                    continue
+                item = issue_detail(line, 230)
+                if item and item.casefold() not in " ".join(lines).casefold() and item not in blockers:
+                    blockers.append(item)
+                if len(blockers) == 2:
+                    break
+            if blockers:
+                lines.append("**Still unresolved:**\n" + "\n".join("- " + item for item in blockers))
 
-            if len(crew_reports) > 1:
-                note_blocks = [
-                    f"#### {r['agent']} — {r['title']}\n{_clean_block(r['output'])}"
-                    for r in crew_reports
-                    if r["output"].strip()
-                ]
-                if note_blocks:
-                    parts.append("### Team Notes\n\n" + "\n\n".join(note_blocks))
-            return "\n\n".join(parts)
+        if tester:
+            output = str(tester.get("result_summary") or "")
+            low = output.lower()
+            if tester.get("status") == "completed":
+                count = re.search(r"\bRan\s+(\d+)\s+tests?\b", output, re.I)
+                if count and re.search(r"(?m)^OK(?:\s|$)", output):
+                    coverage = "; coverage of the request was not established" if "coverage of this request not established" in low else ""
+                    lines.append(f"**Checks:** {count.group(1)} automated tests passed{coverage}.")
+                elif "static" in low or "py_compile" in low:
+                    lines.append("**Checks:** Static checks passed; behavior was not verified.")
+                elif "no test" in low or "skipped" in low:
+                    lines.append("**Checks:** No automated tests were run.")
+                else:
+                    lines.append("**Checks:** Automated checks passed; see the test card for scope.")
+            elif tester.get("status") in ("failed", "circuit_broken"):
+                lines.append("**Checks:** Automated checks failed.")
+            else:
+                lines.append("**Checks:** Automated checks did not complete.")
 
-        err_lines = [
-            f"- **{r['agent']}** ({r['title']}): {_clean_block(r['error'], 450)}"
-            for r in crew_reports
-            if r["error"].strip()
-        ]
-        parts = [
-            "### The Answer\nWe ran into a snag before finishing your request.",
-            "### How Things Are Working\n" + (
-                "\n".join(err_lines) if err_lines else "- A step did not complete cleanly."
-            ),
-            "### Next Steps\n- Check the Corkboard card or Monitor logs for what happened, then retry or adjust the request.",
-        ]
-        return "\n\n".join(parts)
+        if not succeeded:
+            match = re.search(r"(?im)^\s*(?:[-*]\s*)?(?:\*\*)?next steps?(?:\*\*)?\s*:\s*(.+)$", raw)
+            next_raw = match.group(1) if match else ""
+            if not next_raw:
+                heading = re.search(r"(?im)^\s*#{1,6}\s*next steps?\s*:?\s*$", raw)
+                if heading:
+                    following = raw[heading.end():].splitlines()
+                    next_raw = next((line for line in following if line.strip()), "")
+                    if next_raw.lstrip().startswith("#"):
+                        next_raw = ""
+            if next_raw:
+                next_step = brief(next_raw.split(";", 1)[0], 230)
+                if next_step:
+                    lines.append("**Next:** " + next_step)
+        if extra_note:
+            lines.append("**Action:** " + brief(extra_note, 180))
+        return "\n\n".join(lines)
 
     @staticmethod
     def _short_crew_handoff(title: str, output: str) -> str:
@@ -1438,6 +1462,8 @@ class OfficeOrchestrator:
             return "test"
         if low.startswith("[review]"):
             return "review"
+        if low.startswith("[advisor]"):
+            return "advisor"
         return "edit" if mode != "read-only" else "analysis"
 
     def _dispatch_once(
@@ -1458,6 +1484,7 @@ class OfficeOrchestrator:
         allow_high_cost: bool,
         timeout_s: int,
         original_task_prompt: str,
+        context_only: bool = False,
     ) -> RunResult:
         """Execute one agent dispatch with live progress bubbles, SSD logs, and Qwen overflow continuations."""
         max_continuations = 2 if provider == "qwen" else 0
@@ -1467,12 +1494,15 @@ class OfficeOrchestrator:
         live_n_ctx = (get_live_qwen_ctx() if isinstance(self.runner, HeadlessCLIRunner) else 32768) if provider == "qwen" else None
 
         for cont_idx in range(max_continuations + 1):
+            cancel_ev = threading.Event()
+            with self._cancel_lock:
+                if run_id in self._cancelled_runs:
+                    return RunResult(ok=False, agent=provider, model=model_name, effort=eff_name,
+                                     exit_code=130, duration_s=0, output="", stderr_tail="Stopped by Boss.")
+                self._cancel_events.setdefault(office_id, []).append(cancel_ev)
             dispatch_id = self.store.record_dispatch_start(
                 task_id=task_id, run_id=run_id, office_id=office_id, agent_id=provider, model=model_name, effort=eff_name
             )
-            cancel_ev = threading.Event()
-            with self._cancel_lock:
-                self._cancel_events.setdefault(office_id, []).append(cancel_ev)
 
             def on_progress(ev: dict[str, Any]) -> None:
                 kind = ev.get("kind", "")
@@ -1560,8 +1590,14 @@ class OfficeOrchestrator:
                         "dispatch_id": dispatch_id,
                         "cancel_event": cancel_ev,
                         "extra_folders": extra_dirs,
+                        "budget_id": run_id,
+                        "context_only": context_only and provider == "codex",
                     })
-                result = self.runner.execute(**exec_kwargs)
+                if cancel_ev.is_set():
+                    result = RunResult(ok=False, agent=provider, model=model_name, effort=eff_name,
+                                       exit_code=130, duration_s=0, output="", stderr_tail="Stopped by Boss.")
+                else:
+                    result = self.runner.execute(**exec_kwargs)
             finally:
                 with self._cancel_lock:
                     arr = self._cancel_events.get(office_id, [])
@@ -1638,13 +1674,19 @@ class OfficeOrchestrator:
         """Tier-0 zero-LLM-token deterministic test runner with automatic fail -> escalate -> fix -> retest loop."""
         task_id = task["task_id"]
         run_id = task["run_id"]
-        self.store.update_task(task_id, status="dispatched", increment_attempts=True)
+        with self._cancel_lock:
+            if run_id in self._cancelled_runs:
+                return False
+            self.store.update_task(task_id, status="dispatched", increment_attempts=True)
         self.store.set_agent_presence(
             office_id, "orchestrator", state="coding", station="whiteboard",
             bubble="🧪 Running automated tests (0 LLM tokens)...", active_task_id=task_id,
         )
 
-        test_res = run_deterministic_test_stage(workspace, timeout_s=min(120, timeout_s))
+        test_res = _run_relevant_checks(workspace, timeout_s, run_context)
+        with self._cancel_lock:
+            if run_id in self._cancelled_runs:
+                return False
         if test_res["ok"]:
             summary = f"PASSED ({test_res['command']}, {test_res['duration_s']}s, 0 LLM tokens)\n{test_res['output'][-800:]}"
             self.store.update_task(task_id, status="completed", result_summary=summary)
@@ -1654,28 +1696,29 @@ class OfficeOrchestrator:
             )
             return True
 
-        # Tests FAILED — compress verbose error trace with free local Qwen (0 cloud tokens!) before escalating!
+        # Keep concrete failure blocks from the deterministic test runner. Do not replace evidence with a model summary.
         pstate = run_context.setdefault("pipeline_state", {})
-        compressed_err = test_res["output"][-2200:]
-        if isinstance(self.runner, HeadlessCLIRunner) and settings["providers"]["qwen"]["enabled"] and len(test_res["output"]) > 700:
-            compressed_err = compress_log_with_qwen(
-                raw_log=test_res["output"],
-                objective=run_context.get("objective", ""),
-                label=test_res["command"],
-                api_key=resolve_qwen_api_key(),
-            )
+        compressed_err = test_res["output"][:9000]
+        local_hint = ""
+        if isinstance(self.runner, HeadlessCLIRunner) and settings["providers"]["qwen"]["enabled"] and len(compressed_err) > 300:
+            triage = try_optional_local_triage(
+                "Identify failing tests and relevant files; do not propose unverified conclusions.",
+                compressed_err, timeout_s=8)
+            if triage.get("ok"):
+                local_hint = str(triage.get("output") or "")
+                self.store.post_message(office_id=office_id, run_id=run_id, sender="Pip", recipient="all", msg_type="chat",
+                    body="Local Qwen triaged the failed tests. The fixer will receive its hint and the actual failures.")
         pstate["test_status"] = f"FAILED ({test_res['command']}): {compressed_err[:600]}"
         last_editor = run_context.get("last_editor_provider")
         ladder = build_stage_escalation_ladder("edit", settings, mode="edit", allow_high_cost=allow_high_cost)
         # Prefer cheapest paid agents (Nova/Bolt) above whoever wrote the failing edit; keep Claude in reserve!
-        paid_first = (
-            [c for c in ladder if c["provider"] == "gemini"]
-            + [c for c in ladder if c["provider"] == "codex"]
-            + [c for c in ladder if c["provider"] == "claude"]
-            + [c for c in ladder if c["provider"] == "qwen"]
-        )
+        eligible = [c for c in ladder if c["effort"] in ("local", "low")]
+        paid_first = [c for c in eligible if c["provider"] != "qwen"] + [c for c in eligible if c["provider"] == "qwen"]
         fix_candidates = [c for c in paid_first if c["provider"] != last_editor] or paid_first
         for cand in fix_candidates[:2]:
+            with self._cancel_lock:
+                if run_id in self._cancelled_runs:
+                    return False
             p = cand["provider"]
             cname = CREW_BY_ID[p].creature_name
             self.store.post_message(
@@ -1690,25 +1733,26 @@ class OfficeOrchestrator:
             fix_prompt = (
                 f"STAGE 4 [test-fix] — Automated tests FAILED after the previous edit.\n"
                 f"Boss objective: {run_context.get('objective', '')}\n\n"
-                f"=== COMPRESSED TEST FAILURE ({test_res['command']}) ===\n{compressed_err}\n\n"
-                f"=== CURRENT GIT DIFF ===\n{diff_info['diff'] or '(no diff)'}\n\n"
+                f"=== TEST FAILURES ({test_res['command']}) ===\n{compressed_err}\n\n"
+                + (f"=== OPTIONAL LOCAL HINT (unverified; test output is authoritative) ===\n{local_hint}\n\n" if local_hint else "")
+                + f"=== CURRENT GIT DIFF ===\n{diff_info['diff'] or '(no diff)'}\n\n"
                 "Fix the root cause cleanly with exact targeted edits so the test suite passes. Reply concisely with what you fixed."
             )
             fix_res = self._dispatch_once(
                 office_id=office_id, run_id=run_id, task_id=task_id, workspace=workspace,
                 provider=p, model_name=cand["model"], eff_name=cand["effort"], mode="edit",
                 prompt=fix_prompt, presence_id=p, creature=cname, work_state="coding",
-                allow_high_cost=allow_high_cost, timeout_s=timeout_s, original_task_prompt=fix_prompt,
+                allow_high_cost=allow_high_cost, timeout_s=min(timeout_s, 150), original_task_prompt=fix_prompt,
             )
             self.store.set_agent_presence(office_id, p, state="sleeping", station="nap_zone", bubble="Zzz...")
             if fix_res.ok or fix_res.timed_out:
                 if fix_res.ok:
                     run_context["last_editor_provider"] = p
                 # Even on timeout, the fixer may have already saved a working fix on disk — re-check CI (0 tokens) before escalating!
-                test_res = run_deterministic_test_stage(workspace, timeout_s=min(120, timeout_s))
+                test_res = _run_relevant_checks(workspace, timeout_s, run_context)
                 if test_res["ok"]:
                     run_context["last_editor_provider"] = p
-                    summary = f"PASSED after escalated fix by {cname} ({cand['model']}/{cand['effort']}, {test_res['duration_s']}s)\n{test_res['output'][-800:]}"
+                    summary = f"PASSED after escalated fix by {cname} ({test_res['command']}, {test_res['duration_s']}s)\n{test_res['output'][-800:]}"
                     self.store.update_task(task_id, status="completed", result_summary=summary)
                     self.store.post_message(
                         office_id=office_id, run_id=run_id, sender="Pip", recipient="all", msg_type="worker_done",
@@ -1716,7 +1760,7 @@ class OfficeOrchestrator:
                     )
                     return True
                 # Refresh error snippet so the next fixer never chases a stale failure
-                compressed_err = test_res["output"][-2200:]
+                compressed_err = test_res["output"][:9000]
 
         err = f"Automated tests failed ({test_res['command']}):\n{test_res['output'][-1200:]}"
         self.store.update_task(task_id, status="failed", error_message=err)
@@ -1749,8 +1793,75 @@ class OfficeOrchestrator:
             eff_name = effort_override
         stage = self._detect_stage(task["title"], task["mode"])
 
+        if stage == "search" and provider == "orchestrator":
+            with self._cancel_lock:
+                if run_id in self._cancelled_runs:
+                    return False
+                self.store.update_task(task_id, status="dispatched", increment_attempts=True)
+            try:
+                before_search = snapshot_worktree(workspace)
+                dossier = build_tier0_search_dossier(self.store, office_id, workspace,
+                    ctx_bag.get("objective") or task["prompt"], max_chars=7000)
+                after_search = snapshot_worktree(workspace)
+                if before_search is not None and before_search == after_search:
+                    ctx_bag["search_evidence"] = {"task_id": task_id, "fingerprint": after_search, "dossier": dossier}
+                self.store.update_task(task_id, status="completed", result_summary=dossier["dossier"])
+                return True
+            except Exception as exc:
+                self.store.update_task(task_id, status="failed", error_message=f"Workspace search failed: {exc}")
+                return False
+
+        if str(task["title"]).startswith("[scout] qwen ") and isinstance(self.runner, HeadlessCLIRunner):
+            with self._cancel_lock:
+                if run_id in self._cancelled_runs:
+                    return False
+                self.store.update_task(task_id, status="dispatched", increment_attempts=True)
+            packet = build_context_packet(self.store, office_id, ctx_bag.get("objective") or task["prompt"], max_chars=2400)
+            dispatch_id = self.store.record_dispatch_start(task_id=task_id, run_id=run_id, office_id=office_id,
+                agent_id="qwen", model=model_name, effort="local")
+            self.store.set_agent_presence(office_id, "qwen", state="reading_kg", bubble="Brief local triage", active_task_id=task_id)
+            triage = try_optional_local_triage(ctx_bag.get("objective", ""), packet["packet"], timeout_s=10)
+            with self._cancel_lock:
+                if run_id in self._cancelled_runs:
+                    self.store.record_dispatch_end(dispatch_id=dispatch_id, status="failed", duration_s=triage.get("duration_s", 0),
+                        output_text="", error_text="Stopped by Boss.")
+                    return False
+                ok = bool(triage.get("ok"))
+                self.store.record_dispatch_end(dispatch_id=dispatch_id, status="succeeded" if ok else "failed", duration_s=triage.get("duration_s", 0),
+                    output_text=triage.get("output", ""), error_text=triage.get("error", ""))
+                self.store.update_task(task_id, status="completed" if ok else "failed",
+                    result_summary=triage.get("output", ""), error_message=triage.get("error", ""))
+            self.store.set_agent_presence(office_id, "qwen", state="sleeping", station="nap_zone", bubble="Local triage finished" if ok else "Local triage skipped")
+            return ok
+
+        if stage == "advisor":
+            failed_review = next((by_id[d] for d in task["deps"] if d in by_id
+                                  and str(by_id[d]["title"]).startswith("[review]")
+                                  and by_id[d]["status"] in ("failed", "circuit_broken")), None)
+            if failed_review:
+                failures = [by_id[d] for d in task["deps"] if d in by_id and by_id[d]["status"] in ("failed", "circuit_broken") and not str(by_id[d]["title"]).startswith("[scout]")]
+                evidence = "\n".join(str(d["title"]) + ": " + str(d.get("error_message") or d.get("result_summary") or "Failed.")[:1500] for d in failures)
+                self.store.update_task(task_id, status="failed", error_message="Review did not pass; advisor decision reuses the recorded findings.\n" + evidence[:4000])
+                return False
+            # Reuse the provider and model that actually produced the plan, including escalations.
+            plan = next((by_id[d] for d in task["deps"] if d in by_id and str(by_id[d]["title"]).startswith("[plan]")), None)
+            if plan:
+                provider, model_name, eff_name = self._unpack_assignment(plan["assigned_agent"], settings)
+                presence_id = provider
+            evidence = ctx_bag.get("review_evidence") or {}
+            required = [by_id.get(d) for d in task["deps"]]
+            complete = all(d and (d["status"] == "completed" or str(d["title"]).startswith("[scout]")) for d in required)
+            current = snapshot_worktree(workspace) if evidence and complete and not settings.get("extra_folders") else None
+            if (current is not None and current == evidence.get("fingerprint")
+                    and evidence.get("provider") == provider and evidence.get("model") == model_name
+                    and evidence.get("effort") == eff_name):
+                self.store.update_task(task_id, status="completed", result_summary=evidence["output"])
+                self.store.post_message(office_id=office_id, run_id=run_id, sender="Pip", recipient="Boss", msg_type="chat",
+                    subject="Advisor decision reused", body="The advisor already reviewed these unchanged files and checks; reusing that verdict.")
+                return True
+
         # Tier-0 zero-LLM-token deterministic Test stage!
-        if provider == "orchestrator" or stage == "test":
+        if stage == "test":
             return self._run_test_stage(
                 office_id=office_id, workspace=workspace, task=task, settings=settings,
                 allow_high_cost=allow_high_cost, timeout_s=timeout_s, run_context=ctx_bag,
@@ -1792,21 +1903,33 @@ class OfficeOrchestrator:
                 return False
 
         try:
-            self.store.update_task(task_id, status="dispatched", increment_attempts=True)
+            with self._cancel_lock:
+                if run_id in self._cancelled_runs:
+                    return False
+                self.store.update_task(task_id, status="dispatched", increment_attempts=True)
 
             self.store.set_agent_presence(
                 office_id, presence_id, state="reading_kg", station="cabinet", bubble=f"Looking up '{task['title'][:24]}' in KG...", active_task_id=task_id
             )
             kg_budget = int(settings["tuning"]["kg_packet_chars"])
             # Use Tier-0 SSD Search Dossier (0 tokens!) for search/plan AND direct Turbo edits!
+            reused_search = False
             if stage in ("search", "plan") or (stage == "edit" and not task["deps"]):
-                dossier_info = build_tier0_search_dossier(
-                    self.store, office_id, workspace, ctx_bag.get("objective") or task["prompt"], max_chars=max(kg_budget, 2800)
-                )
+                search_evidence = ctx_bag.get("search_evidence") or {}
+                current = snapshot_worktree(workspace) if stage == "plan" and search_evidence else None
+                if current is not None and current == search_evidence.get("fingerprint") and search_evidence.get("task_id") in task["deps"]:
+                    dossier_info = search_evidence["dossier"]
+                    reused_search = True
+                else:
+                    dossier_info = build_tier0_search_dossier(
+                        self.store, office_id, workspace, ctx_bag.get("objective") or task["prompt"], max_chars=max(kg_budget, 2800)
+                    )
                 kg_text = dossier_info["dossier"]
+                if stage == "plan" and any(str(by_id[d]["title"]).startswith("[search]") for d in task["deps"] if d in by_id):
+                    kg_text = "[search] Workspace evidence (" + ("reused" if reused_search else "refreshed") + "):\n" + kg_text
                 kg_matched_files = dossier_info["matched_files"]
                 kg_est_tok = dossier_info["est_tokens"]
-            elif stage == "review":
+            elif stage in ("review", "advisor"):
                 diff_info = get_git_diff_summary(workspace, max_chars=5000)
                 files_hdr = ", ".join(diff_info["changed_files"]) or "(no tracked diff)"
                 kg_text = f"=== GIT DIFF TO REVIEW (changed files: {files_hdr}) ===\n{diff_info['diff'] or '(no diff detected)'}"
@@ -1821,15 +1944,22 @@ class OfficeOrchestrator:
             upstream_notes = ""
             has_blueprint = False
             if task["deps"]:
-                dep_objs = [by_id[d] for d in task["deps"] if d in by_id and by_id[d].get("result_summary")]
+                dep_objs = [by_id[d] for d in task["deps"] if d in by_id and (by_id[d].get("result_summary") or by_id[d].get("error_message"))]
                 # For [edit], if [plan] Blueprint succeeded, prioritize [plan] + [plan] Checks and skip duplicating
                 # raw [search] excerpts so Mochi's context stays super lean and fast!
                 has_plan = any(str(d["title"]).startswith("[plan]") and "Checks:" not in str(d["title"]) for d in dep_objs)
                 parts = []
                 for dep in dep_objs:
+                    if stage == "plan" and str(dep["title"]).startswith("[search]"):
+                        continue
                     if stage == "edit" and has_plan and str(dep["title"]).startswith("[search]"):
                         continue
-                    parts.append(f"[Teammate handoff — {dep['title']}]:\n{dep['result_summary'][:5500]}")
+                    detail = str(dep.get("result_summary") or dep.get("error_message") or "No evidence recorded.")
+                    limit = 12000 if str(dep.get("title", "")).startswith(("[plan]", "[search]")) else 7000
+                    excerpt = detail[:limit]
+                    if len(detail) > limit:
+                        excerpt += "\n[Handoff truncated; inspect relevant sources and report uncertainty.]"
+                    parts.append(f"[Teammate handoff — {dep['title']} ({dep['status']})]:\n{excerpt}")
                 if parts:
                     has_blueprint = True
                     upstream_notes = "\n\n=== TEAMMATE HANDOFF ===\n" + "\n\n".join(parts)
@@ -1840,6 +1970,8 @@ class OfficeOrchestrator:
                     if "Checks:" in str(t_other.get("title") or "") and t_other.get("result_summary"):
                         upstream_notes += f"\n\n=== ACCEPTANCE CHECKLIST ===\n{t_other['result_summary'][:2200]}"
                         break
+            if stage == "review" and ctx_bag.get("last_editor_provider") == provider:
+                upstream_notes += "\n\nREVIEW INDEPENDENCE: The only available reviewer is the same provider as the editor. State this limitation."
             snippet_block = ""
             if provider == "qwen" and not has_blueprint and stage != "review" and kg_matched_files:
                 chunks: list[str] = []
@@ -1864,10 +1996,13 @@ class OfficeOrchestrator:
                     snippet_block = "\n\n=== PRELOADED FILE SLICES ===\n" + "\n".join(chunks)
 
             coder_guidance = (
-                "Apply the exact TARGET -> REPLACEMENT edits from TEAMMATE HANDOFF directly using `edit`/`write_file` "
-                "(do NOT scan directories or re-read unrelated files). Then reply concisely with the exact files changed."
+                "Use the handoff as a starting point, not as a substitute for inspecting current code. "
+                "Implement the original request, verify relevant behavior, and report remaining gaps."
                 if (has_blueprint and task["mode"] != "read-only")
-                else "Respond concisely with verified facts and exact file paths."
+                else "Answer the user's current request directly in plain language. For troubleshooting, use the recent conversation and evidence, "
+                     "identify what is known and what remains uncertain, and suggest the next useful step. "
+                     "Ask a focused question when essential information is missing. Do not invent actions or verification. "
+                     "Include file paths only when useful."
             )
 
             def _assemble_prompt_for(target_prov: str, extra_failure_note: str = "") -> str:
@@ -1920,9 +2055,17 @@ class OfficeOrchestrator:
                     exclude_provider=ctx_bag.get("last_editor_provider") if stage == "review" else None,
                     allow_high_cost=allow_high_cost,
                 )
+                if effort_override is None:
+                    ladder = [c for c in ladder if c["effort"] in ("local", "low")]
                 if provider != "qwen":
-                    ladder = [c for c in ladder if c["provider"] != "qwen"] + [c for c in ladder if c["provider"] == "qwen"]
+                    ladder = ([c for c in ladder if c["provider"] in ("gemini", "codex") and c["provider"] != provider]
+                              + [c for c in ladder if c["provider"] == provider]
+                              + [c for c in ladder if c["provider"] == "qwen"]
+                              + [c for c in ladder if c["provider"] == "claude"])
                 for cand in ladder:
+                    if (stage == "review" and cand["provider"] == ctx_bag.get("last_editor_provider")
+                            and any(p != cand["provider"] and cfg.get("enabled") for p, cfg in settings["providers"].items())):
+                        continue
                     if not any(
                         a["provider"] == cand["provider"] and a["model"] == cand["model"] and a["effort"] == cand["effort"]
                         for a in attempts_plan
@@ -1938,8 +2081,12 @@ class OfficeOrchestrator:
             result: RunResult | None = None
             tried_providers: set[str] = set()
             esc_idx = 0
+            review_before = snapshot_worktree(workspace) if stage == "review" else None
 
             while esc_idx < len(attempts_plan) and esc_idx < 5:
+                with self._cancel_lock:
+                    if run_id in self._cancelled_runs:
+                        return False
                 spec = attempts_plan[esc_idx]
                 cur_prov = spec["provider"]
                 cur_mod = spec["model"]
@@ -1963,59 +2110,77 @@ class OfficeOrchestrator:
                 active_creature = cur_cname
                 active_provider = cur_prov
                 tried_providers.add(cur_prov)
+                with self._cancel_lock:
+                    if run_id in self._cancelled_runs:
+                        return False
+                    self.store.update_task(task_id, assigned_agent=f"{cur_prov}|{cur_mod}|{cur_eff}")
 
                 self.store.set_agent_presence(
                     office_id, active_presence, state=work_state,
                     bubble=f"Working ({cur_mod} · ~{kg_est_tok} tok)", active_task_id=task_id,
                 )
                 prompt_text = _assemble_prompt_for(cur_prov, extra_failure_note=last_err if esc_idx > 0 else "")
-                if stage == "edit" and esc_idx == 0 and isinstance(self.runner, HeadlessCLIRunner):
-                    chk = create_pre_edit_checkpoint(workspace, ctx_bag.get("objective") or task["prompt"])
-                    if chk.get("checkpoint_created"):
-                        self.store.post_message(
-                            office_id=office_id, run_id=run_id, sender="Pip", recipient="Boss", msg_type="chat",
-                            body=f"🛡️ Saved pre-edit git checkpoint `{chk['sha']}` before editing (rollback: `{chk['rollback_cmd']}`).",
-                        )
-                raw_allow_high = ctx_bag.get("allow_high_override")
-                auto_high_ok = (
-                    raw_allow_high is not False
-                    and bool(settings["tuning"].get("adaptive_effort", True))
-                    and cur_prov in ("gemini", "codex")
-                    and cur_eff == "high"
-                    and stage in ("edit", "plan")
-                    and classify_task_complexity(ctx_bag.get("objective") or task["prompt"]) == "complex"
-                )
-                eff_allow_high = allow_high_cost or auto_high_ok
-                before_diff = get_git_diff_summary(workspace, max_chars=200) if (stage == "edit" and isinstance(self.runner, HeadlessCLIRunner)) else None
+                # Compare actual workspace state, including existing dirty files, around each edit.
+                before_diff = snapshot_worktree(workspace) if (stage == "edit" and isinstance(self.runner, HeadlessCLIRunner)) else None
+                eff_allow_high = allow_high_cost or (cur_eff == "high" and settings["tuning"].get("adaptive_effort", True) and ctx_bag.get("allow_high_override") is None)
                 result = self._dispatch_once(
                     office_id=office_id, run_id=run_id, task_id=task_id, workspace=workspace,
                     provider=cur_prov, model_name=cur_mod, eff_name=cur_eff, mode=task["mode"],
                     prompt=prompt_text, presence_id=active_presence, creature=active_creature,
-                    work_state=work_state, allow_high_cost=eff_allow_high, timeout_s=timeout_s,
+                    work_state=work_state, allow_high_cost=eff_allow_high,
+                    timeout_s=(min(timeout_s, 55) if str(task["title"]).startswith("[scout]") else
+                               min(timeout_s, 120) if cur_prov == "qwen" and stage == "edit" and len(attempts_plan) > 1 else timeout_s),
                     original_task_prompt=task["prompt"],
+                    context_only=False,
                 )
+                with self._cancel_lock:
+                    if run_id in self._cancelled_runs:
+                        return False
                 # Guard: if [edit] claims success on a real repo without modifying ANY file (and didn't prove "already implemented"),
                 # treat it as an incomplete edit so the Escalation Ladder retries on the next tier!
                 if (
                     result.ok
                     and stage == "edit"
                     and before_diff is not None
-                    and esc_idx + 1 < len(attempts_plan)
                 ):
-                    after_diff = get_git_diff_summary(workspace, max_chars=200)
+                    after_diff = snapshot_worktree(workspace)
                     low_out = (result.output or "").lower()
-                    no_changes_claimed = ("no changes needed" in low_out) or ("already implemented" in low_out) or ("already displays" in low_out)
-                    if not after_diff["changed_files"] and not no_changes_claimed:
-                        last_err = "Previous editor finished without modifying any files on disk."
+                    no_changes_claimed = any(
+                        phrase in low_out
+                        for phrase in (
+                            "no changes needed",
+                            "no changes were needed",
+                            "no new code changes",
+                            "no code changes",
+                            "no edits needed",
+                            "already implemented",
+                            "already present",
+                            "already displays",
+                            "already wired",
+                        )
+                    )
+                    if before_diff is not None and after_diff is not None and before_diff == after_diff and not no_changes_claimed:
+                        last_err = ("Previous editor finished without modifying any files on disk. "
+                                    "Their notes are unverified and may help locate the issue:\n" + (result.output or "")[-1600:])
                         result = RunResult(
                             ok=False, agent=cur_prov, model=cur_mod, effort=cur_eff,
                             exit_code=1, duration_s=result.duration_s, output=result.output,
                             stderr_tail=last_err, log_path=result.log_path,
                         )
+                if result.ok and str(task["title"]).startswith("[plan] Advisor plan:"):
+                    missing = [heading for heading in ("## objective", "## steps", "## checks", "## risks")
+                               if heading not in result.output.casefold()]
+                    if missing:
+                        result = RunResult(ok=False, agent=cur_prov, model=cur_mod, effort=cur_eff,
+                                           exit_code=1, duration_s=result.duration_s, output=result.output,
+                                           stderr_tail="Advisor plan incomplete; missing sections: " + ", ".join(missing),
+                                           log_path=result.log_path)
                 if result.ok:
                     break
 
                 last_err = result.stderr_tail or f"Exited with code {result.exit_code}"
+                if stage == "edit" and result.output and result.output[-1600:] not in last_err:
+                    last_err += "\nPrevious worker's unverified notes:\n" + result.output[-1600:]
                 # Reactive Quota Guard: if this paid provider hit a runtime 429 / credit limit,
                 # put it on cooldown and dynamically reroute to the next healthy provider (even on 1-task runs!)
                 if cur_prov in ("gemini", "codex", "claude") and is_quota_exhausted_error(last_err):
@@ -2024,7 +2189,9 @@ class OfficeOrchestrator:
                     r_plan = plan_quota_reroute(new_q["exhausted"])
                     order = r_plan["review_order"] if stage == "review" else r_plan["edit_order"]
                     next_prov = next(
-                        (p for p in order if p not in tried_providers and new_eff_settings["providers"].get(p, {}).get("enabled")),
+                        (p for p in order if p not in tried_providers and new_eff_settings["providers"].get(p, {}).get("enabled")
+                         and not (stage == "review" and p == ctx_bag.get("last_editor_provider")
+                                  and any(q != p and cfg.get("enabled") for q, cfg in settings["providers"].items()))),
                         "qwen" if "qwen" not in tried_providers else None,
                     )
                     if next_prov and not any(a["provider"] == next_prov for a in attempts_plan[esc_idx + 1 :]):
@@ -2042,6 +2209,8 @@ class OfficeOrchestrator:
                 esc_idx += 1
 
             assert result is not None
+            if stage == "review" and ctx_bag.get("last_editor_provider") == active_provider and result.output:
+                result.output += "\n\nReview independence unavailable: reviewer and editor used the same provider."
 
             if result.ok:
                 if stage == "edit" or task["mode"] != "read-only":
@@ -2051,21 +2220,53 @@ class OfficeOrchestrator:
                 # run up to 2 targeted escalated fixes (Nova first, then Bolt) + re-test!
                 # NEVER falsely mark the review PASSED if fixes fail!
                 _rev_head = result.output.strip().lstrip("`*#_> \t\r\n").upper()
-                if stage == "review" and _rev_head.startswith("CHANGES_REQUIRED"):
+                if stage in ("review", "advisor") and not (_rev_head.startswith("APPROVED") or _rev_head.startswith("CHANGES_REQUIRED")):
+                    result = RunResult(ok=False, agent=active_provider, model=result.model, effort=result.effort,
+                                       exit_code=1, duration_s=result.duration_s, output=result.output,
+                                       stderr_tail="Review returned no explicit verdict. Requirements remain unverified.\n" + result.output[-2000:],
+                                       log_path=result.log_path)
+                if result.ok and stage in ("review", "advisor") and _rev_head.startswith("APPROVED"):
+                    unresolved = _unresolved_approval(result.output)
+                    if unresolved:
+                        result = RunResult(ok=False, agent=active_provider, model=result.model, effort=result.effort,
+                                           exit_code=1, duration_s=result.duration_s, output=result.output,
+                                           stderr_tail="Approval conflicts with unfinished or unverified work: " + unresolved +
+                                               "\n\n" + result.output[:4000],
+                                           log_path=result.log_path)
+                if stage == "advisor" and _rev_head.startswith("APPROVED"):
+                    failed_deps = [str(by_id[d]["title"]) if d in by_id else d for d in task["deps"]
+                                   if d not in by_id or (by_id[d]["status"] != "completed"
+                                      and not str(by_id[d]["title"]).startswith("[scout]"))]
+                    if failed_deps:
+                        result = RunResult(ok=False, agent=active_provider, model=result.model, effort=result.effort,
+                                           exit_code=1, duration_s=result.duration_s, output=result.output,
+                                           stderr_tail="Advisor cannot approve incomplete stages: " + ", ".join(failed_deps),
+                                           log_path=result.log_path)
+                if stage == "advisor" and _rev_head.startswith("CHANGES_REQUIRED"):
+                    result = RunResult(ok=False, agent=active_provider, model=result.model, effort=result.effort,
+                                       exit_code=1, duration_s=result.duration_s, output=result.output,
+                                       stderr_tail=result.output, log_path=result.log_path)
+                repair_authorized = any(t.get("mode") in ("edit", "full") for t in by_id.values())
+                should_repair = (stage in ("review", "advisor") and _rev_head.startswith("CHANGES_REQUIRED")
+                                 and repair_authorized and _actionable_code_finding(result.output))
+                if should_repair:
                     ctx_bag.setdefault("pipeline_state", {})["review_status"] = "CHANGES_REQUIRED"
                     fix_ladder = build_stage_escalation_ladder("edit", settings, mode="edit", allow_high_cost=allow_high_cost)
-                    # Prefer cheapest fast paid agents (Nova first, then Bolt) to resolve blocking review findings; keep Claude in reserve!
-                    gem_fix = [c for c in fix_ladder if c["provider"] == "gemini"]
-                    codex_fix = [c for c in fix_ladder if c["provider"] == "codex"]
-                    claude_fix = [c for c in fix_ladder if c["provider"] == "claude"]
-                    fix_order = (gem_fix + codex_fix + [c for c in fix_ladder if c["provider"] == "qwen"] + claude_fix)[:2]
+                    # One repair and one independent re-review; do not restart the paid review loop.
+                    eligible = [c for c in fix_ladder if c["effort"] in ("local", "low")
+                                and c["provider"] != active_provider]
+                    fix_order = ([c for c in eligible if c["provider"] != "qwen"]
+                                 + [c for c in eligible if c["provider"] == "qwen"])[:1]
                     fixed_ok = False
-                    last_fix_err = "Review requested changes that could not be resolved."
+                    last_fix_err = "No repair attempted yet."
                     review_feedback = result.output[:3500]
                     total_fix_dur = 0.0
                     last_fix_log = result.log_path
                     if isinstance(self.runner, HeadlessCLIRunner) and fix_order:
                         for fc in fix_order:
+                            with self._cancel_lock:
+                                if run_id in self._cancelled_runs:
+                                    return False
                             fc_name = CREW_BY_ID[fc["provider"]].creature_name
                             self.store.post_message(
                                 office_id=office_id, run_id=run_id, sender="Pip", recipient=fc_name, msg_type="chat",
@@ -2074,7 +2275,8 @@ class OfficeOrchestrator:
                             fix_prompt = (
                                 f"Address these exact blocking review issues for: {ctx_bag.get('objective', '')}\n\n"
                                 f"=== REVIEW FEEDBACK ===\n{review_feedback}\n\n"
-                                "Spend at most 3-4 quick reads, apply exact targeted fixes now, and summarize what changed."
+                                f"=== MOST RECENT REPAIR RESULT ===\n{last_fix_err}\n\n"
+                                "Inspect the affected code and tests, fix the blockers, run relevant behavioral tests, and report evidence and remaining gaps."
                             )
                             fix_res = self._dispatch_once(
                                 office_id=office_id, run_id=run_id, task_id=task_id, workspace=workspace,
@@ -2082,35 +2284,81 @@ class OfficeOrchestrator:
                                 prompt=fix_prompt, presence_id=fc["provider"], creature=fc_name, work_state="coding",
                                 allow_high_cost=allow_high_cost, timeout_s=timeout_s, original_task_prompt=fix_prompt,
                             )
+                            with self._cancel_lock:
+                                if run_id in self._cancelled_runs:
+                                    return False
                             total_fix_dur += fix_res.duration_s
                             last_fix_log = fix_res.log_path or last_fix_log
                             self.store.set_agent_presence(office_id, fc["provider"], state="sleeping", station="nap_zone", bubble="Zzz...")
                             if fix_res.ok:
-                                retest = run_deterministic_test_stage(workspace, timeout_s=min(60, timeout_s))
-                                if retest["ok"]:
+                                retest = _run_relevant_checks(workspace, timeout_s, ctx_bag)
+                                with self._cancel_lock:
+                                    if run_id in self._cancelled_runs:
+                                        return False
+                                if not retest["ok"]:
+                                    last_fix_err = f"Fix by {fc_name} failed automated checks: {retest['output'][-1200:]}\nFix report: {fix_res.output[-1500:]}"
+                                    continue
+                                updated_diff = get_git_diff_summary(workspace, max_chars=12000)
+                                review_prompt = (
+                                    f"Independently re-review the original request: {ctx_bag.get('objective', '')}\n\n"
+                                    f"Previous blocking findings:\n{review_feedback}\n\n"
+                                    f"Fixer's report (claims, not proof):\n{fix_res.output[-2500:]}\n\n"
+                                    f"Automated check {retest['command']}:\n{retest['output'][-1500:]}\n\n"
+                                    f"Current diff (may be incomplete):\n{updated_diff['diff']}\n\n"
+                                    "Inspect relevant source and tests. Check every original requirement and each blocker. "
+                                    "Start with APPROVED only if supported by evidence, otherwise start with CHANGES_REQUIRED: "
+                                    "and explain what remains unresolved or unverified."
+                                )
+                                recheck = self._dispatch_once(
+                                    office_id=office_id, run_id=run_id, task_id=task_id, workspace=workspace,
+                                    provider=active_provider, model_name=result.model, eff_name=result.effort, mode="read-only",
+                                    prompt=review_prompt, presence_id=active_presence, creature=active_creature,
+                                    work_state="reviewing", allow_high_cost=allow_high_cost, timeout_s=timeout_s,
+                                    original_task_prompt=review_prompt,
+                                )
+                                with self._cancel_lock:
+                                    if run_id in self._cancelled_runs:
+                                        return False
+                                total_fix_dur += recheck.duration_s
+                                verdict = recheck.output.strip().lstrip("`*#_> \t\r\n").upper()
+                                if recheck.ok and verdict.startswith("APPROVED") and not _unresolved_approval(recheck.output):
                                     fixed_ok = True
-                                    ctx_bag["pipeline_state"]["review_status"] = f"FIXED_BY_{fc_name}"
-                                    result = RunResult(
-                                        ok=True, agent=active_provider, model=result.model, effort=result.effort,
-                                        exit_code=0, duration_s=result.duration_s + total_fix_dur,
-                                        output=f"Review flagged issues -> fixed by {fc_name} -> re-test PASSED:\n{fix_res.output[:1200]}",
-                                        stderr_tail="",
-                                        log_path=last_fix_log,
-                                    )
+                                    ctx_bag["pipeline_state"]["review_status"] = "APPROVED_AFTER_FIX"
+                                    ctx_bag["last_editor_provider"] = fc["provider"]
+                                    for prior in by_id.values():
+                                        if str(prior.get("title", "")).startswith("[test]") and prior.get("status") == "completed":
+                                            updated = self.store.update_task(prior["task_id"], result_summary=
+                                                f"PASSED after review repair ({retest['command']}, {retest['duration_s']}s)\n{retest['output'][-800:]}")
+                                            prior.update(updated)
+                                    result = RunResult(ok=True, agent=active_provider, model=recheck.model, effort=recheck.effort,
+                                                       exit_code=0, duration_s=result.duration_s + total_fix_dur,
+                                                       output=f"Fix by {fc_name}:\n{fix_res.output}\n\nRecheck ({retest['command']}):\n{retest['output']}\n\nIndependent review:\n{recheck.output}",
+                                                       stderr_tail="", log_path=recheck.log_path or last_fix_log)
                                     break
-                                last_fix_err = f"Fix by {fc_name} broke tests: {retest['output'][-500:]}"
+                                last_fix_err = f"Independent re-review did not approve: {recheck.stderr_tail or recheck.output or 'no verdict'}"
+                                if recheck.output:
+                                    review_feedback = recheck.output[:3500]
                             else:
                                 last_fix_err = f"Fix by {fc_name} failed: {fix_res.stderr_tail or f'exit {fix_res.exit_code}'}"
-                        if not fixed_ok:
-                            result = RunResult(
-                                ok=False, agent=active_provider, model=result.model, effort=result.effort,
-                                exit_code=1, duration_s=result.duration_s + total_fix_dur,
-                                output=review_feedback,
-                                stderr_tail=f"{last_fix_err}\n\nUnresolved review blockers:\n{review_feedback[:600]}",
-                                log_path=last_fix_log,
-                            )
+                    if not fixed_ok:
+                        result = RunResult(
+                            ok=False, agent=active_provider, model=result.model, effort=result.effort,
+                            exit_code=1, duration_s=result.duration_s + total_fix_dur,
+                            output=review_feedback,
+                            stderr_tail=f"{last_fix_err}\n\nUnresolved review blockers:\n{review_feedback[:600]}",
+                            log_path=last_fix_log,
+                        )
+                elif stage == "review" and _rev_head.startswith("CHANGES_REQUIRED"):
+                    result = RunResult(ok=False, agent=active_provider, model=result.model, effort=result.effort,
+                                       exit_code=1, duration_s=result.duration_s, output=result.output,
+                                       stderr_tail=result.output, log_path=result.log_path)
 
             if result.ok:
+                if stage == "review" and review_before is not None:
+                    review_after = snapshot_worktree(workspace)
+                    if review_after == review_before:
+                        ctx_bag["review_evidence"] = {"fingerprint": review_after, "provider": active_provider,
+                                                      "model": result.model, "effort": result.effort, "output": result.output}
                 self.store.update_task(task_id, status="completed", result_summary=result.output)
                 self.store.set_agent_presence(
                     office_id, active_presence, state="chatting", station="lounge", bubble="Finished! Handing my notes to Pip ✨", active_task_id=task_id

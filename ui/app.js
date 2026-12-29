@@ -534,9 +534,11 @@
   }
 
   const ORCH_LABELS = {
-    deterministic: "🦉 Pip: Deterministic (0 tok)",
-    "llm-qwen": "🦉 Pip: Local Qwen Planner",
-    "llm-gemini": "🦉 Pip: Gemini Planner",
+    deterministic: "🦉 Pip: Advisor-led",
+    "llm-qwen": "🦉 Pip: Local Qwen Advisor",
+    "llm-gemini": "🦉 Pip: Gemini Advisor",
+    "llm-terra": "🦉 Pip: Terra Advisor",
+    "llm-luna": "🦉 Pip: Luna Advisor",
   };
 
   function formatTime(iso) {
@@ -1099,7 +1101,8 @@
   bossForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!currentOfficeId) return;
-    let objective = promptInputEl.value.trim();
+    const originalInput = promptInputEl.value;
+    let objective = originalInput.trim();
     if (!objective && !pendingImage) return;
     const imgToUpload = pendingImage;
     if (imgToUpload) {
@@ -1113,29 +1116,33 @@
         if (!upRes.ok || !up.ok) { alert(up.error || "Image upload failed."); return; }
         const baseText = objective || "Analyze the attached image.";
         objective = `${baseText}\n[Attached image: ${up.path}]\n![${up.filename}](${up.url})`;
-        clearPendingImage();
       } catch (err) {
         alert(`Image upload failed: ${err?.message || err}`);
         return;
       }
     }
-    promptInputEl.value = "";
-    setPromptExpanded(false);
-    setChatView("thread");
-    const res = await fetch(`/api/offices/${currentOfficeId}/prompt`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        objective,
-        strategy: "auto",
-        mode: byId("modeSelect").value,
-        thread_id: currentThreadId,
-        model: null,
-        effort: null,
-      }),
-    });
-    const out = await res.json();
-    if (!out.ok) alert(out.error || "Pip blocked this dispatch — check Crew Rules or Effort Guardrails.");
+    try {
+      const res = await fetch(`/api/offices/${currentOfficeId}/prompt`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          objective,
+          strategy: "auto",
+          mode: byId("modeSelect").value,
+          thread_id: currentThreadId,
+          model: null,
+          effort: null,
+        }),
+      });
+      const out = await res.json();
+      if (!res.ok || !out.ok) { alert(out.error || "Pip could not start this request."); return; }
+      if (promptInputEl.value === originalInput) promptInputEl.value = "";
+      if (imgToUpload && pendingImage === imgToUpload) clearPendingImage();
+      setPromptExpanded(false);
+      setChatView("thread");
+    } catch (_) {
+      alert("Could not reach CritterHQ. Your request is still in the text box; reconnect and try again.");
+    }
   });
 
   const extraFolderForm = byId("extraFolderForm");

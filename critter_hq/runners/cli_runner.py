@@ -12,16 +12,19 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import hashlib
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol
@@ -37,7 +40,7 @@ from critter_hq.core.policy import (
     redact_secrets,
     validate_cost_policy,
 )
-from critter_hq.runners.qwen_native import assess_progress_with_qwen, execute_native_qwen
+from critter_hq.runners.qwen_native import execute_native_qwen
 
 SANDBOX_LAUNCHER = Path(r"E:\workspace\orca-qwen-sandbox\start_shared_qwen.py")
 
@@ -57,9 +60,16 @@ class RunResult:
     input_tokens: int = 0
     output_tokens: int = 0
     stream_events: list[dict[str, Any]] = field(default_factory=list)
+    cached_input_tokens: int = 0
 
 
 ProgressCallback = Callable[[dict[str, Any]], None]
+
+
+def _context_only_tool_event(obj: dict[str, Any]) -> bool:
+    item = obj.get("item")
+    return (obj.get("type") in ("item.started", "item.completed") and isinstance(item, dict)
+            and item.get("type") in ("command_execution", "tool_call", "mcp_tool_call", "collab_tool_call"))
 
 
 class AgentRunner(Protocol):
@@ -150,6 +160,7 @@ def build_headless_invocation(
     effort: str = "low",
     codex_output_file: Path | None = None,
     extra_folders: list[str] | None = None,
+    context_only: bool = False,
 ) -> tuple[list[str], str | None, dict[str, str], str, list[str]]:
     """Return (argv, stdin_text, env_overrides, effective_model, secrets_to_hide).
 
@@ -196,6 +207,8 @@ def build_headless_invocation(
             "-C", str(cwd),
             "-m", eff_model,
             "--effort", effort,
+            "--no-subagents",
+            "--no-read-memories",
             "-s", sandbox,
             "-c", 'approval_policy="never"',
             "--skip-git-repo-check",
@@ -203,6 +216,8 @@ def build_headless_invocation(
         ]
         for img_path in extract_attached_image_paths(prompt):
             argv.extend(["-i", str(img_path)])
+        if context_only:
+            argv.extend(["--disable", "shell_tool", "--disable", "unified_exec", "--disable", "code_mode_host"])
         for folder in (extra_folders or []):
             if folder and Path(folder).is_dir():
                 argv.extend(["--add-dir", str(Path(folder).resolve())])
@@ -248,8 +263,8 @@ def build_headless_invocation(
             guarded_prompt = (
                 "[EDIT MODE: Use view_file, list_dir, find_by_name, grep_search, search_web, read_url_content, "
                 "replace_file_content, multi_replace_file_content, write_to_file. "
-                "You may use quick read-only run_command ONLY to inspect external logs/directories (e.g. Get-ChildItem); "
-                "do NOT run slow full test suites (verification tests run in the dedicated Test stage).]\n\n"
+                "Use run_command to inspect relevant logs and run focused tests for your changes. "
+                "Report the exact checks and any failures; a separate test stage will also verify them.]\n\n"
                 + img_hint + prompt
                 if mode == "edit"
                 else (img_hint + prompt)
@@ -426,7 +441,7 @@ def _extract_stream_progress(obj: dict[str, Any]) -> tuple[dict[str, Any] | None
         if it_type == "agent_message" and isinstance(it_obj.get("text"), str) and it_obj["text"].strip():
             return {"kind": "text", "summary": "Writing reply..."}, it_obj["text"].strip(), in_tok, out_tok
         if it_type == "command_execution":
-            cmd_txt = str(it_obj.get("command") or "")[:48]
+            cmd_txt = str(it_obj.get("command") or "")[:512]
             return {"kind": "tool", "tool": "shell", "target": cmd_txt, "summary": f"Ran {cmd_txt}"}, None, in_tok, out_tok
         if it_type == "tool_call":
             tname = str(it_obj.get("tool") or "tool")
@@ -493,6 +508,30 @@ def ensure_qwen_server_ready(base_url: str = DEFAULT_QWEN_BASE_URL, wait_s: floa
     if not SANDBOX_LAUNCHER.is_file():
         return False, f"Local Qwen server at {base_url} is offline ({status.get('error', 'connection refused')})."
 
+    # A 503 means the existing shared server is still loading. Do not start a competing model.
+    if status.get("loading"):
+        deadline = time.monotonic() + wait_s
+        while time.monotonic() < deadline:
+            time.sleep(1.0)
+            current = check_qwen_server(base_url)
+            if current.get("reachable"):
+                return True, "online after loading"
+            if not current.get("loading"):
+                return False, f"Local Qwen server stopped loading: {current.get('error', 'unavailable')}"
+        return False, f"Local Qwen server is still loading after {int(wait_s)}s."
+
+    # Do not spawn another server if the configured local port is already occupied.
+    parsed = urllib.parse.urlparse(base_url)
+    if parsed.hostname in ("127.0.0.1", "localhost") and parsed.port:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.bind(("127.0.0.1", parsed.port))
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 10048 or exc.errno in (48, 98):
+                return False, (f"Local Qwen port {parsed.port} is occupied, but the server did not respond. "
+                               "Check the existing process before restarting it.")
+            return False, f"Could not check local Qwen port {parsed.port}: {exc}"
+
     # Start the single shared Qwen launcher cleanly in a detached background process
     py_exe = shutil.which("python")
     win_py = Path(os.environ.get("USERPROFILE", "")) / "AppData" / "Local" / "Programs" / "Python" / "Python313" / "python.exe"
@@ -545,9 +584,43 @@ def check_qwen_server(base_url: str = DEFAULT_QWEN_BASE_URL) -> dict[str, Any]:
     except urllib.error.HTTPError as exc:
         if exc.code == 503:
             return {"reachable": False, "loading": True, "status": 503, "error": "Loading model..."}
-        return {"reachable": True, "status": exc.code, "error": str(exc)}
+        return {"reachable": False, "status": exc.code, "error": str(exc)}
     except Exception as exc:
         return {"reachable": False, "error": str(exc)}
+
+
+def try_optional_local_triage(objective: str, evidence: str, *, timeout_s: float = 10.0) -> dict[str, Any]:
+    """Brief read-only local triage. Never start a server or wait for a busy slot."""
+    started = time.monotonic()
+    base = (os.environ.get("QWEN_LOCAL_BASE_URL") or DEFAULT_QWEN_BASE_URL).rstrip("/")
+    root = base[:-3] if base.endswith("/v1") else base
+    key = resolve_qwen_api_key()
+    try:
+        with qwen_slot_lock(timeout_s=0.01):
+            request = urllib.request.Request(root + "/slots", headers={"Authorization": f"Bearer {key}"})
+            with urllib.request.urlopen(request, timeout=0.8) as response:
+                slots = json.loads(response.read().decode("utf-8", errors="replace"))
+            if not isinstance(slots, list) or not slots or not all(isinstance(slot, dict) and slot.get("is_processing") is False for slot in slots):
+                return {"ok": False, "error": "Local model is busy or slot status is unavailable.", "duration_s": round(time.monotonic()-started, 2)}
+            payload = {"model": os.environ.get("QWEN_LOCAL_MODEL") or DEFAULT_QWEN_MODEL,
+                       "messages": [{"role":"system", "content":"Briefly identify relevant files, likely checks and uncertainties from the supplied evidence. Do not invent facts. At most two short bullets."},
+                                    {"role":"user", "content":f"Request: {objective[:1000]}\nWorkspace evidence:\n{evidence[:2200]}"}],
+                       "temperature":0, "max_tokens":72, "cache_prompt":True,
+                       "chat_template_kwargs":{"enable_thinking":False}}
+            request = urllib.request.Request(base + "/chat/completions", data=json.dumps(payload).encode("utf-8"),
+                                             headers={"Content-Type":"application/json", "Authorization":f"Bearer {key}"}, method="POST")
+            with urllib.request.urlopen(request, timeout=timeout_s) as response:
+                data = json.loads(response.read().decode("utf-8", errors="replace"))
+            message = ((data.get("choices") or [{}])[0].get("message") or {})
+            output = re.sub(r"<think>.*?</think>", "", str(message.get("content") or ""), flags=re.S).strip()
+            if not output:
+                return {"ok":False, "error":"Local model returned no triage.", "duration_s":round(time.monotonic()-started, 2)}
+            if (data.get("choices") or [{}])[0].get("finish_reason") == "length":
+                output += "\n[Local triage was truncated.]"
+            return {"ok":True, "output":"Local triage, verify against source:\n" + redact_secrets(output, [key]),
+                    "duration_s":round(time.monotonic()-started, 2)}
+    except (OSError, ValueError, TypeError, AttributeError, TimeoutError, urllib.error.URLError) as exc:
+        return {"ok":False, "error":f"Local triage skipped: {type(exc).__name__}.", "duration_s":round(time.monotonic()-started, 2)}
 
 
 def get_live_qwen_ctx(base_url: str = DEFAULT_QWEN_BASE_URL) -> int | None:
@@ -584,7 +657,59 @@ def doctor_status() -> dict[str, Any]:
 class HeadlessCLIRunner:
     """Executes qwen, codex, or gemini with real-time streaming progress, cancellation, and full SSD diagnostic logs."""
 
-    def execute(
+    def __init__(self, codex_quota_provider: Callable[[], dict[str, Any]] | None = None) -> None:
+        self._codex_quota_provider = codex_quota_provider
+        self._codex_lock = threading.Lock()
+        self._codex_run_baselines: dict[str, float] = {}
+
+    def _codex_budget(self, baseline: float | None = None) -> tuple[str, float | None]:
+        """Pause Codex only on genuine near-exhaustion (>=95% 5h used) or runaway single-dispatch burn (>=10% spike)."""
+        if self._codex_quota_provider is None:
+            return "", None
+        try:
+            quota = self._codex_quota_provider() or {}
+            window = quota.get("five_hour") or {}
+            used = float(window["used_percent"])
+            observed = dt.datetime.fromisoformat(str(quota["as_of"]).replace("Z", "+00:00")).timestamp()
+            now = time.time()
+            if not quota.get("available") or not 0 <= used <= 100 or now - observed > 900 or observed > now + 60:
+                return "", None  # Stale/missing snapshot: proceed and rely on reactive runtime 429 reroute
+        except Exception:
+            return "", None
+        if used >= 95.0:
+            return "Codex paused: five-hour quota is nearly exhausted (>=95% used).", used
+        if baseline is not None and (used - baseline) >= 10.0:
+            return "Codex stopped: single dispatch consumed >=10 percentage points of five-hour quota.", used
+        return "", used
+
+    def codex_preflight(self) -> str | None:
+        """Return a quota pause reason if Codex is genuinely exhausted, else None."""
+        if self._codex_quota_provider is None:
+            return None
+        return self._codex_budget()[0] or None
+
+    def execute(self, *, agent: str, **kwargs: Any) -> RunResult:
+        budget_id = kwargs.pop("budget_id", "")
+        if normalize_agent(agent) != "codex":
+            return self._execute_unchecked(agent=agent, **kwargs)
+        model = kwargs.get("model") or DEFAULT_CODEX_MODEL
+        effort = kwargs.get("effort", "low")
+        if not self._codex_lock.acquire(blocking=False):
+            return RunResult(False, "codex", model, effort, 1, 0, "", "Codex paused: another Codex dispatch is already using the quota budget.")
+        try:
+            reason, baseline = self._codex_budget()
+            if reason:
+                return RunResult(False, "codex", model, effort, 1, 0, "", reason)
+            if budget_id and baseline is not None:
+                baseline = self._codex_run_baselines.setdefault(budget_id, baseline)
+                reason, _ = self._codex_budget(baseline)
+                if reason:
+                    return RunResult(False, "codex", model, effort, 1, 0, "", reason)
+            return self._execute_unchecked(agent=agent, quota_check=lambda: self._codex_budget(baseline)[0], **kwargs)
+        finally:
+            self._codex_lock.release()
+
+    def _execute_unchecked(
         self,
         *,
         agent: str,
@@ -600,11 +725,16 @@ class HeadlessCLIRunner:
         dispatch_id: str = "",
         cancel_event: threading.Event | None = None,
         extra_folders: list[str] | None = None,
+        quota_check: Callable[[], str] | None = None,
+        context_only: bool = False,
     ) -> RunResult:
         norm = normalize_agent(agent)
         if mode not in VALID_MODES:
             raise ValueError(f"Invalid mode {mode!r}")
         validate_cost_policy(norm, effort, allow_high_cost)
+        if cancel_event and cancel_event.is_set():
+            return RunResult(ok=False, agent=norm, model=model or "", effort=effort, exit_code=130,
+                             duration_s=0, output="", stderr_tail="Stopped by Boss.")
 
         # Fast-path: Native ~400-token HTTP Qwen runner (20x lower overhead & 10x faster than Node.js qwen-code CLI!)
         if norm == "qwen" and os.environ.get("CRITTER_QWEN_BACKEND", "native").lower() != "cli":
@@ -650,6 +780,7 @@ class HeadlessCLIRunner:
                 effort=effort,
                 codex_output_file=codex_out,
                 extra_folders=extra_folders,
+                context_only=context_only,
             )
             env = os.environ.copy()
             env.update(env_overrides)
@@ -660,9 +791,11 @@ class HeadlessCLIRunner:
             stream_events: list[dict[str, Any]] = []
             final_text_candidates: list[str] = []
             in_tokens = 0
+            cached_in_tokens = 0
             out_tokens = 0
             timed_out = False
             cancelled = False
+            context_violation = False
             exit_code = -1
             pid = 0
 
@@ -736,6 +869,7 @@ class HeadlessCLIRunner:
                             "timed_out": timed_out,
                             "cancelled": cancelled,
                             "input_tokens": in_tokens,
+                            "cached_input_tokens": cached_in_tokens,
                             "output_tokens": out_tokens,
                             "argv_redacted": [redact_secrets(a, secrets_to_hide) for a in argv],
                             "prompt": redact_secrets(prompt, secrets_to_hide),
@@ -770,16 +904,14 @@ class HeadlessCLIRunner:
                         last_activity[0] = time.monotonic()
                         stderr_lines.append(line.rstrip("\r\n"))
 
-                loop_broken = False
                 saw_json_stream = False
                 denied_actions: list[str] = []
-                last_tool_sig: list[str] = ["", "0"]  # [sig, consecutive_count]
 
                 def _drain_stdout() -> None:
-                    nonlocal in_tokens, out_tokens, loop_broken, saw_json_stream
+                    nonlocal in_tokens, out_tokens, cached_in_tokens, saw_json_stream, context_violation
                     assert proc.stdout is not None
                     for raw_line in proc.stdout:
-                        if timed_out or cancelled or loop_broken:
+                        if timed_out or cancelled:
                             break
                         last_activity[0] = time.monotonic()
                         line = raw_line.rstrip("\r\n")
@@ -791,12 +923,19 @@ class HeadlessCLIRunner:
                             obj = json.loads(stripped)
                         except json.JSONDecodeError:
                             continue
+                        if norm == "codex" and context_only and _context_only_tool_event(obj):
+                            context_violation = True
+                            _kill_process_tree(pid)
+                            break
                         saw_json_stream = True
                         if obj.get("event") == "result" and isinstance(obj.get("result"), dict):
                             for da in obj["result"].get("denied_actions") or []:
                                 if isinstance(da, dict):
                                     denied_actions.append(str(da.get("display_name") or da.get("action") or "tool"))
                         ev, txt, it, ot = _extract_stream_progress(obj)
+                        usage = obj.get("usage")
+                        if isinstance(usage, dict):
+                            cached_in_tokens = max(cached_in_tokens, int(usage.get("cached_input_tokens") or 0))
                         in_tokens = max(in_tokens, it)
                         out_tokens = max(out_tokens, ot)
                         if txt:
@@ -805,25 +944,10 @@ class HeadlessCLIRunner:
                             ev["elapsed_s"] = round(time.monotonic() - t0, 1)
                             ev["pid"] = pid
                             stream_events.append(ev)
-                            if on_progress and not (timed_out or cancelled or loop_broken):
+                            if on_progress and not (timed_out or cancelled):
                                 on_progress(ev)
                             if ev.get("kind") in ("init", "tool", "result"):
                                 _flush_log(finished=False)
-                            if ev.get("kind") == "tool":
-                                sig = f"{ev.get('tool') or ''}|{ev.get('target') or ''}"
-                                if sig == last_tool_sig[0]:
-                                    cnt = int(last_tool_sig[1]) + 1
-                                    last_tool_sig[1] = str(cnt)
-                                    if cnt >= 6:
-                                        loop_broken = True
-                                        stderr_lines.append(
-                                            f"Aborted repetitive tool loop: {ev.get('tool')} called {cnt} times with identical arguments."
-                                        )
-                                        _kill_process_tree(pid)
-                                        break
-                                else:
-                                    last_tool_sig[0] = sig
-                                    last_tool_sig[1] = "1"
 
                 t_err = threading.Thread(target=_drain_stderr, daemon=True)
                 t_out = threading.Thread(target=_drain_stdout, daemon=True)
@@ -831,56 +955,23 @@ class HeadlessCLIRunner:
                 t_out.start()
 
                 last_hb = t0
-                last_watchdog = t0
-                stuck_strikes = 0
-                watchdog_abort_reason = ""
-                # Activity-aware timeout + lightweight local-Qwen progress watchdog:
-                # Never kill a teammate making real progress on a long project; abort early only if Qwen confirms it's stuck (2x) or truly hung!
+                last_quota_check = t0
+                quota_stop_reason = ""
+                # Keep active workers running; stop only on cancellation or timeout.
                 idle_limit = float(timeout_s)
-                hard_ceiling = float(max(timeout_s * 3, 1800)) if timeout_s >= 60 else float(timeout_s)
+                hard_ceiling = float(timeout_s)
                 while proc.poll() is None:
                     now = time.monotonic()
+                    if quota_check and now - last_quota_check >= 2:
+                        last_quota_check = now
+                        quota_stop_reason = quota_check()
+                        if quota_stop_reason:
+                            _kill_process_tree(pid)
+                            break
                     if cancel_event and cancel_event.is_set():
                         cancelled = True
                         _kill_process_tree(pid)
                         break
-                    # Lightweight local-Qwen progress check every 60s once a paid agent has worked >= 90s
-                    if norm != "qwen" and timeout_s >= 60 and (now - t0) >= 90.0 and (now - last_watchdog) >= 60.0:
-                        last_watchdog = now
-                        verdict = assess_progress_with_qwen(
-                            objective=prompt[:260],
-                            agent_name=f"{norm} ({eff_model})",
-                            elapsed_s=now - t0,
-                            recent_events=list(stream_events[-12:]),
-                            api_key=resolve_qwen_api_key(),
-                        )
-                        if verdict:
-                            if verdict["status"] == "progressing":
-                                stuck_strikes = 0
-                                last_activity[0] = now  # Confirmed real progress — keep working!
-                                if on_progress:
-                                    on_progress({
-                                        "kind": "watchdog",
-                                        "status": "progressing",
-                                        "pid": pid,
-                                        "elapsed_s": round(now - t0, 1),
-                                        "summary": f"Progress OK ({verdict['reason'] or 'active work'})",
-                                    })
-                            elif verdict["status"] == "stuck":
-                                stuck_strikes += 1
-                                if on_progress:
-                                    on_progress({
-                                        "kind": "watchdog",
-                                        "status": "stuck",
-                                        "pid": pid,
-                                        "elapsed_s": round(now - t0, 1),
-                                        "summary": f"Stuck check {stuck_strikes}/2: {verdict['reason']}",
-                                    })
-                                if stuck_strikes >= 2:
-                                    timed_out = True
-                                    watchdog_abort_reason = verdict["reason"] or "Confirmed stuck by local Qwen watchdog"
-                                    _kill_process_tree(pid)
-                                    break
                     idle_s = now - last_activity[0]
                     if idle_s >= idle_limit or (now - t0) >= hard_ceiling:
                         timed_out = True
@@ -904,7 +995,7 @@ class HeadlessCLIRunner:
                     _kill_process_tree(pid)
                 t_out.join(timeout=2)
                 t_err.join(timeout=2)
-                exit_code = 124 if timed_out else (130 if cancelled else int(proc.returncode or 0))
+                exit_code = 124 if timed_out else (130 if cancelled else (1 if quota_stop_reason or context_violation else int(proc.returncode or 0)))
 
             # Resolve best output text — NEVER leak raw NDJSON stream events as fake text output!
             raw_output = ""
@@ -918,16 +1009,14 @@ class HeadlessCLIRunner:
             output_clean = redact_secrets(raw_output, secrets_to_hide)
             stderr_clean = redact_secrets(clean_stderr_lines(stderr_lines), secrets_to_hide)
             if timed_out:
-                t_msg = (
-                    f"Aborted by Qwen progress watchdog: {watchdog_abort_reason}"
-                    if watchdog_abort_reason
-                    else f"Timed out after {timeout_s}s."
-                )
+                t_msg = f"Timed out after {timeout_s}s."
                 stderr_clean = (stderr_clean + f"\n{t_msg}").strip()
             if cancelled:
                 stderr_clean = (stderr_clean + "\nStopped by Boss.").strip()
-            if loop_broken and "Aborted repetitive tool loop" not in stderr_clean:
-                stderr_clean = (stderr_clean + "\nAborted repetitive tool loop.").strip()
+            if quota_stop_reason:
+                stderr_clean = (stderr_clean + "\n" + quota_stop_reason).strip()
+            if context_violation:
+                stderr_clean = (stderr_clean + "\nContext-only advisor attempted a tool call; planning stopped before accepting its result.").strip()
             if saw_json_stream and not output_clean:
                 da_note = f" (denied tools: {', '.join(sorted(set(denied_actions)))})" if denied_actions else ""
                 stderr_clean = (stderr_clean + f"\nAgent exited without producing a text response{da_note}.").strip()
@@ -958,6 +1047,7 @@ class HeadlessCLIRunner:
                 input_tokens=in_tokens,
                 output_tokens=out_tokens,
                 stream_events=stream_events,
+                cached_input_tokens=cached_in_tokens,
             )
         finally:
             try:
@@ -966,7 +1056,28 @@ class HeadlessCLIRunner:
                 pass
 
 
-def run_deterministic_test_stage(workspace: Path, *, timeout_s: int = 45) -> dict[str, Any]:
+def compact_test_failures(output: str, max_chars: int = 9000) -> str:
+    """Keep each unittest failure and traceback before the summary, within a fixed budget."""
+    text = (output or "").strip()
+    starts = list(re.finditer(r"(?m)^(?:FAIL|ERROR): .+$", text))
+    if not starts:
+        return text[-max_chars:]
+    per_failure = max(180, (max_chars - 500) // len(starts))
+    chunks = []
+    for index, match in enumerate(starts):
+        end = starts[index + 1].start() if index + 1 < len(starts) else len(text)
+        section = text[match.start():end].strip()
+        if len(section) > per_failure:
+            section = section[:per_failure // 2] + "\n... [failure truncated] ...\n" + section[-per_failure // 2:]
+        chunks.append(section)
+    combined = "\n\n".join(chunks)
+    if len(combined) > max_chars:
+        return combined[:max_chars - 50] + "\n[Additional failures truncated.]"
+    return combined
+
+
+def run_deterministic_test_stage(workspace: Path, *, timeout_s: int = 45,
+                                 changed_files: list[str] | None = None) -> dict[str, Any]:
     """Tier-0 zero-LLM-token fast deterministic test runner (CI script, targeted changed tests, or syntax check)."""
     t0 = time.monotonic()
     py = shutil.which("python") or sys.executable
@@ -985,8 +1096,22 @@ def run_deterministic_test_stage(workspace: Path, *, timeout_s: int = 45) -> dic
         cmd = [py, "-B", "scripts/ci.py"]
         label = "python -B scripts/ci.py"
     elif (workspace / "jarvis_ci.py").is_file():
-        cmd = [py, "-B", "jarvis_ci.py", "static"]
-        label = "python -B jarvis_ci.py static"
+        changed = changed_files if changed_files is not None else get_git_diff_summary(workspace, max_chars=200).get("changed_files", [])
+        changed_tests = [f for f in changed if Path(f).name.startswith("test_")
+                         and f.endswith(".py") and (workspace / f).is_file()]
+        if changed_files is not None:
+            for source in changed:
+                if source.endswith('.py') and not Path(source).name.startswith('test_'):
+                    candidate = 'test_' + Path(source).stem + '.py'
+                    if (workspace / candidate).is_file() and candidate not in changed_tests:
+                        changed_tests.append(candidate)
+        if changed_tests:
+            cmd = [py, "-B", "-m", "unittest", "-v", *changed_tests[:6]]
+            label = "python -B -m unittest -v " + " ".join(changed_tests[:6])
+            label += " (selected tests; coverage of this request not established)"
+        else:
+            cmd = [py, "-B", "jarvis_ci.py", "static"]
+            label = "python -B jarvis_ci.py static (behavior not verified)"
     elif all_tests and len(all_tests) <= 15:
         cmd = [py, "-B", "-m", "unittest", "discover", "-v"]
         label = "python -B -m unittest discover -v"
@@ -1038,13 +1163,82 @@ def run_deterministic_test_stage(workspace: Path, *, timeout_s: int = 45) -> dic
             "ok": proc.returncode == 0,
             "exit_code": proc.returncode,
             "command": label,
-            "output": tail[-4000:],
+            "output": compact_test_failures(combined) if proc.returncode != 0 else tail[-4000:],
             "duration_s": round(time.monotonic() - t0, 2),
         }
     except subprocess.TimeoutExpired:
         return {"ok": False, "exit_code": 124, "command": label, "output": f"Test suite timed out after {timeout_s}s.", "duration_s": round(time.monotonic() - t0, 2)}
     except Exception as exc:
         return {"ok": False, "exit_code": 1, "command": label, "output": str(exc), "duration_s": round(time.monotonic() - t0, 2)}
+
+
+def snapshot_changed_file_hashes(workspace: Path) -> dict[str, str] | None:
+    """Capture dirty file contents so a run does not confuse old changes with its own."""
+    git = shutil.which("git")
+    if not git or not (workspace / ".git").exists():
+        return None
+    try:
+        status = subprocess.run([git, "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            cwd=workspace, capture_output=True, timeout=10, check=True).stdout
+        entries = status.split(b"\0")
+        hashes: dict[str, str] = {}
+        index = 0
+        while index < len(entries):
+            entry = entries[index]
+            index += 1
+            if len(entry) < 4:
+                continue
+            name = os.fsdecode(entry[3:]).replace("\\", "/")
+            if entry[:1] in (b"R", b"C") or entry[1:2] in (b"R", b"C"):
+                index += 1
+            path = workspace / name
+            digest = hashlib.sha256(entry[:2])
+            if path.is_file() and not path.is_symlink():
+                with path.open("rb") as handle:
+                    for chunk in iter(lambda: handle.read(65536), b""):
+                        digest.update(chunk)
+            hashes[name] = digest.hexdigest()
+        return hashes
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def snapshot_worktree(workspace: Path) -> str | None:
+    """Fingerprint tracked and untracked changes, including already-dirty file contents."""
+    git = shutil.which("git")
+    if not git or not (workspace / ".git").exists():
+        return None
+    try:
+        status = subprocess.run([git, "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+                                cwd=workspace, capture_output=True, timeout=10, check=True).stdout
+        digest = hashlib.sha256(status)
+        head = subprocess.run([git, "rev-parse", "HEAD"], cwd=workspace,
+                              capture_output=True, timeout=10, check=True).stdout
+        digest.update(head)
+        staged = subprocess.run([git, "diff", "--cached", "--raw", "--abbrev=40", "-z", "--no-ext-diff"], cwd=workspace,
+                                capture_output=True, timeout=10, check=True).stdout
+        digest.update(staged)
+        entries = status.split(b"\0")
+        index = 0
+        while index < len(entries):
+            entry = entries[index]
+            index += 1
+            if len(entry) < 4:
+                continue
+            name = os.fsdecode(entry[3:])
+            if entry[:1] in (b"R", b"C") or entry[1:2] in (b"R", b"C"):
+                index += 1
+            path = workspace / name
+            try:
+                if path.is_file() and not path.is_symlink():
+                    with path.open("rb") as handle:
+                        for chunk in iter(lambda: handle.read(65536), b""):
+                            digest.update(chunk)
+            except OSError:
+                return None
+        return digest.hexdigest()
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
 def get_git_diff_summary(workspace: Path, *, max_chars: int = 5500) -> dict[str, Any]:
@@ -1076,7 +1270,7 @@ def get_git_diff_summary(workspace: Path, *, max_chars: int = 5500) -> dict[str,
     try:
         st = subprocess.run([git_exe, "status", "--short"], **kwargs)
         changed = [ln[3:].strip() for ln in (st.stdout or "").splitlines() if len(ln) > 3]
-        df = subprocess.run([git_exe, "diff", "--unified=3"], **kwargs)
+        df = subprocess.run([git_exe, "diff", "--unified=3", "HEAD", "--"], **kwargs)
         diff_txt = (df.stdout or "").strip()
         if len(diff_txt) > max_chars:
             diff_txt = diff_txt[:max_chars] + "\n... [diff truncated for token budget]"

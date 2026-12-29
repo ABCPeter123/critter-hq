@@ -839,6 +839,7 @@ class CritterStore:
         increment_attempts: bool = False,
         result_summary: str | None = None,
         error_message: str | None = None,
+        assigned_agent: str | None = None,
     ) -> dict[str, Any]:
         now = utc_now()
         with self._lock:
@@ -851,16 +852,17 @@ class CritterStore:
             new_error = error_message if error_message is not None else existing["error_message"]
             self._conn.execute(
                 """
-                UPDATE tasks SET status = ?, attempts = ?, result_summary = ?, error_message = ?, updated_at = ?
+                UPDATE tasks SET status = ?, attempts = ?, result_summary = ?, error_message = ?, assigned_agent = ?, updated_at = ?
                 WHERE task_id = ?
                 """,
-                (new_status, new_attempts, new_result, new_error, now, task_id),
+                (new_status, new_attempts, new_result, new_error, assigned_agent or existing["assigned_agent"], now, task_id),
             )
             self._append_event_unlocked(
                 existing["office_id"],
                 "task_updated",
-                existing["assigned_agent"],
-                {"task_id": task_id, "status": new_status, "attempts": new_attempts},
+                assigned_agent or existing["assigned_agent"],
+                {"task_id": task_id, "status": new_status, "attempts": new_attempts,
+                 "assigned_agent": assigned_agent or existing["assigned_agent"]},
                 now,
             )
             self._conn.commit()
@@ -1122,11 +1124,11 @@ class CritterStore:
         office_id: str,
         thread_id: str = "general",
         *,
-        max_chars: int = 750,
-        max_turns: int = 6,
+        max_chars: int = 3000,
+        max_turns: int = 8,
         exclude_run_id: str | None = None,
     ) -> str:
-        """Build a tiny, token-lightweight summary of recent Boss prompts & Pip outcomes in THIS group chat."""
+        """Retain recent requests and final outcomes, including failed runs, for this chat only."""
         tid = (thread_id or "general").strip() or "general"
         with self._lock:
             self._ensure_default_thread_unlocked(office_id)
@@ -1136,12 +1138,13 @@ class CritterStore:
             ).fetchone()
             rows = self._conn.execute(
                 """
-                SELECT sender, recipient, msg_type, body, run_id
+                SELECT sender, recipient, msg_type, subject, body, run_id
                 FROM messages
                 WHERE office_id = ? AND thread_id = ?
-                  AND msg_type IN ('boss', 'chat', 'final_report')
+                  AND (sender = 'Boss' OR (sender = 'Pip' AND
+                       (msg_type = 'final_report' OR (msg_type = 'escalation' AND subject = 'Run Snag Report'))))
                 ORDER BY created_at DESC
-                LIMIT 28
+                LIMIT 40
                 """,
                 (office_id, tid),
             ).fetchall()
@@ -1152,21 +1155,20 @@ class CritterStore:
                 continue
             sender = str(r["sender"] or "")
             mtype = str(r["msg_type"] or "")
-            # Keep Boss requests and Pip's final reports / substantive answers — skip noisy status chatter
+            # Only user messages and final outcomes are conversation, not crew chatter.
             is_boss = sender.lower() == "boss"
-            is_pip_report = sender == "Pip" and mtype == "final_report"
+            is_pip_report = sender == "Pip" and (mtype == "final_report" or
+                (mtype == "escalation" and r["subject"] == "Run Snag Report"))
             raw = str(r["body"] or "").strip()
-            _noise_prefixes = ("🚀", "🔋", "🛑", "🦉", "⚡", "🧪", "🔍", "💾", "📦", "✅", "🎉", "⚠️", "⬆️", "🧐", "🔄", "Hey ", "Morning everyone")
-            is_pip_chat = sender == "Pip" and mtype == "chat" and not raw.startswith(_noise_prefixes)
-            if not (is_boss or is_pip_report or is_pip_chat):
+            if not (is_boss or is_pip_report):
                 continue
             if not raw:
                 continue
-            # Strip code fences and collapse whitespace for maximum token efficiency
-            compact = " ".join(raw.replace("```", " ").replace("#", "").split())
-            lim = 140 if is_boss else 200
+            # Preserve line breaks, commands and errors. Mark omissions instead of silently losing the end.
+            compact = raw.replace("\r\n", "\n").strip()
+            lim = 700 if is_boss else 1100
             if len(compact) > lim:
-                compact = compact[: lim - 1].rsplit(" ", 1)[0] + "…"
+                compact = compact[:lim // 2] + "\n[... truncated ...]\n" + compact[-(lim // 2 - 21):]
             tag = "Boss" if is_boss else "Pip"
             picked.append(f"- {tag}: {compact}")
 
@@ -1175,12 +1177,16 @@ class CritterStore:
         picked = picked[-max_turns:]
         title = str(t_row["title"]) if t_row else tid
         topic = f" ({t_row['topic']})" if (t_row and t_row["topic"]) else ""
-        header = f"[Recent Group Chat Memory — #{title}{topic}]"
+        header = (f"[Recent Group Chat Memory — #{title}{topic}]\n"
+                  "Past replies may be wrong or outdated; verify current state.")[:max(0, max_chars - 1)]
         lines: list[str] = [header]
         total = len(header)
         for line in reversed(picked):
-            if total + len(line) + 1 > max_chars:
+            available = max_chars - total - 1
+            if available <= 20:
                 break
+            if len(line) > available:
+                line = line[:available - 1] + "…"
             lines.insert(1, line)
             total += len(line) + 1
         return "\n".join(lines) if len(lines) > 1 else ""

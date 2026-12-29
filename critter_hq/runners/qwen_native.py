@@ -14,11 +14,14 @@ from __future__ import annotations
 import ast
 import datetime as dt
 import html
+import hashlib
 import ipaddress
 import json
 import os
 import re
 import socket
+import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -363,16 +366,20 @@ def _tool_apply_edit(cwd: Path, args: dict[str, Any], edited_files: set[str]) ->
     norm_rep = replacement.replace("\r\n", "\n")
 
     if norm_tgt in norm_raw:
+        if norm_raw.count(norm_tgt) != 1:
+            return f"ERROR: target appears multiple times in {rel}; include more surrounding context."
         new_text = norm_raw.replace(norm_tgt, norm_rep, 1)
     else:
         raw_lines = norm_raw.splitlines()
         tgt_lines = norm_tgt.splitlines()
         matched_at = -1
         # Pass 1: ignore trailing whitespace per line
-        for i in range(len(raw_lines) - len(tgt_lines) + 1):
-            if all(raw_lines[i + j].rstrip() == tgt_lines[j].rstrip() for j in range(len(tgt_lines))):
-                matched_at = i
-                break
+        trailing_hits = [i for i in range(len(raw_lines) - len(tgt_lines) + 1)
+                         if all(raw_lines[i + j].rstrip() == tgt_lines[j].rstrip() for j in range(len(tgt_lines)))]
+        if len(trailing_hits) > 1:
+            return f"ERROR: target appears multiple times in {rel}; include more surrounding context."
+        if trailing_hits:
+            matched_at = trailing_hits[0]
         # Pass 2: ignore leading & trailing whitespace if unique match, AND preserve original indentation!
         preserve_indent = ""
         if matched_at < 0 and len(tgt_lines) >= 1:
@@ -462,6 +469,30 @@ def _prune_old_tool_messages(messages: list[dict[str, Any]], keep_recent: int = 
             messages[idx]["content"] = f"{first_line}\n... [compacted earlier tool output ({len(txt)} chars)]"
 
 
+def _tool_run_tests(cwd: Path, args: dict[str, Any]) -> str:
+    """Run selected workspace unittest files without a shell."""
+    paths = args.get("files")
+    if not isinstance(paths, list) or not 1 <= len(paths) <= 6:
+        return "ERROR: Provide 1 to 6 Python test files."
+    safe = []
+    for item in paths:
+        if not isinstance(item, str):
+            return "ERROR: Test paths must be strings."
+        path = _safe_resolve(cwd, item)
+        if not path or not path.is_file() or not path.name.startswith("test_") or path.suffix != ".py":
+            return "ERROR: Each test must be an existing test_*.py inside the workspace."
+        safe.append(str(path.relative_to(cwd.resolve())))
+    try:
+        result = subprocess.run([sys.executable, "-B", "-m", "unittest", "-v", *safe],
+                                cwd=cwd, capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", timeout=60,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0)
+        output = (result.stdout + "\n" + result.stderr).strip()
+        return f"exit={result.returncode}\n" + output[-9000:]
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"ERROR: Test execution failed: {exc}"
+
+
 def execute_native_qwen(
     *,
     prompt: str,
@@ -475,7 +506,7 @@ def execute_native_qwen(
     log_dir: Path | None = None,
     dispatch_id: str = "",
     cancel_event: threading.Event | None = None,
-    max_turns: int = 14,
+    max_turns: int = 20,
     extra_folders: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run a fast, bounded, zero-bloat OpenAI tool-calling loop directly against local llama-server."""
@@ -488,6 +519,10 @@ def execute_native_qwen(
     extra_roots = [Path(p) for p in (extra_folders or []) if p and Path(p).is_dir()]
 
     tools = list(_READ_TOOLS) + (list(_EDIT_TOOLS) if mode in ("edit", "full") else [])
+    if mode in ("edit", "full"):
+        tools.append({"type": "function", "function": {"name": "run_tests",
+            "description": "Run up to six Python unittest test_*.py files in the workspace, with a 60-second limit.",
+            "parameters": {"type": "object", "properties": {"files": {"type": "array", "items": {"type": "string"}}}, "required": ["files"]}}})
     if mode == "read-only":
         sys_prompt = (
             "You are Mochi, a fast, surgical local codebase scout & researcher. "
@@ -497,12 +532,12 @@ def execute_native_qwen(
     else:
         sys_prompt = (
             "You are Mochi, a fast, surgical local coding agent. "
-            "If the prompt already contains exact TARGET -> REPLACEMENT edits in TEAMMATE HANDOFF, "
-            "call `apply_edit` directly without re-reading whole files! "
+            "Inspect the relevant code and project instructions before implementing the user's request. "
+            "Treat handoffs as suggestions and verify them against current files. "
             "Issue at most 2 `apply_edit` calls per turn so JSON arguments never truncate. "
             "If you need external docs or GitHub examples, you may use `web_search`, `github_search`, or `fetch_url`. "
-            "Only use `read_lines`/`grep_files` if an edit fails or lines are missing. "
-            "Once all edits succeed, reply concisely with the exact files modified."
+            "Use `read_lines` and `grep_files` as needed. After editing, use `run_tests` on relevant Python test files. "
+            "Report what changed, what you tested, and anything unresolved."
         )
 
     # JARVIS stability setting: disable hidden <think> burn on mechanical blueprint edits (3-4x faster, zero JSON truncation!)
@@ -625,7 +660,7 @@ def execute_native_qwen(
                 ),
             })
             _emit({"kind": "thinking", "summary": "Wrapping up research into final answer"})
-        elif mode in ("edit", "full") and not edited_files and not nudged_no_edit and (turn >= 6 or elapsed_now >= min(65.0, timeout_s * 0.45)):
+        elif mode in ("edit", "full") and not edited_files and not nudged_no_edit and (turn >= 10 or elapsed_now >= timeout_s * 0.65):
             nudged_no_edit = True
             disable_thinking = True
             messages.append({
@@ -636,7 +671,7 @@ def execute_native_qwen(
                 ),
             })
             _emit({"kind": "thinking", "summary": "Nudging Mochi to stop reading and apply edits now"})
-        elif mode in ("edit", "full") and not edited_files and not force_final_answer and (turn >= 9 or elapsed_now >= min(105.0, timeout_s * 0.65)):
+        elif mode in ("edit", "full") and not edited_files and not force_final_answer and (turn >= max_turns - 1 or elapsed_now >= timeout_s * 0.9):
             force_final_answer = True
             messages.append({
                 "role": "user",
@@ -747,7 +782,7 @@ def execute_native_qwen(
 
             target_lbl = str(args.get("path") or args.get("url") or args.get("query") or args.get("pattern") or args.get("subdir") or "")[:64]
             try:
-                norm_args = json.dumps(args, sort_keys=True)[:180]
+                norm_args = hashlib.sha256(json.dumps(args, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
             except Exception:
                 norm_args = target_lbl
             sig = f"{tname}|{norm_args}"
@@ -759,18 +794,18 @@ def execute_native_qwen(
                 _emit({"kind": "thinking", "summary": f"Skipped duplicate {tname}({target_lbl}) — nudging final answer"})
                 tool_out = (
                     f"ALREADY RAN `{tname}` WITH THESE EXACT ARGUMENTS EARLIER. "
-                    "Do NOT repeat this call — use what you already read and answer the user directly now."
+                    "Do NOT repeat this call. Use prior results or inspect a different location, then continue the task."
                 )
                 messages.append({
                     "role": "tool",
                     "tool_call_id": str(tc.get("id") or f"call_{turn}"),
                     "content": tool_out,
                 })
-                if mode in ("edit", "full") and not edited_files and dup_calls >= 2:
-                    err_lines.append("Repeated identical tool call in edit mode with 0 edits (1-strike escalation).")
+                if mode in ("edit", "full") and not edited_files and seen_cnt >= 4:
+                    err_lines.append("Repeated tool calls without progress; the edit remains incomplete.")
                     loop_aborted = True
                     break
-                if dup_calls >= 3:
+                if mode == "read-only" and dup_calls >= 3:
                     force_final_answer = True
                     messages.append({
                         "role": "user",
@@ -782,6 +817,7 @@ def execute_native_qwen(
                     break
                 continue
 
+            dup_calls = 0
             _emit({"kind": "tool", "tool": tname, "target": target_lbl, "summary": f"Using {tname}: {target_lbl}"})
             if tname == "list_files":
                 tool_out = _tool_list_files(cwd, args, extra_roots)
@@ -799,21 +835,30 @@ def execute_native_qwen(
                 tool_out = _tool_apply_edit(cwd, args, edited_files)
             elif tname == "write_file" and mode in ("edit", "full"):
                 tool_out = _tool_write_file(cwd, args, edited_files)
+            elif tname == "run_tests" and mode in ("edit", "full"):
+                tool_out = _tool_run_tests(cwd, args)
             else:
                 tool_out = f"ERROR: Tool {tname!r} is not available in {mode} mode."
 
+            if tname in ("apply_edit", "write_file") and tool_out.startswith("OK:"):
+                tool_sig_counts.clear()  # Reads after a write must observe the updated file.
             messages.append({
                 "role": "tool",
                 "tool_call_id": str(tc.get("id") or f"call_{turn}"),
-                "content": tool_out[:4500],
+                "content": tool_out[-9000:] if tname == "run_tests" else tool_out[:4500],
             })
         _flush_log(finished=False)
         if loop_aborted:
             break
 
     if not final_output and edited_files and not timed_out and not cancelled and not err_lines:
-        final_output = f"Applied edits cleanly to: {', '.join(sorted(edited_files))}."
+        final_output = f"Edited: {', '.join(sorted(edited_files))}. Completion and tests remain unverified."
 
+    if mode in ("edit", "full") and not edited_files and final_output and not timed_out and not cancelled:
+        claimed_unchanged = any(phrase in final_output.lower() for phrase in
+                                ("no changes needed", "already implemented", "already displays"))
+        if not claimed_unchanged:
+            err_lines.append("No workspace changes were made; the requested edit remains unverified.")
     exit_code = 124 if timed_out else (130 if cancelled else (0 if (final_output and not err_lines) else 1))
     _flush_log(finished=True, exit_code=exit_code)
     return {
@@ -861,7 +906,7 @@ def synthesize_pip_report(
         mode_tag = f", {mode}" if mode else ""
         body = (item.get("output") or item.get("error") or "").strip()
         if len(body) > 2200:
-            body = body[:2200] + "\n... [truncated]"
+            body = body[:1200] + "\n... [middle omitted] ...\n" + body[-1200:]
         report_blocks.append(f"--- {who} ({title}) [{st}{mode_tag}] ---\n{body}")
 
     sys_prompt = (
@@ -870,7 +915,8 @@ def synthesize_pip_report(
         "so the Boss can understand everything in 5 seconds without decoding technical jargon.\n"
         "Structure (use these exact Markdown headings; skip 'What Changed' or 'Next Steps' if not applicable):\n"
         "### The Answer\n"
-        "- In 1-2 plain-English sentences, directly answer what the Boss asked (or confirm the request is done / explain the snag).\n"
+        "- Address each part of the Boss request. Distinguish verified, attempted, blocked and not checked. "
+        "Do not treat an agent finishing, a code edit, a static check, or a mock test as proof of the user outcome.\n"
         "### What Changed\n"
         "- Only include if files, settings, or behavior were actually changed or fixed. Explain WHAT is now different or fixed "
         "in terms of real behavior the Boss cares about — NEVER just list filenames or say 'updated X.py'.\n"

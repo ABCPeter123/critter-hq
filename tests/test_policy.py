@@ -81,6 +81,9 @@ class TestPolicy(unittest.TestCase):
         self.assertFalse(is_read_only_question("improve jarvis's speed and freefalls speed"))
         self.assertFalse(is_read_only_question("can you plan the solution to improve the speed and impement it"))
         self.assertFalse(is_read_only_question("you didnt finish my last prompt, finish it"))
+        self.assertFalse(is_read_only_question("Allow mobile users to access the control"))
+        self.assertFalse(is_read_only_question("Could you allow mobile access?"))
+        self.assertTrue(is_read_only_question("Does this allow mobile access?"))
         from critter_hq.core.policy import is_bug_diagnosis_question
         self.assertTrue(is_bug_diagnosis_question("The UI is mismatched in the floor plan, please check"))
         self.assertTrue(is_bug_diagnosis_question("why is jarvis slow?"))
@@ -121,18 +124,24 @@ class TestPolicy(unittest.TestCase):
         self.assertEqual(select_adaptive_effort("gemini", "edit", "complex", DEFAULT_OFFICE_SETTINGS), "high")
         # Review stays cheap (low on simple/moderate, medium on complex), and Claude stays low/medium
         self.assertEqual(select_adaptive_effort("codex", "review", "moderate", DEFAULT_OFFICE_SETTINGS), "low")
-        self.assertEqual(select_adaptive_effort("codex", "review", "complex", DEFAULT_OFFICE_SETTINGS), "medium")
+        self.assertEqual(select_adaptive_effort("codex", "review", "complex", DEFAULT_OFFICE_SETTINGS), "low")
         self.assertEqual(select_adaptive_effort("claude", "review", "complex", DEFAULT_OFFICE_SETTINGS), "low")
 
         from critter_hq.core.policy import select_adaptive_model
         self.assertEqual(select_adaptive_model("gemini", "edit", "simple", DEFAULT_OFFICE_SETTINGS), "gemini-4-hydrogen")
         self.assertEqual(select_adaptive_model("gemini", "edit", "complex", DEFAULT_OFFICE_SETTINGS), "gemini-helium")
         self.assertEqual(select_adaptive_model("gemini", "edit", "complex", DEFAULT_OFFICE_SETTINGS, escalated=True), "gemini-4-neon")
-        self.assertEqual(select_adaptive_model("codex", "review", "simple", DEFAULT_OFFICE_SETTINGS), "gpt-6.1-terra")
-        self.assertEqual(select_adaptive_model("codex", "edit", "moderate", DEFAULT_OFFICE_SETTINGS), "gpt-6.2-sol")
-        self.assertEqual(select_adaptive_model("codex", "edit", "complex", DEFAULT_OFFICE_SETTINGS), "gpt-6.2-sol")
-        self.assertEqual(select_adaptive_model("codex", "review", "complex", DEFAULT_OFFICE_SETTINGS), "gpt-6.2-sol")
-        self.assertEqual(select_adaptive_model("codex", "edit", "complex", DEFAULT_OFFICE_SETTINGS, escalated=True), "gpt-6.2-astra")
+        self.assertEqual(select_adaptive_model("codex", "review", "simple", DEFAULT_OFFICE_SETTINGS), "gpt-6-luna")
+        self.assertEqual(select_adaptive_model("codex", "edit", "moderate", DEFAULT_OFFICE_SETTINGS), "gpt-6-luna")
+        self.assertEqual(select_adaptive_model("codex", "edit", "complex", DEFAULT_OFFICE_SETTINGS), "gpt-6-luna")
+        self.assertEqual(select_adaptive_model("codex", "review", "complex", DEFAULT_OFFICE_SETTINGS), "gpt-6-luna")
+        self.assertEqual(select_adaptive_model("codex", "edit", "complex", DEFAULT_OFFICE_SETTINGS, escalated=True), "gpt-6-luna")
+
+    def test_automatic_review_uses_low_model_when_high_cost_is_disabled(self) -> None:
+        from critter_hq.core.policy import build_stage_escalation_ladder, DEFAULT_OFFICE_SETTINGS
+        ladder = build_stage_escalation_ladder("review", DEFAULT_OFFICE_SETTINGS, exclude_provider="qwen", allow_high_cost=False)
+        codex = next(item for item in ladder if item["provider"] == "codex")
+        self.assertEqual((codex["model"], codex["effort"]), ("gpt-6-luna", "low"))
 
     def test_quota_guards_cover_all_8_exhaustion_combinations(self) -> None:
         from itertools import product

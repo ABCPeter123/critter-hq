@@ -39,7 +39,7 @@
         <canvas id="officeCanvas" width="1280" height="720" aria-label="Illustrated Cozy Critter Office"></canvas>
         <div class="hover-pill hidden" id="hoverPill"></div>
         <div class="office-meta-chip" id="officeMetaChip">
-          <span id="orchBadge">🦉 Pip: Deterministic (0 tok)</span>
+          <span id="orchBadge">🦉 Pip: Advisor-led</span>
           <span class="sep">·</span>
           <span id="awakeCount">0 awake</span>
           <span id="liveRunChip" class="live-chip hidden">
@@ -183,7 +183,7 @@
         <div class="card-block">
           <div class="block-title">4. Orchestrator Brain</div>
           <div class="mode-pills" id="orchModeGroup">
-            <button type="button" class="mode-pill" data-mode="deterministic">⚡ 0-Token Rules</button>
+            <button type="button" class="mode-pill" data-mode="deterministic">🦉 Auto Advisor</button>
             <button type="button" class="mode-pill" data-mode="llm-qwen">🐹 Qwen Planner</button>
             <button type="button" class="mode-pill" data-mode="llm-gemini">🐰 Gemini Planner</button>
             <button type="button" class="mode-pill" data-mode="llm-terra">🦊 Terra Planner</button>
@@ -274,15 +274,11 @@
               </label>
               <label class="toggle-line">
                 <input id="chkAdaptiveEffort" type="checkbox" checked />
-                <span>Auto-Adaptive Effort (<code>low</code> simple · <code>medium</code> normal · <code>high</code> complex)</span>
+                <span>Adaptive routing for supported tasks (coding pipeline defaults to low effort)</span>
               </label>
               <label class="toggle-line">
                 <input id="chkHighCost" type="checkbox" />
                 <span>Allow Manual High-Cost Overrides (unlocks manual <code>high</code>)</span>
-              </label>
-              <label class="toggle-line">
-                <input id="chkAutoGitPush" type="checkbox" checked />
-                <span>Auto-Commit &amp; Push verified edits to GitHub (skips cache, memory, DBs &amp; &gt;2MB files)</span>
               </label>
             </div>
           </div>

@@ -147,12 +147,10 @@ window.CritterMonitorView = (() => {
       const rngTo = byId("rngTimeout");
       const chkAd = byId("chkAdaptiveEffort");
       const chkHi = byId("chkHighCost");
-      const chkGit = byId("chkAutoGitPush");
       if (document.activeElement !== rngKg) rngKg.value = t.kg_packet_chars;
       if (document.activeElement !== rngTo) rngTo.value = t.task_timeout_s;
       if (chkAd) chkAd.checked = t.adaptive_effort !== false;
       chkHi.checked = Boolean(t.allow_high_cost);
-      if (chkGit) chkGit.checked = t.auto_git_push !== false;
       byId("lblKgChars").textContent = t.kg_packet_chars;
       byId("lblTimeout").textContent = t.task_timeout_s;
     }
@@ -214,7 +212,6 @@ window.CritterMonitorView = (() => {
           task_timeout_s: Number(byId("rngTimeout").value),
           allow_high_cost: byId("chkHighCost").checked,
           adaptive_effort: byId("chkAdaptiveEffort").checked,
-          auto_git_push: byId("chkAutoGitPush").checked,
         },
       };
       await fetch(`/api/offices/${activeOfficeId}/settings`, {
@@ -251,12 +248,10 @@ window.CritterMonitorView = (() => {
     const rngTo = byId("rngTimeout");
     const chkAd = byId("chkAdaptiveEffort");
     const chkHi = byId("chkHighCost");
-    const chkGit = byId("chkAutoGitPush");
     rngKg.addEventListener("input", () => { byId("lblKgChars").textContent = rngKg.value; scheduleSaveTuning(); });
     rngTo.addEventListener("input", () => { byId("lblTimeout").textContent = rngTo.value; scheduleSaveTuning(); });
     if (chkAd) chkAd.addEventListener("change", scheduleSaveTuning);
     chkHi.addEventListener("change", scheduleSaveTuning);
-    if (chkGit) chkGit.addEventListener("change", scheduleSaveTuning);
     byId("btnRefreshMonitor").addEventListener("click", () => refresh(true));
     byId("btnQwenStart").addEventListener("click", () => controlQwenServer("start"));
     byId("btnQwenRestart").addEventListener("click", () => controlQwenServer("restart"));

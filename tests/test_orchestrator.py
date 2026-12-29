@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import tempfile
+import threading
 import unittest
+import json
+from unittest import mock
 from pathlib import Path
 
 from critter_hq.orchestrator.engine import OfficeOrchestrator
@@ -19,7 +22,13 @@ class FakeRunner:
         self.calls.append({"agent": agent, "prompt": prompt, "mode": mode, "effort": effort})
         if agent in self.fail_agents:
             return RunResult(ok=False, agent=agent, model="fake", effort=effort, exit_code=1, duration_s=0.01, output="", stderr_tail="simulated failure")
-        return RunResult(ok=True, agent=agent, model="fake", effort=effort, exit_code=0, duration_s=0.02, output=f"{agent} completed cleanly.")
+        if "central advisor for this run" in prompt:
+            output = "## Objective\nFix the request.\n## Steps\nEdit app.py.\n## Checks\nRun tests.\n## Risks\nCheck regressions."
+        elif "STAGE 5 [review]" in prompt or "STAGE 6 [advisor]" in prompt:
+            output = "APPROVED\nReviewed the requested changes."
+        else:
+            output = f"{agent} completed cleanly."
+        return RunResult(ok=True, agent=agent, model="fake", effort=effort, exit_code=0, duration_s=0.02, output=output)
 
 
 class TestOrchestrator(unittest.TestCase):
@@ -35,6 +44,384 @@ class TestOrchestrator(unittest.TestCase):
     def tearDown(self) -> None:
         self.store.close()
         self.tmp.cleanup()
+
+    def test_reuses_search_and_same_advisor_review_on_unchanged_workspace(self) -> None:
+        from critter_hq.kg.query import build_tier0_search_dossier
+        class ModelRunner(FakeRunner):
+            def execute(self, **kwargs):
+                result = super().execute(**kwargs)
+                result.model = kwargs.get("model") or ""
+                return result
+        runner = ModelRunner()
+        orch = OfficeOrchestrator(self.store, runner=runner)
+        oid = self.office["office_id"]
+        run, _ = orch.plan_tasks(office_id=oid, objective="Fix app.py behavior", mode="edit")
+        with mock.patch("critter_hq.orchestrator.engine.snapshot_worktree", return_value="unchanged"), \
+             mock.patch("critter_hq.orchestrator.engine.build_tier0_search_dossier", wraps=build_tier0_search_dossier) as search:
+            result = orch.execute_run(office_id=oid, run_id=run["run_id"])
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(search.call_count, 1)
+        plan = next(c for c in runner.calls if "central advisor for this run" in str(c["prompt"]))
+        self.assertIn("Workspace evidence (reused)", str(plan["prompt"]))
+        self.assertFalse(any("STAGE 6 [advisor]" in str(c["prompt"]) for c in runner.calls))
+        final = next(t for t in result["tasks"] if t["title"].startswith("[advisor]"))
+        self.assertTrue(final["result_summary"].startswith("APPROVED"))
+
+    def test_workspace_change_forces_fresh_advisor_review(self) -> None:
+        class ModelRunner(FakeRunner):
+            def execute(self, **kwargs):
+                result = super().execute(**kwargs)
+                result.model = kwargs.get("model") or ""
+                return result
+        runner = ModelRunner()
+        orch = OfficeOrchestrator(self.store, runner=runner)
+        oid = self.office["office_id"]
+        run, _ = orch.plan_tasks(office_id=oid, objective="Fix app.py behavior", mode="edit")
+        with mock.patch("critter_hq.orchestrator.engine.snapshot_worktree", side_effect=["a", "a", "a", "b", "b", "c"]):
+            result = orch.execute_run(office_id=oid, run_id=run["run_id"])
+        self.assertEqual(result["status"], "completed")
+        self.assertTrue(any("STAGE 6 [advisor]" in str(c["prompt"]) for c in runner.calls))
+
+    def test_changed_workspace_refreshes_search_before_planning(self) -> None:
+        from critter_hq.kg.query import build_tier0_search_dossier
+        runner = FakeRunner()
+        orch = OfficeOrchestrator(self.store, runner=runner)
+        oid = self.office["office_id"]
+        run, _ = orch.plan_tasks(office_id=oid, objective="Fix app.py behavior", mode="edit")
+        count = 0
+        def snapshot(_workspace):
+            nonlocal count
+            count += 1
+            return "before" if count <= 2 else "after"
+        with mock.patch("critter_hq.orchestrator.engine.snapshot_worktree", side_effect=snapshot), \
+             mock.patch("critter_hq.orchestrator.engine.build_tier0_search_dossier", wraps=build_tier0_search_dossier) as search:
+            result = orch.execute_run(office_id=oid, run_id=run["run_id"])
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(search.call_count, 2)
+        plan = next(c for c in runner.calls if "central advisor for this run" in str(c["prompt"]))
+        self.assertIn("Workspace evidence (refreshed)", str(plan["prompt"]))
+        self.assertNotIn("Teammate handoff — [search]", str(plan["prompt"]))
+
+    def test_unavailable_local_scout_does_not_block_advisor(self) -> None:
+        from critter_hq.runners.cli_runner import HeadlessCLIRunner
+        orch = OfficeOrchestrator(self.store, runner=HeadlessCLIRunner())
+        oid = self.office["office_id"]
+        run, tasks = orch.plan_tasks(office_id=oid, objective="Fix app.py", mode="edit")
+        calls = []
+        def dispatch(**kwargs):
+            calls.append(kwargs)
+            prompt = kwargs["prompt"]
+            if "central advisor for this run" in prompt:
+                output = "## Objective\nFix app\n## Steps\nUpdate app\n## Checks\nTest\n## Risks\nReview"
+            elif "STAGE 5 [review]" in prompt or "STAGE 6 [advisor]" in prompt:
+                output = "APPROVED\nReviewed"
+            else:
+                output = "Analysis or edit completed."
+            return RunResult(ok=True, agent=kwargs["provider"], model=kwargs["model_name"], effort=kwargs["eff_name"],
+                             exit_code=0, duration_s=0.01, output=output)
+        with mock.patch.object(orch, "_dispatch_once", side_effect=dispatch), \
+             mock.patch("critter_hq.orchestrator.engine.try_optional_local_triage", return_value={"ok":False,"error":"LOCAL_BUSY","duration_s":0}) as local:
+            result = orch.execute_run(office_id=oid, run_id=run["run_id"])
+        self.assertEqual(result["status"], "completed")
+        local.assert_called_once()
+        scout = next(t for t in result["tasks"] if t["title"].startswith("[scout] qwen"))
+        self.assertEqual(scout["status"], "failed")
+        plan = next(call for call in calls if "central advisor for this run" in call["prompt"])
+        self.assertIn("LOCAL_BUSY", plan["prompt"])
+        self.assertFalse(any(call["provider"] == "qwen" for call in calls))
+
+    def test_parallel_scouts_feed_advisor_before_single_editor(self) -> None:
+        barrier = threading.Barrier(2, timeout=5)
+        class ParallelRunner(FakeRunner):
+            def execute(self, **kwargs):
+                if "Read-only independent analysis." in kwargs["prompt"]:
+                    barrier.wait()
+                    result = super().execute(**kwargs)
+                    result.output = "SCOUT_" + kwargs["agent"].upper()
+                    return result
+                return super().execute(**kwargs)
+        runner = ParallelRunner()
+        orch = OfficeOrchestrator(self.store, runner=runner)
+        oid = self.office["office_id"]
+        run, tasks = orch.plan_tasks(office_id=oid, objective="Implement app feature", mode="edit")
+        result = orch.execute_run(office_id=oid, run_id=run["run_id"])
+        self.assertEqual(result["status"], "completed")
+        plan = next(c for c in runner.calls if "central advisor for this run" in str(c["prompt"]))
+        self.assertIn("SCOUT_QWEN", plan["prompt"])
+        self.assertIn("SCOUT_GEMINI", plan["prompt"])
+        self.assertEqual(len([t for t in tasks if t["mode"] == "edit"]), 1)
+        self.assertTrue(all(t["mode"] == "read-only" for t in tasks if t["title"].startswith("[scout]")))
+
+    def test_scout_failure_is_visible_to_advisor_without_blocking_core_work(self) -> None:
+        class ScoutFailure(FakeRunner):
+            def execute(self, **kwargs):
+                result = super().execute(**kwargs)
+                if kwargs["agent"] == "gemini" and "Read-only independent analysis." in kwargs["prompt"]:
+                    return RunResult(ok=False, agent="gemini", model="fake", effort="low", exit_code=1,
+                                     duration_s=0, output="", stderr_tail="SCOUT_UNAVAILABLE")
+                return result
+        runner = ScoutFailure()
+        orch = OfficeOrchestrator(self.store, runner=runner)
+        oid = self.office["office_id"]
+        run, _ = orch.plan_tasks(office_id=oid, objective="Implement app feature", mode="edit")
+        result = orch.execute_run(office_id=oid, run_id=run["run_id"])
+        self.assertEqual(result["status"], "completed")
+        plan = next(c for c in runner.calls if "central advisor for this run" in str(c["prompt"]))
+        self.assertIn("SCOUT_UNAVAILABLE", str(plan["prompt"]))
+        scout = next(t for t in result["tasks"] if t["title"].startswith("[scout] gemini"))
+        self.assertEqual(scout["status"], "failed")
+
+    def test_advisor_pipeline_passes_evidence_to_same_advisor(self) -> None:
+        class EvidenceRunner(FakeRunner):
+            def execute(self, **kwargs):
+                result = super().execute(**kwargs)
+                prompt = kwargs["prompt"]
+                if "central advisor for this run" in prompt:
+                    result.output = "## Objective\nComplete objective.\n## Steps\nEDIT_MARKER\n## Checks\nTEST_MARKER\n## Risks\nRISK_MARKER"
+                elif "STAGE 5 [review]" in prompt:
+                    result.output = "APPROVED\nREVIEW_MARKER"
+                elif "STAGE 6 [advisor]" in prompt:
+                    result.output = "APPROVED\nFINAL_MARKER"
+                elif kwargs["mode"] == "edit":
+                    result.output = "IMPLEMENTATION_MARKER"
+                return result
+        runner = EvidenceRunner()
+        orch = OfficeOrchestrator(self.store, runner=runner)
+        oid = self.office["office_id"]
+        run, tasks = orch.plan_tasks(office_id=oid, objective="Fix app.py behavior", mode="edit")
+        result = orch.execute_run(office_id=oid, run_id=run["run_id"])
+        self.assertEqual(result["status"], "completed")
+        plan = next(c for c in runner.calls if "central advisor for this run" in str(c["prompt"]))
+        editor = next(c for c in runner.calls if c["mode"] == "edit")
+        final = next(c for c in runner.calls if "STAGE 6 [advisor]" in str(c["prompt"]))
+        self.assertEqual(plan["agent"], final["agent"])
+        self.assertIn("[search] Workspace evidence", str(plan["prompt"]))
+        self.assertIn("EDIT_MARKER", str(editor["prompt"]))
+        for marker in ("EDIT_MARKER", "IMPLEMENTATION_MARKER", "REVIEW_MARKER", "[test]"):
+            self.assertIn(marker, str(final["prompt"]))
+        self.assertEqual(set(tasks[-1]["deps"]), {t["task_id"] for t in tasks[:-1]})
+
+    def test_single_provider_review_discloses_independence_limit(self) -> None:
+        oid = self.office["office_id"]
+        self.store.update_office_settings(oid, {"providers": {"codex":{"enabled":False}, "gemini":{"enabled":False}, "claude":{"enabled":False}}})
+        runner = FakeRunner()
+        orch = OfficeOrchestrator(self.store, runner=runner)
+        run, _ = orch.plan_tasks(office_id=oid, objective="Fix app.py", mode="edit")
+        result = orch.execute_run(office_id=oid, run_id=run["run_id"])
+        self.assertEqual(result["status"], "completed")
+        review = next(t for t in result["tasks"] if t["title"].startswith("[review]"))
+        self.assertIn("Review independence unavailable", review["result_summary"])
+        final = next(c for c in runner.calls if "STAGE 6 [advisor]" in str(c["prompt"]))
+        self.assertIn("Review independence unavailable", str(final["prompt"]))
+
+    def test_advisor_fallback_keeps_planned_editor_and_separate_reviewer(self) -> None:
+        runner = FakeRunner(fail_agents={"codex"})
+        orch = OfficeOrchestrator(self.store, runner=runner)
+        oid = self.office["office_id"]
+        run, _ = orch.plan_tasks(office_id=oid, objective="Fix app.py", mode="edit")
+        result = orch.execute_run(office_id=oid, run_id=run["run_id"])
+        self.assertEqual(result["status"], "completed")
+        tasks = result["tasks"]
+        plan = next(t for t in tasks if t["title"].startswith("[plan]"))
+        edit = next(t for t in tasks if t["title"].startswith("[edit]"))
+        final = next(t for t in tasks if t["title"].startswith("[advisor]"))
+        self.assertTrue(plan["assigned_agent"].startswith("gemini|"))
+        self.assertTrue(final["assigned_agent"].startswith("gemini|"))
+        self.assertTrue(edit["assigned_agent"].startswith("gemini|"))
+        review = next(t for t in tasks if t["title"].startswith("[review]"))
+        self.assertNotEqual(review["assigned_agent"].split('|')[0], edit["assigned_agent"].split('|')[0])
+
+    def test_unstructured_advisor_plan_never_reaches_editor(self) -> None:
+        class NoPlan(FakeRunner):
+            def execute(self, **kwargs):
+                result = super().execute(**kwargs)
+                if "central advisor for this run" in kwargs["prompt"]:
+                    result.output = "I will handle it."
+                return result
+        runner = NoPlan()
+        orch = OfficeOrchestrator(self.store, runner=runner)
+        oid = self.office["office_id"]
+        run, _ = orch.plan_tasks(office_id=oid, objective="Fix app.py", mode="edit")
+        result = orch.execute_run(office_id=oid, run_id=run["run_id"])
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(any(c["mode"] == "edit" for c in runner.calls))
+        final = next(t for t in result["tasks"] if t["title"].startswith("[advisor]"))
+        self.assertEqual(final["status"], "failed")
+
+    def test_selected_advisor_mode_keeps_advisor_pipeline(self) -> None:
+        oid = self.office["office_id"]
+        self.store.set_orchestrator_mode(oid, "llm-gemini")
+        orch = OfficeOrchestrator(self.store, runner=FakeRunner())
+        _, tasks = orch.plan_tasks(office_id=oid, objective="Fix app.py", mode="edit")
+        self.assertEqual(len(tasks), 7)
+        self.assertTrue(next(t for t in tasks if t["title"].startswith("[plan]"))["assigned_agent"].startswith("gemini|"))
+        self.assertTrue(tasks[-1]["assigned_agent"].startswith("gemini|"))
+        self.assertTrue(tasks[-1]["title"].startswith("[advisor]"))
+
+    def test_paused_codex_does_not_duplicate_fallback_advisor_scout(self) -> None:
+        from critter_hq.runners.cli_runner import HeadlessCLIRunner
+        runner = HeadlessCLIRunner()
+        orch = OfficeOrchestrator(self.store, runner=runner)
+        with mock.patch.object(runner, 'codex_preflight', return_value='Codex paced'):
+            _, tasks = orch.plan_tasks(office_id=self.office['office_id'], objective='Fix a problem', mode='edit')
+        scouts = [t for t in tasks if t['title'].startswith('[scout]')]
+        self.assertEqual([t['assigned_agent'].split('|')[0] for t in scouts], ['qwen'])
+        self.assertTrue(any(t['title'].startswith('[plan]') for t in tasks))
+        self.assertTrue(any(t['title'].startswith('[review]') for t in tasks))
+
+    def test_healthy_distinct_advisor_keeps_parallel_paid_scout(self) -> None:
+        from critter_hq.runners.cli_runner import HeadlessCLIRunner
+        runner = HeadlessCLIRunner()
+        orch = OfficeOrchestrator(self.store, runner=runner)
+        with mock.patch.object(runner, 'codex_preflight', return_value=''):
+            _, tasks = orch.plan_tasks(office_id=self.office['office_id'], objective='Fix a problem', mode='edit')
+        self.assertEqual({t['assigned_agent'].split('|')[0] for t in tasks if t['title'].startswith('[scout]')}, {'qwen', 'gemini'})
+
+    def test_advisor_receives_failed_test_and_cannot_approve(self) -> None:
+        class OptimisticRunner(FakeRunner):
+            pass
+        runner = OptimisticRunner()
+        orch = OfficeOrchestrator(self.store, runner=runner)
+        oid = self.office["office_id"]
+        run, _ = orch.plan_tasks(office_id=oid, objective="Fix app.py behavior", mode="edit")
+        with mock.patch("critter_hq.orchestrator.engine.run_deterministic_test_stage",
+                        return_value={"ok":False, "command":"tests", "output":"FAIL: REGRESSION_MARKER", "duration_s":0}):
+            result = orch.execute_run(office_id=oid, run_id=run["run_id"])
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(any("STAGE 6 [advisor]" in str(c["prompt"]) for c in runner.calls))
+        advisor_task = next(t for t in result["tasks"] if t["title"].startswith("[advisor]"))
+        self.assertEqual(advisor_task["status"], "failed")
+        self.assertIn("REGRESSION_MARKER", advisor_task["error_message"])
+
+    def test_local_test_triage_supplements_raw_failures(self) -> None:
+        from critter_hq.runners.cli_runner import HeadlessCLIRunner
+        orch = OfficeOrchestrator(self.store, runner=HeadlessCLIRunner())
+        oid = self.office["office_id"]
+        run, tasks = orch.plan_tasks(office_id=oid, objective="Fix app.py", mode="edit")
+        test = next(t for t in tasks if t["title"].startswith("[test]"))
+        failure = "FAIL: test_first\n" + "details " * 80 + "\nFAIL: test_second\nAssertionError"
+        checks = [{"ok":False,"command":"tests","output":failure,"duration_s":1},
+                  {"ok":True,"command":"tests","output":"Ran 2 tests\n\nOK","duration_s":1}]
+        fix = RunResult(ok=True, agent="codex", model="fake", effort="low", exit_code=0, duration_s=1, output="fixed")
+        with mock.patch.object(orch, "_dispatch_once", return_value=fix) as dispatch, \
+             mock.patch("critter_hq.orchestrator.engine.run_deterministic_test_stage", side_effect=checks), \
+             mock.patch("critter_hq.orchestrator.engine.try_optional_local_triage", return_value={"ok":True,"output":"LOCAL_HINT"}) as local, \
+             mock.patch("critter_hq.orchestrator.engine.get_git_diff_summary", return_value={"diff":""}):
+            ok = orch._run_test_stage(office_id=oid, workspace=self.ws, task=test, settings=self.office["settings"],
+                                      allow_high_cost=False, timeout_s=600, run_context={"objective":"Fix app.py", "last_editor_provider":"gemini"})
+        self.assertTrue(ok)
+        self.assertEqual(local.call_args.kwargs["timeout_s"], 8)
+        prompt = dispatch.call_args.kwargs["prompt"]
+        self.assertIn("LOCAL_HINT", prompt)
+        self.assertIn("FAIL: test_first", prompt)
+        self.assertIn("FAIL: test_second", prompt)
+        self.assertIn("unverified", prompt)
+
+    def test_test_repair_is_bounded_and_preserves_test_command(self) -> None:
+        runner = FakeRunner()
+        orch = OfficeOrchestrator(self.store, runner=runner)
+        oid = self.office["office_id"]
+        run, tasks = orch.plan_tasks(office_id=oid, objective="Fix app.py", mode="edit")
+        test = next(t for t in tasks if t["title"].startswith("[test]"))
+        fix = RunResult(ok=True, agent="codex", model="fake", effort="low", exit_code=0,
+                        duration_s=1, output="fixed")
+        checks = [{"ok":False,"command":"python -m unittest test_app","output":"FAIL: regression","duration_s":1},
+                  {"ok":True,"command":"python -m unittest test_app","output":"Ran 2 tests\n\nOK","duration_s":1}]
+        with mock.patch.object(orch, "_dispatch_once", return_value=fix) as dispatch, \
+             mock.patch("critter_hq.orchestrator.engine.run_deterministic_test_stage", side_effect=checks), \
+             mock.patch("critter_hq.orchestrator.engine.get_git_diff_summary", return_value={"diff":""}):
+            ok = orch._run_test_stage(office_id=oid, workspace=self.ws, task=test, settings=self.office["settings"],
+                                      allow_high_cost=False, timeout_s=600, run_context={"objective":"Fix app.py", "last_editor_provider":"gemini"})
+        self.assertTrue(ok)
+        self.assertEqual(dispatch.call_args.kwargs["timeout_s"], 150)
+        self.assertIn("python -m unittest test_app", self.store.get_task(test["task_id"])["result_summary"])
+
+    def test_report_is_brief_and_preserves_critical_outcome(self) -> None:
+        orch = OfficeOrchestrator(self.store, runner=FakeRunner())
+        report = orch._compose_pip_final_report(
+            objective="Correct the destination and verify it on screen",
+            tasks=[{"title":"[test] Checks", "status":"completed", "result_summary":"Ran 65 tests in 3s\n\nOK"},
+                   {"title":"[advisor] Final", "status":"failed", "error_message":
+                    "CHANGES_REQUIRED: The destination is empty.\n" + "background detail " * 200 +
+                    "\nNext steps: Fill the destination and verify it."}],
+            succeeded=False, settings=self.office["settings"])
+        self.assertIn("Incomplete", report)
+        self.assertIn("destination is empty", report)
+        self.assertIn("65 automated tests passed", report)
+        self.assertIn("Fill the destination", report)
+        self.assertNotIn("background detail", report)
+        self.assertLess(len(report), 500)
+
+    def test_report_explains_multiple_changes_and_limits_without_file_lists(self) -> None:
+        orch = OfficeOrchestrator(self.store, runner=FakeRunner())
+        report = orch._compose_pip_final_report(objective="Improve calls", succeeded=True, settings=self.office["settings"], tasks=[
+            {"title": "[edit] Calls", "status": "completed", "result_summary":
+             "## What changed\n- Calls can now start with your confirmation.\n- Jarvis can process live call audio.\n"
+             "## Verification\n- Eight simulated calls passed.\n## Remaining\n- A real phone call has not been tested."},
+            {"title": "[test] Checks", "status": "completed", "result_summary": "Ran 8 tests in 1s\n\nOK"},
+            {"title": "[advisor] Final", "status": "completed", "result_summary": "APPROVED\nThe requested controls are implemented."},
+        ])
+        self.assertIn("Calls can now start with your confirmation", report)
+        self.assertIn("Jarvis can process live call audio", report)
+        self.assertIn("8 automated tests passed", report)
+        self.assertIn("A real phone call has not been tested", report)
+        self.assertLess(len(report), 1000)
+
+    def test_incomplete_report_explains_work_and_remaining_blockers(self) -> None:
+        orch = OfficeOrchestrator(self.store, runner=FakeRunner())
+        report = orch._compose_pip_final_report(objective="Improve calls", succeeded=False, settings=self.office["settings"], tasks=[
+            {"title": "[edit] Calls", "status": "completed", "result_summary":
+             "## What changed\n- Added call controls for approved contacts.\n- Added support for live audio."},
+            {"title": "[test] Checks", "status": "completed", "result_summary": "Ran 8 tests in 1s\n\nOK"},
+            {"title": "[review] Calls", "status": "failed", "error_message":
+             "CHANGES_REQUIRED:\n- Real calls cannot reach the service.\n- The caller is not verified.\nNext steps: Connect the service."},
+            {"title": "[advisor] Final", "status": "failed", "error_message": "Review did not pass; advisor decision reuses the recorded findings."},
+        ])
+        self.assertIn("Incomplete", report)
+        self.assertIn("Added call controls", report)
+        self.assertIn("Added support for live audio", report)
+        self.assertIn("Real calls cannot reach", report)
+        self.assertIn("caller is not verified", report)
+        self.assertIn("8 automated tests passed", report)
+
+    def test_report_handles_legacy_file_oriented_changes_and_missing_details(self) -> None:
+        orch = OfficeOrchestrator(self.store, runner=FakeRunner())
+        legacy = orch._compose_pip_final_report(objective="Enable calls", succeeded=True, settings=self.office["settings"], tasks=[
+            {"title": "[edit] Calls", "status": "completed", "result_summary":
+             "Implemented live audio for outbound calls.\n\n### Changes\n- **[jarvis_phone.py](file:///E:/jarvis_phone.py)**:\n  - Updated a class."},
+            {"title": "[review] Calls", "status": "completed", "result_summary": "APPROVED\nThe change is supported."},
+        ])
+        self.assertIn("Implemented live audio for outbound calls", legacy)
+        self.assertNotIn("jarvis_phone.py", legacy)
+        missing = orch._compose_pip_final_report(objective="Enable calls", succeeded=True, settings=self.office["settings"], tasks=[
+            {"title": "[edit] Calls", "status": "completed", "result_summary": ""},
+            {"title": "[review] Calls", "status": "completed", "result_summary": "APPROVED\nReviewed."},
+        ])
+        self.assertIn("did not provide a clear summary", missing)
+
+    def test_report_prioritizes_actual_blocker_after_positive_first_sentence(self) -> None:
+        orch = OfficeOrchestrator(self.store, runner=FakeRunner())
+        report = orch._compose_pip_final_report(objective="Enable calls", succeeded=False, settings=self.office["settings"], tasks=[
+            {"title": "[review] Calls", "status": "failed", "error_message":
+             "CHANGES_REQUIRED:\n- Controls exist in [phone.py](E:/phone.py:10). Real calls cannot reach the service.\n"
+             "- Audio handling exists in [phone.py](E:/phone.py:20). Voice replies are not connected.\n"
+             "Next steps: Connect the service."},
+            {"title": "[advisor] Final", "status": "failed", "error_message": "Review did not pass; advisor decision reuses the recorded findings."},
+        ])
+        self.assertIn("Real calls cannot reach the service", report)
+        self.assertIn("Voice replies are not connected", report)
+        self.assertNotIn("phone.py", report)
+        self.assertIn("Connect the service", report)
+
+    def test_report_keeps_context_for_a_dependent_blocker_sentence(self) -> None:
+        orch = OfficeOrchestrator(self.store, runner=FakeRunner())
+        report = orch._compose_pip_final_report(objective="Enable voice", succeeded=False, settings=self.office["settings"], tasks=[
+            {"title": "[review] Voice", "status": "failed", "error_message":
+             "CHANGES_REQUIRED:\n- Voice assets are optional. Without them, replies cannot be heard.\n"
+             "Next steps: Install voice assets; run a live call."},
+        ])
+        self.assertIn("Voice assets are optional. Without them, replies cannot be heard.", report)
+        self.assertIn("**Next:** Install voice assets", report)
 
     def test_single_agent_keeps_other_creatures_sleeping(self) -> None:
         runner = FakeRunner()
@@ -55,6 +442,307 @@ class TestOrchestrator(unittest.TestCase):
         pip_records = [m for m in self.store.list_messages(oid, limit=20) if m["sender"] == "Pip"]
         self.assertTrue(any("Hey Mochi" in m["body"] and "can you grab this one?" in m["body"] for m in pip_records))
         self.assertTrue(any(m["msg_type"] == "final_report" for m in pip_records))
+
+    def test_review_without_verdict_is_not_success(self) -> None:
+        class VagueReview(FakeRunner):
+            def execute(self, **kwargs):
+                result = super().execute(**kwargs)
+                if "STAGE 5 [review]" in kwargs["prompt"]:
+                    result.output = "Looks fine, but I did not check the requested behavior."
+                return result
+        orch = OfficeOrchestrator(self.store, runner=VagueReview())
+        run, _ = orch.plan_tasks(office_id=self.office["office_id"], objective="Fix app.py", mode="edit")
+        result = orch.execute_run(office_id=self.office["office_id"], run_id=run["run_id"])
+        self.assertEqual(result["status"], "failed")
+        self.assertTrue(any("no explicit verdict" in t.get("error_message", "") for t in result["tasks"]))
+
+    def test_approval_with_unwired_requirement_cannot_complete(self) -> None:
+        class ContradictoryReviewer(FakeRunner):
+            def execute(self, **kwargs):
+                result = super().execute(**kwargs)
+                if "STAGE 5 [review]" in kwargs["prompt"]:
+                    result.output = ("APPROVED\nThe call controls exist.\n"
+                                     "## Remaining Notes / Next Steps\n- Browser microphone is not wired to the call.\n"
+                                     "- A real phone call was not tested.")
+                return result
+        runner = ContradictoryReviewer()
+        orch = OfficeOrchestrator(self.store, runner=runner)
+        oid = self.office["office_id"]
+        run, _ = orch.plan_tasks(office_id=oid, objective="Implement calling with microphone", mode="edit")
+        result = orch.execute_run(office_id=oid, run_id=run["run_id"])
+        self.assertEqual(result["status"], "failed")
+        review = next(t for t in result["tasks"] if t["title"].startswith("[review]"))
+        self.assertIn("not wired", review["error_message"])
+
+    def test_approval_guard_ignores_clear_empty_notes_but_detects_mixed_claims(self) -> None:
+        from critter_hq.orchestrator.engine import _unresolved_approval
+        self.assertEqual(_unresolved_approval("APPROVED\n## Remaining\n- None."), "")
+        self.assertIn("not wired", _unresolved_approval(
+            "APPROVED\n## Remaining\n- No known issues, but audio is not wired."))
+        self.assertIn("not been performed", _unresolved_approval(
+            "APPROVED\n**Verification:** Automated tests passed. However, end-to-end verification on a physical phone has not been performed yet."))
+        self.assertEqual(_unresolved_approval("APPROVED\nTests were performed. No remaining work."), "")
+
+    def test_failed_report_separates_verified_work_from_unverified_and_next_step(self) -> None:
+        orch = OfficeOrchestrator(self.store, runner=FakeRunner())
+        raw = ("CHANGES_REQUIRED: Live verification has not been performed.\n"
+               "### What is verified\n- Mobile UI has been implemented.\n- Automated tests passed.\n"
+               "### What remains unverified\n- The real phone has not been tested.\n"
+               "### Next steps\n1. Connect the phone and test the mobile panel.\n")
+        report = orch._compose_pip_final_report(objective="Mobile control", succeeded=False, settings={}, tasks=[
+            {"title": "[edit] Mobile", "mode": "edit", "status": "completed", "result_summary": "## What changed\n- Added a mobile menu."},
+            {"title": "[advisor] Final", "status": "failed", "error_message": raw},
+        ])
+        self.assertIn("real phone has not been tested", report)
+        self.assertIn("Connect the phone and test", report)
+        unresolved = report.split("**Still unresolved:**", 1)[-1].split("**Next:**", 1)[0]
+        self.assertNotIn("Automated tests passed", unresolved)
+        self.assertNotIn("Mobile UI has been implemented", unresolved)
+
+    def test_reviewer_fallback_does_not_return_to_editor(self) -> None:
+        class ReviewFailure(FakeRunner):
+            def execute(self, **kwargs):
+                if kwargs['agent'] == 'codex' and 'STAGE 5 [review]' in kwargs['prompt']:
+                    self.calls.append(kwargs)
+                    return RunResult(False, 'codex', 'gpt-6-luna', 'low', 1, 0, '', 'unavailable')
+                return super().execute(**kwargs)
+        runner = ReviewFailure()
+        orch = OfficeOrchestrator(self.store, runner=runner)
+        oid = self.office["office_id"]
+        run, _ = orch.plan_tasks(office_id=oid, objective="Implement a feature", mode="edit")
+        result = orch.execute_run(office_id=oid, run_id=run["run_id"])
+        editor = next(t for t in result["tasks"] if t["title"].startswith("[edit]"))
+        review = next(t for t in result["tasks"] if t["title"].startswith("[review]"))
+        self.assertEqual(editor["assigned_agent"].split('|')[0], 'gemini')
+        # The active editor is excluded even when the preferred reviewer fails.
+        self.assertNotEqual(review["assigned_agent"].split('|')[0], editor["assigned_agent"].split('|')[0])
+
+    def test_review_fix_needs_independent_recheck(self) -> None:
+        from critter_hq.runners.cli_runner import HeadlessCLIRunner
+        orch = OfficeOrchestrator(self.store, runner=HeadlessCLIRunner())
+        oid = self.office["office_id"]
+        run, tasks = orch.plan_tasks(office_id=oid, objective="Fix destination", mode="edit")
+        task = next(t for t in tasks if t["title"].startswith("[review]"))
+        def outcome(output, agent="codex"):
+            return RunResult(ok=True, agent=agent, model="fake", effort="low", exit_code=0,
+                             duration_s=0.01, output=output)
+        responses = [outcome("CHANGES_REQUIRED: destination remains empty"),
+                     outcome("Filled destination", "qwen"), outcome("CHANGES_REQUIRED: no live verification"),
+                     RunResult(ok=False, agent="gemini", model="fake", effort="low", exit_code=1,
+                               duration_s=0.01, output="", stderr_tail="could not fix")]
+        with mock.patch.object(orch, "_dispatch_once", side_effect=responses) as dispatch, \
+             mock.patch("critter_hq.orchestrator.engine.run_deterministic_test_stage",
+                        return_value={"ok": True, "command": "static", "output": "passed", "duration_s": 0}), \
+             mock.patch("critter_hq.orchestrator.engine.get_git_diff_summary",
+                        return_value={"changed_files": ["app.py"], "diff": "diff"}):
+            ok = orch._run_single_task(office_id=oid, workspace=self.ws, task=task, presence_id="codex",
+                is_ephemeral=False, by_id={t['task_id']: t for t in tasks}, settings=self.office["settings"], effort_override=None,
+                allow_high_cost=False, timeout_s=10,
+                run_context={"objective": "Fix destination", "last_editor_provider": "qwen"})
+        self.assertFalse(ok)
+        self.assertEqual(dispatch.call_count, 3)
+        self.assertEqual(dispatch.call_args_list[2].kwargs["mode"], "read-only")
+        self.assertIn("no live verification", next(t for t in self.store.list_tasks(oid, run_id=run["run_id"]) if t["task_id"] == task["task_id"])["error_message"])
+
+    def test_review_repair_receives_previous_failing_test(self) -> None:
+        from critter_hq.runners.cli_runner import HeadlessCLIRunner
+        orch = OfficeOrchestrator(self.store, runner=HeadlessCLIRunner())
+        oid = self.office["office_id"]
+        run, tasks = orch.plan_tasks(office_id=oid, objective="Fix destination", mode="edit")
+        def result(ok, output, agent):
+            return RunResult(ok=ok, agent=agent, model="fake", effort="low", exit_code=0 if ok else 1,
+                             duration_s=0.01, output=output, stderr_tail="" if ok else "could not fix")
+        with mock.patch.object(orch, "_dispatch_once", side_effect=[result(True,"CHANGES_REQUIRED: bug","codex"),
+                result(True,"applied repair","qwen"), result(False,"","gemini")]) as dispatch, \
+             mock.patch("critter_hq.orchestrator.engine.run_deterministic_test_stage",
+                        return_value={"ok": False, "command": "tests", "output": "FAIL: regression in save button", "duration_s": 0}), \
+             mock.patch("critter_hq.orchestrator.engine.get_git_diff_summary", return_value={"changed_files":[],"diff":""}):
+            ok = orch._run_single_task(office_id=oid, workspace=self.ws, task=next(t for t in tasks if t["title"].startswith("[review]")), presence_id="codex",
+                 is_ephemeral=False, by_id={t['task_id']: t for t in tasks}, settings=self.office["settings"], effort_override=None,
+                 allow_high_cost=False, timeout_s=10, run_context={"objective":"Fix destination"})
+        self.assertFalse(ok)
+        self.assertEqual(dispatch.call_count, 2)
+        failed = next(t for t in self.store.list_tasks(oid, run_id=run["run_id"]) if t["title"].startswith("[review]"))
+        self.assertIn("regression in save button", failed["error_message"])
+
+    def test_read_only_review_cannot_launch_repair(self) -> None:
+        from critter_hq.runners.cli_runner import HeadlessCLIRunner
+        orch = OfficeOrchestrator(self.store, runner=HeadlessCLIRunner())
+        oid = self.office['office_id']
+        run = self.store.create_run(oid, 'Review the code')
+        task = self.store.create_task(run_id=run['run_id'], office_id=oid, title='[review] Code',
+            prompt='Review', assigned_agent='codex|gpt-6-luna|low', mode='read-only')
+        response = RunResult(True, 'codex', 'gpt-6-luna', 'low', 0, 0, 'CHANGES_REQUIRED: button is broken')
+        with mock.patch.object(orch, '_dispatch_once', return_value=response) as dispatch:
+            ok = orch._run_single_task(office_id=oid, workspace=self.ws, task=task, presence_id='codex',
+                is_ephemeral=False, by_id={task['task_id']: task}, settings=self.office['settings'],
+                effort_override=None, allow_high_cost=False, timeout_s=10, run_context={})
+        self.assertFalse(ok)
+        self.assertEqual(dispatch.call_count, 1)
+        self.assertIn('button is broken', self.store.get_task(task['task_id'])['error_message'])
+
+    def test_five_stage_cannot_silently_override_read_only(self) -> None:
+        oid = self.office['office_id']
+        before = self.store.conn.execute('SELECT COUNT(*) FROM runs WHERE office_id=?', (oid,)).fetchone()[0]
+        with self.assertRaisesRegex(ValueError, 'needs edit mode'):
+            OfficeOrchestrator(self.store, runner=FakeRunner()).plan_tasks(
+                office_id=oid, objective='Review code', strategy='5-stage', mode='read-only')
+        after = self.store.conn.execute('SELECT COUNT(*) FROM runs WHERE office_id=?', (oid,)).fetchone()[0]
+        self.assertEqual(before, after)
+
+    def test_advisor_repairs_actionable_issue_and_checks_again(self) -> None:
+        from critter_hq.runners.cli_runner import HeadlessCLIRunner
+        orch = OfficeOrchestrator(self.store, runner=HeadlessCLIRunner())
+        oid = self.office['office_id']
+        run, tasks = orch.plan_tasks(office_id=oid, objective='Fix destination', mode='edit')
+        task = next(t for t in tasks if t['title'].startswith('[advisor]'))
+        by_id = {t['task_id']: t for t in tasks}
+        def outcome(output, agent='codex'):
+            return RunResult(True, agent, 'fake', 'low', 0, 0, output)
+        with mock.patch.object(orch, '_dispatch_once', side_effect=[outcome('CHANGES_REQUIRED: button is broken'),
+                 outcome('Fixed button', 'gemini'), outcome('APPROVED\nVerified the button.')]) as dispatch, \
+             mock.patch('critter_hq.orchestrator.engine.run_deterministic_test_stage',
+                 return_value={'ok': True, 'command': 'tests', 'output': 'OK', 'duration_s': 0}), \
+             mock.patch('critter_hq.orchestrator.engine.get_git_diff_summary', return_value={'changed_files': [], 'diff': ''}):
+            ok = orch._run_single_task(office_id=oid, workspace=self.ws, task=task, presence_id='codex',
+                is_ephemeral=False, by_id=by_id, settings=self.office['settings'], effort_override=None,
+                allow_high_cost=False, timeout_s=10, run_context={'objective': 'Fix destination'})
+        self.assertTrue(ok)
+        self.assertEqual([call.kwargs['mode'] for call in dispatch.call_args_list], ['read-only', 'edit', 'read-only'])
+
+    def test_advisor_does_not_spend_on_repair_when_only_phone_testing_is_missing(self) -> None:
+        from critter_hq.runners.cli_runner import HeadlessCLIRunner
+        orch = OfficeOrchestrator(self.store, runner=HeadlessCLIRunner())
+        oid = self.office['office_id']
+        _, tasks = orch.plan_tasks(office_id=oid, objective='Implement mobile access', mode='edit')
+        task = next(t for t in tasks if t['title'].startswith('[advisor]'))
+        response = RunResult(True, 'codex', 'fake', 'low', 0, 0,
+                             'CHANGES_REQUIRED: Testing on a physical phone has not been performed.')
+        with mock.patch.object(orch, '_dispatch_once', return_value=response) as dispatch:
+            ok = orch._run_single_task(office_id=oid, workspace=self.ws, task=task, presence_id='codex',
+                is_ephemeral=False, by_id={t['task_id']: t for t in tasks}, settings=self.office['settings'],
+                effort_override=None, allow_high_cost=False, timeout_s=10, run_context={})
+        self.assertFalse(ok)
+        self.assertEqual(dispatch.call_count, 1)
+
+    def test_stop_during_repair_does_not_start_retest_or_review(self) -> None:
+        from critter_hq.runners.cli_runner import HeadlessCLIRunner
+        orch = OfficeOrchestrator(self.store, runner=HeadlessCLIRunner())
+        oid = self.office['office_id']
+        _, tasks = orch.plan_tasks(office_id=oid, objective='Fix destination', mode='edit')
+        task = next(t for t in tasks if t['title'].startswith('[review]'))
+        def dispatch(**kwargs):
+            if kwargs['mode'] == 'edit':
+                orch.stop_office_runs(oid)
+                return RunResult(True, 'gemini', 'fake', 'low', 0, 0, 'Partial fix')
+            return RunResult(True, 'codex', 'fake', 'low', 0, 0, 'CHANGES_REQUIRED: button is broken')
+        with mock.patch.object(orch, '_dispatch_once', side_effect=dispatch) as dispatch_mock, \
+             mock.patch('critter_hq.orchestrator.engine.run_deterministic_test_stage') as check:
+            ok = orch._run_single_task(office_id=oid, workspace=self.ws, task=task, presence_id='codex',
+                is_ephemeral=False, by_id={t['task_id']: t for t in tasks}, settings=self.office['settings'],
+                effort_override=None, allow_high_cost=False, timeout_s=10, run_context={})
+        self.assertFalse(ok)
+        self.assertEqual(dispatch_mock.call_count, 2)
+        check.assert_not_called()
+
+    def test_contradictory_recheck_cannot_approve_repair(self) -> None:
+        from critter_hq.runners.cli_runner import HeadlessCLIRunner
+        orch = OfficeOrchestrator(self.store, runner=HeadlessCLIRunner())
+        oid = self.office['office_id']
+        run, tasks = orch.plan_tasks(office_id=oid, objective='Fix destination', mode='edit')
+        task = next(t for t in tasks if t['title'].startswith('[review]'))
+        def outcome(output, agent='codex'):
+            return RunResult(True, agent, 'fake', 'low', 0, 0, output)
+        with mock.patch.object(orch, '_dispatch_once', side_effect=[outcome('CHANGES_REQUIRED: button is broken'),
+                 outcome('Fixed button', 'gemini'), outcome('APPROVED\nThe real device has not been tested.')]), \
+             mock.patch('critter_hq.orchestrator.engine.run_deterministic_test_stage',
+                 return_value={'ok': True, 'command': 'tests', 'output': 'OK', 'duration_s': 0}), \
+             mock.patch('critter_hq.orchestrator.engine.get_git_diff_summary', return_value={'changed_files': [], 'diff': ''}):
+            ok = orch._run_single_task(office_id=oid, workspace=self.ws, task=task, presence_id='codex',
+                is_ephemeral=False, by_id={t['task_id']: t for t in tasks}, settings=self.office['settings'],
+                effort_override=None, allow_high_cost=False, timeout_s=10, run_context={'objective': 'Fix destination'})
+        self.assertFalse(ok)
+        self.assertIn('not been tested', self.store.get_task(task['task_id'])['error_message'])
+
+    def test_full_pipeline_repairs_a_real_behavioral_gap(self) -> None:
+        """Exercise the scheduler, real file writes, real tests, and bounded review loop without model spend."""
+        from critter_hq.runners.cli_runner import HeadlessCLIRunner
+        app = self.ws / 'app.py'
+        app.write_text("def can_use(role):\n    return role == 'desktop'\n", encoding='utf-8')
+        (self.ws / 'test_app.py').write_text(
+            "import unittest\nfrom app import can_use\n"
+            "class AccessTests(unittest.TestCase):\n"
+            " def test_desktop_remains_allowed(self): self.assertTrue(can_use('desktop'))\n", encoding='utf-8')
+        orch = OfficeOrchestrator(self.store, runner=HeadlessCLIRunner())
+        oid = self.office['office_id']
+        run, _ = orch.plan_tasks(office_id=oid, objective='Allow mobile users to access the control', mode='edit')
+        calls = []
+        def dispatch(**kwargs):
+            prompt = kwargs['prompt']
+            calls.append((kwargs['provider'], kwargs['mode'], prompt))
+            if 'Address these exact blocking review issues' in prompt:
+                app.write_text("def can_use(role):\n    return role in ('desktop', 'mobile')\n", encoding='utf-8')
+                output = 'Enabled mobile access.'
+            elif 'Independently re-review' in prompt:
+                output = 'APPROVED\nVerified mobile and desktop are allowed.' if "'mobile'" in app.read_text() else 'CHANGES_REQUIRED: mobile access is broken'
+            elif 'STAGE 5 [review]' in prompt:
+                output = 'CHANGES_REQUIRED: mobile access is broken. The endpoint rejects mobile users.'
+            elif 'STAGE 6 [advisor]' in prompt:
+                output = 'APPROVED\nMobile access is verified.'
+            elif 'central advisor for this run' in prompt:
+                output = '## Objective\nAllow mobile.\n## Steps\nImplement access.\n## Checks\nTest access.\n## Risks\nKeep desktop working.'
+            elif kwargs['mode'] == 'edit':
+                app.write_text("def can_use(role):\n    return role == 'desktop'\n", encoding='utf-8')
+                output = '## What changed\n- Updated access.\n## Verification\n- Desktop test.\n## Remaining\n- None.'
+            else:
+                output = 'Existing desktop access is restricted.'
+            return RunResult(True, kwargs['provider'], kwargs['model_name'], kwargs['eff_name'], 0, 0.01, output)
+        with mock.patch.object(orch, '_dispatch_once', side_effect=dispatch), \
+             mock.patch('critter_hq.orchestrator.engine.try_optional_local_triage', return_value={'ok': False, 'error': 'unavailable', 'duration_s': 0}):
+            result = orch.execute_run(office_id=oid, run_id=run['run_id'])
+        self.assertEqual(result['status'], 'completed')
+        namespace = {}
+        exec(app.read_text(encoding='utf-8'), namespace)
+        self.assertTrue(namespace['can_use']('desktop'))
+        self.assertTrue(namespace['can_use']('mobile'))
+        self.assertTrue(any('Address these exact blocking review issues' in call[2] for call in calls))
+        self.assertTrue(any('Independently re-review' in call[2] for call in calls))
+
+    def test_stop_does_not_start_fallback_or_overwrite_cancelled_status(self) -> None:
+        class StopRunner(FakeRunner):
+            def execute(self, **kwargs):
+                self.calls.append(kwargs)
+                orch.stop_office_runs(oid)
+                return RunResult(ok=False, agent=kwargs["agent"], model="fake", effort="local",
+                                 exit_code=130, duration_s=0, output="", stderr_tail="Stopped by Boss.")
+        runner = StopRunner()
+        orch = OfficeOrchestrator(self.store, runner=runner)
+        oid = self.office["office_id"]
+        run, _ = orch.plan_tasks(office_id=oid, objective="rename label", strategy="qwen-only", mode="edit")
+        result = orch.execute_run(office_id=oid, run_id=run["run_id"])
+        self.assertEqual(result["status"], "cancelled")
+        self.assertEqual(len(runner.calls), 1)
+        self.assertTrue(all(t["status"] in ("completed", "cancelled") for t in result["tasks"]))
+
+    def test_edits_use_low_effort_paid_worker_with_local_fallback(self) -> None:
+        orch = OfficeOrchestrator(self.store, runner=FakeRunner())
+        oid = self.office["office_id"]
+        _, complex_tasks = orch.plan_tasks(office_id=oid, objective="Add phone call capabilities to Jarvis and integrate microphone audio", mode="edit")
+        self.assertTrue(next(t for t in complex_tasks if t["title"].startswith("[edit]"))["assigned_agent"].startswith("gemini|"))
+        self.assertTrue(next(t for t in complex_tasks if t["title"].startswith("[edit]"))["assigned_agent"].endswith(("|medium", "|high")))
+        _, simple_tasks = orch.plan_tasks(office_id=oid, objective="rename label", mode="edit")
+        self.assertTrue(next(t for t in simple_tasks if t["title"].startswith("[edit]"))["assigned_agent"].startswith("gemini|"))
+        self.assertTrue(next(t for t in simple_tasks if t["title"].startswith("[edit]"))["assigned_agent"].endswith("|low"))
+        self.store.update_office_settings(oid, {"providers": {"gemini": {"enabled": False}, "codex": {"enabled": False}}})
+        _, fallback_tasks = orch.plan_tasks(office_id=oid, objective="rename label", mode="edit")
+        self.assertTrue(next(t for t in fallback_tasks if t["title"].startswith("[edit]"))["assigned_agent"].startswith("qwen|"))
+
+    def test_auto_read_only_review_starts_paid_without_local_delay(self) -> None:
+        orch = OfficeOrchestrator(self.store, runner=FakeRunner())
+        _, tasks = orch.plan_tasks(office_id=self.office["office_id"], objective="Review this implementation", mode="read-only")
+        self.assertEqual(len(tasks), 1)
+        self.assertTrue(tasks[0]["assigned_agent"].startswith("codex|"))
+        self.assertTrue(tasks[0]["assigned_agent"].endswith("|low"))
 
     def test_chain_hands_upstream_output_to_reviewer(self) -> None:
         runner = FakeRunner()
@@ -120,17 +808,16 @@ class TestOrchestrator(unittest.TestCase):
             strategy="auto",
             mode="edit",
         )
-        # Fast Turbo Paid-First Pipeline for default 'auto' edits:
-        # Wave 1: [edit] directly on cheapest fast agent (Nova/Gemini) with Tier-0 KG slices
+        # Default edits start locally, then run tests and an independent review.
+        # Wave 1: [edit] with local Qwen
         # Wave 2: [test] orchestrator (0-token fast targeted CI)
         # Wave 3: [review] independent verifier (Bolt/Codex) — keeping scarce Claude in reserve!
         titles = [t["title"] for t in tasks]
-        self.assertEqual(len(tasks), 3)
-        self.assertTrue(titles[0].startswith("[edit]"))
-        self.assertTrue(titles[1].startswith("[test]"))
-        self.assertTrue(titles[2].startswith("[review]"))
-        edit_prov = tasks[0]["assigned_agent"].split("|")[0]
-        rev_prov = tasks[2]["assigned_agent"].split("|")[0]
+        self.assertEqual(len(tasks), 8)
+        self.assertEqual([title.split("]")[0] + "]" for title in titles],
+                         ["[search]", "[scout]", "[scout]", "[plan]", "[edit]", "[test]", "[review]", "[advisor]"])
+        edit_prov = next(t for t in tasks if t["title"].startswith("[edit]"))["assigned_agent"].split("|")[0]
+        rev_prov = next(t for t in tasks if t["title"].startswith("[review]"))["assigned_agent"].split("|")[0]
         self.assertEqual(edit_prov, "gemini")
         self.assertEqual(rev_prov, "codex")
 
@@ -148,7 +835,7 @@ class TestOrchestrator(unittest.TestCase):
             mode="edit",
         )
         wave1_agents = {t["assigned_agent"].split("|")[0] for t in tasks_5 if not t["deps"]}
-        self.assertEqual(wave1_agents, {"qwen", "gemini", "codex"})
+        self.assertEqual(wave1_agents, {"orchestrator", "qwen", "gemini"})
 
         # Pure questions auto-downgrade to a single fast read-only answer even when UI mode is 'edit'!
         run_q, tasks_q = orch.plan_tasks(
@@ -163,7 +850,7 @@ class TestOrchestrator(unittest.TestCase):
 
     def test_5stage_edit_escalates_automatically_when_mochi_fails(self) -> None:
         # Simulate Mochi (qwen) failing — Pip must automatically escalate [search] and [edit] to Tier 2 paid agent!
-        runner = FakeRunner(fail_agents={"qwen"})
+        runner = FakeRunner(fail_agents={"gemini"})
         orch = OfficeOrchestrator(self.store, runner=runner)
         oid = self.office["office_id"]
         run, _ = orch.plan_tasks(office_id=oid, objective="Fix greet() in app.py", strategy="5-stage", mode="edit")
@@ -171,7 +858,9 @@ class TestOrchestrator(unittest.TestCase):
         self.assertEqual(res["status"], "completed")
         # Edit tried qwen first, then escalated automatically to Nova (gemini) before Bolt (codex)!
         edit_agents = [c["agent"] for c in runner.calls if c["mode"] == "edit"]
-        self.assertEqual(edit_agents[:2], ["qwen", "gemini"])
+        self.assertEqual(edit_agents[:2], ["gemini", "codex"])
+        edit_task = next(t for t in res["tasks"] if t["title"].startswith("[edit]"))
+        self.assertTrue(edit_task["assigned_agent"].startswith("codex|"))
         msgs = [m["body"] for m in self.store.list_messages(oid, limit=40)]
         self.assertTrue(any("Escalating [edit]" in m for m in msgs))
 
@@ -276,15 +965,10 @@ class TestOrchestrator(unittest.TestCase):
             settings=self.office["settings"],
             workspace_path=str(self.office["workspace_path"]),
         )
-        # Must include plain-English sections, clean headings, full review output, and NEVER cut off inside "sentence"
-        self.assertIn("### The Answer", report)
-        self.assertIn("### What Changed", report)
-        self.assertIn("### How Things Are Working", report)
-        self.assertIn("#### Nova", report)
-        self.assertIn("#### Sage", report)
-        self.assertIn("APPROVED", report)
+        self.assertIn("All checks passed cleanly", report)
+        self.assertNotIn("Team Notes", report)
+        self.assertLess(len(report), 500)
         self.assertNotIn("senten…", report)
-        self.assertNotIn("sente…", report)
 
     def test_adaptive_complex_task_passes_cost_policy_end_to_end(self) -> None:
         from critter_hq.core.policy import validate_cost_policy
@@ -304,12 +988,12 @@ class TestOrchestrator(unittest.TestCase):
             strategy="auto",
             mode="edit",
         )
-        self.assertTrue(tasks[0]["assigned_agent"].endswith("|high"))
-        self.assertTrue(tasks[2]["assigned_agent"].endswith("|medium"))
+        self.assertTrue(next(t for t in tasks if t["title"].startswith("[edit]"))["assigned_agent"].startswith("gemini|gemini-helium|high"))
+        self.assertTrue(next(t for t in tasks if t["title"].startswith("[review]"))["assigned_agent"].endswith("|low"))
         res = orch.execute_run(office_id=oid, run_id=run["run_id"])
         self.assertEqual(res["status"], "completed")
 
-        # Explicit allow_high_cost=False must cap adaptive effort at 'medium'
+        # Explicit allow_high_cost=False caps complex paid workers at medium effort.
         run_cap, tasks_cap = orch.plan_tasks(
             office_id=oid,
             objective="Investigate performance latency bottleneck and refactor the worker pipeline",
@@ -317,7 +1001,7 @@ class TestOrchestrator(unittest.TestCase):
             mode="edit",
             allow_high_cost=False,
         )
-        self.assertTrue(tasks_cap[0]["assigned_agent"].endswith("|medium"))
+        self.assertTrue(next(t for t in tasks_cap if t["title"].startswith("[edit]"))["assigned_agent"].endswith("|medium"))
         res_cap = orch.execute_run(office_id=oid, run_id=run_cap["run_id"], allow_high_cost=False)
         self.assertEqual(res_cap["status"], "completed")
 
@@ -327,6 +1011,9 @@ class TestOrchestrator(unittest.TestCase):
         class _QuotaFailRunner(FakeRunner):
             def execute(self, **kwargs):
                 self.calls.append(kwargs)
+                if kwargs["agent"] == "qwen" and kwargs["mode"] == "edit":
+                    return RunResult(ok=False, agent="qwen", model="local-agent", effort="local", exit_code=1,
+                                     duration_s=0.1, output="", stderr_tail="local worker unavailable")
                 if kwargs["agent"] == "gemini":
                     return RunResult(
                         ok=False, agent="gemini", model=kwargs.get("model") or "gemini-4-hydrogen",
@@ -336,7 +1023,8 @@ class TestOrchestrator(unittest.TestCase):
                 return RunResult(
                     ok=True, agent=kwargs["agent"], model=kwargs.get("model") or "local-agent",
                     effort=kwargs.get("effort") or "local", exit_code=0, duration_s=0.1,
-                    output="APPROVED\nRerouted cleanly.",
+                    output=("## Objective\nFix request\n## Steps\nEdit app\n## Checks\nRun tests\n## Risks\nReview changes"
+                            if "central advisor for this run" in kwargs["prompt"] else "APPROVED\nRerouted cleanly."),
                 )
 
         runner = _QuotaFailRunner()
@@ -408,6 +1096,73 @@ class TestOrchestrator(unittest.TestCase):
         self.assertEqual(diag_tasks[0]["mode"], "read-only")
         self.assertTrue(diag_tasks[0]["assigned_agent"].startswith("gemini|"))
         self.assertTrue(diag_tasks[0]["assigned_agent"].endswith("|low"))
+
+    def test_follow_up_retains_failure_and_exact_error_without_crew_noise(self) -> None:
+        oid = self.office["office_id"]
+        self.store.post_message(office_id=oid, sender="Boss", msg_type="boss",
+            body="Set up alerts.\nExact terminal output:\nHTTP 429: rate limit exceeded")
+        self.store.post_message(office_id=oid, sender="Pip", msg_type="escalation",
+            subject="Run Snag Report", body="Incomplete. Notification delivery failed.\nNext: check the subscription.")
+        for _ in range(45):
+            self.store.post_message(office_id=oid, sender="Pip", msg_type="chat", body="Worker status chatter")
+        runner = FakeRunner()
+        orch = OfficeOrchestrator(self.store, runner=runner)
+        run, tasks = orch.plan_tasks(office_id=oid, objective="It still doesn't work", mode="read-only")
+        orch.execute_run(office_id=oid, run_id=run["run_id"])
+        prompt = str(runner.calls[0]["prompt"])
+        self.assertIn("HTTP 429: rate limit exceeded", prompt)
+        self.assertIn("Notification delivery failed", prompt)
+        self.assertIn("Next: check the subscription", prompt)
+        self.assertNotIn("Worker status chatter", prompt)
+        self.assertEqual(tasks[0]["mode"], "read-only")
+        self.assertTrue(tasks[0]["assigned_agent"].startswith("gemini|"))
+
+    def test_read_only_review_and_diagnosis_do_not_start_edit_pipeline(self) -> None:
+        orch = OfficeOrchestrator(self.store, runner=FakeRunner())
+        oid = self.office["office_id"]
+        for objective in ("Why did that bug happen?", "Review the code for problems"):
+            _, tasks = orch.plan_tasks(office_id=oid, objective=objective, mode="edit")
+            self.assertEqual(len(tasks), 1)
+            self.assertEqual(tasks[0]["mode"], "read-only")
+
+    def test_read_only_troubleshooting_uses_available_capable_provider(self) -> None:
+        orch = OfficeOrchestrator(self.store, runner=FakeRunner())
+        _, tasks = orch.plan_tasks(office_id=self.office["office_id"], objective="There are no messages", mode="read-only")
+        self.assertTrue(tasks[0]["assigned_agent"].startswith("gemini|"))
+        self.assertTrue(tasks[0]["assigned_agent"].endswith("|low"))
+
+    def test_missing_dependency_cannot_dispatch_or_report_success(self) -> None:
+        oid = self.office["office_id"]
+        run = self.store.create_run(oid, "Implement the requested feature")
+        task = self.store.create_task(run_id=run["run_id"], office_id=oid, title="Implement",
+            prompt="Implement", assigned_agent="qwen|local-agent|local", mode="edit", deps=["missing"])
+        runner = FakeRunner()
+        result = OfficeOrchestrator(self.store, runner=runner).execute_run(office_id=oid, run_id=run["run_id"])
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(self.store.get_task(task["task_id"])["status"], "failed")
+        self.assertEqual(runner.calls, [])
+
+    def test_cyclic_dependencies_cannot_report_success(self) -> None:
+        oid = self.office["office_id"]
+        run = self.store.create_run(oid, "Implement the requested feature")
+        first = self.store.create_task(run_id=run["run_id"], office_id=oid, title="First",
+            prompt="First", assigned_agent="qwen|local-agent|local", deps=["placeholder"])
+        second = self.store.create_task(run_id=run["run_id"], office_id=oid, title="Second",
+            prompt="Second", assigned_agent="qwen|local-agent|local", deps=[first["task_id"]])
+        self.store.conn.execute("UPDATE tasks SET deps_json = ? WHERE task_id = ?", (json.dumps([second["task_id"]]), first["task_id"]))
+        self.store.conn.commit()
+        runner = FakeRunner()
+        result = OfficeOrchestrator(self.store, runner=runner).execute_run(office_id=oid, run_id=run["run_id"])
+        self.assertEqual(result["status"], "failed")
+        self.assertTrue(all(task["status"] == "failed" for task in result["tasks"]))
+        self.assertEqual(runner.calls, [])
+
+    def test_troubleshooting_answer_keeps_complete_commands_and_next_question(self) -> None:
+        orch = OfficeOrchestrator(self.store, runner=FakeRunner())
+        answer = "Instructions:\n" + ("A specific useful explanation.\n" * 35) + "Run: command --option\nDid it work?"
+        report = orch._compose_pip_final_report(objective="help", tasks=[{
+            "mode": "read-only", "result_summary": answer}], succeeded=True, settings={})
+        self.assertEqual(report, answer)
 
 
 if __name__ == "__main__":

@@ -19,7 +19,7 @@ from critter_hq.core.models import DEFAULT_CREW, ORCHESTRATOR_MODES
 from critter_hq.core.policy import MODEL_CATALOG, TASK_TYPES
 from critter_hq.kg.query import build_context_packet, get_blast_radius, get_graph_overview, get_visual_graph, search_symbols
 from critter_hq.orchestrator.engine import OfficeOrchestrator
-from critter_hq.runners.cli_runner import AgentRunner, doctor_status
+from critter_hq.runners.cli_runner import AgentRunner, HeadlessCLIRunner, doctor_status
 from critter_hq.runners.qwen_server import qwen_server_status, restart_qwen_server, start_qwen_server, stop_qwen_server
 from critter_hq.runners.shell_runner import OfficeShellManager
 from critter_hq.store.db import CritterStore
@@ -40,10 +40,12 @@ class CritterApp:
         self.store = CritterStore(db_path)
         self.store.recover_orphaned_runs()
         self.telemetry = TelemetryCollector(self.store)
+        if runner is None:
+            self.telemetry.get_codex_guard_quota()
         self.shells = OfficeShellManager()
         self.orchestrator = OfficeOrchestrator(
             self.store,
-            runner=runner,
+            runner=runner or HeadlessCLIRunner(codex_quota_provider=self.telemetry.get_codex_guard_quota),
             quota_provider=self.telemetry.get_quota_snapshot,
         )
         self.ui_dir = ui_dir or UI_DIR

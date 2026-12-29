@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import copy
+import re
 from typing import Any
 
 from critter_hq.core.models import CREW_BY_ID, PROVIDER_DESK
 
 DEFAULT_QWEN_BASE_URL = "http://127.0.0.1:8081/v1"
 DEFAULT_QWEN_MODEL = "local-agent"
-DEFAULT_CODEX_MODEL = "gpt-6.2-sol"
+DEFAULT_CODEX_MODEL = "gpt-6-luna"
 DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
 DEFAULT_CLAUDE_MODEL = "claude-sonnet-5-5"
 
@@ -272,7 +273,7 @@ DEFAULT_OFFICE_SETTINGS: dict[str, Any] = {
         "task_timeout_s": 600,
         "allow_high_cost": False,
         "adaptive_effort": True,
-        "auto_git_push": True,
+        "auto_git_push": False,
     },
     "extra_folders": [],
 }
@@ -347,7 +348,7 @@ def validate_cost_policy(agent: str, effort: str, allow_high_cost: bool = False)
 
 
 _MUTATION_KEYWORDS = (
-    "fix", "implement", "impement", "implem", "build", "write", "add ", "create ", "patch", "edit", "bug",
+    "fix", "implement", "impement", "implem", "build", "write", "add ", "create ", "patch", "edit",
     "move ", "configure", "change ", "replace ", "update ", "remove ", "delete ",
     "rename", "migrate", "install", "commit", "push", "enable ", "disable ",
     "display", "support ", "switch ", "i want ", "incorporate", "refactor", "redesign",
@@ -359,8 +360,15 @@ _MUTATION_KEYWORDS = (
 _BUG_DIAGNOSIS_HINTS = (
     "mismatched", "misaligned", "not aligned", "not working", "doesn't work", "doesnt work",
     "broken", "wrong", "bug", "crash", "error", "slow", "lag", "stuck", "failing", "failed",
+    "didn't work", "didnt work", "doesn't show", "doesnt show", "not receiving", "no messages",
     "why is", "why does", "why did", "what caused", "root cause", "bottleneck", "please check",
 )
+
+
+def _requests_mutation(text: str) -> bool:
+    lower = " ".join((text or "").lower().split())
+    return (any(k in lower for k in _MUTATION_KEYWORDS) or
+            bool(re.match(r"^(?:(?:hey\s+\w+[, ]+)?(?:please\s+)?(?:can|could|would)\s+you\s+|please\s+)?(?:allow|permit)\b", lower)))
 
 
 def is_bug_diagnosis_question(objective: str) -> bool:
@@ -374,9 +382,9 @@ def is_read_only_question(objective: str) -> bool:
     lower = " ".join(objective.lower().split())
     if not lower:
         return True
-    if any(k in lower for k in _MUTATION_KEYWORDS):
+    if _requests_mutation(lower):
         return False
-    return classify_task_type(lower) == "analysis"
+    return classify_task_type(lower) in ("analysis", "review")
 
 
 def classify_task_type(objective: str) -> str:
@@ -386,7 +394,7 @@ def classify_task_type(objective: str) -> str:
         return "review"
     if any(k in lower for k in ("architect", "design", "refactor", "system plan", "migration", "multi-file")):
         return "architecture"
-    if any(k in lower for k in _MUTATION_KEYWORDS):
+    if _requests_mutation(lower):
         return "coding"
     return "analysis"
 
@@ -444,13 +452,7 @@ def select_adaptive_model(
         return base_model or DEFAULT_GEMINI_MODEL
 
     if norm == "codex":
-        # Ascending rank: gpt-6-luna < gpt-6.1-terra < gpt-6.2-sol < gpt-6.2-astra < gpt-6.3-astra
-        # Keep expensive astra strictly for rare last-resort escalations; gpt-6.2-sol handles normal & complex work.
-        if escalated:
-            return "gpt-6.2-astra"
-        if complexity == "simple" and st == "review":
-            return "gpt-6.1-terra"
-        return base_model or DEFAULT_CODEX_MODEL
+        return DEFAULT_CODEX_MODEL
 
     if norm == "claude":
         return base_model or DEFAULT_CLAUDE_MODEL
@@ -470,6 +472,8 @@ def select_adaptive_effort(
     norm = normalize_agent(provider)
     if norm == "qwen":
         return "local"
+    if norm == "codex":
+        return "low"
     cfg = merge_office_settings(settings)
     tuning = cfg["tuning"]
     p_eff = str(cfg["providers"].get(norm, {}).get("effort") or "medium").strip().lower()
@@ -495,6 +499,17 @@ def select_adaptive_effort(
         return "high"
     return "medium"
 
+
+
+def _bounded_model(provider: str, model: str, allow_high_cost: bool) -> str:
+    """Keep automatic routes on the project's low-cost model tiers by default."""
+    if allow_high_cost:
+        return model
+    if provider == "codex" and model in {"gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"}:
+        return "gpt-6-luna"
+    if provider == "claude" and model.startswith("claude-opus"):
+        return "claude-sonnet-5-5"
+    return model
 
 def resolve_route(
     settings: dict[str, Any],
@@ -577,6 +592,7 @@ def build_stage_escalation_ladder(
             return None
         p_cfg = providers[prov]
         mod = (model_ovr or p_cfg["model"]).strip()
+        mod = _bounded_model(prov, mod, bool(high_ok))
         eff = "local" if prov == "qwen" else (effort_ovr or p_cfg["effort"] or "low").strip()
         if prov in ("codex", "gemini", "claude") and eff.lower() in HIGH_COST_EFFORTS and not high_ok:
             eff = "medium"
