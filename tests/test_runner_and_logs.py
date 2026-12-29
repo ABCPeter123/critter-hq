@@ -97,12 +97,12 @@ class TestRunnerAndDiagnostics(unittest.TestCase):
             self.assertTrue(result.ok)
             self.assertEqual(execute.call_args.kwargs["timeout_s"], 180)
             guard = execute.call_args.kwargs["quota_check"]
-            # Single-dispatch runaway burn (>=10 percentage points) trips mid-run guard
-            snapshot["five_hour"]["used_percent"] = 30
-            self.assertIn("10 percentage points", guard())
+            # Single-run cap (>=4 percentage points) trips mid-run guard to prevent token burn
+            snapshot["five_hour"]["used_percent"] = 24
+            self.assertIn("4 percentage points", guard())
             self.assertFalse(runner.execute(agent="codex", prompt="review", cwd=Path("."), budget_id="run-1").ok)
-            # Genuine near-exhaustion (>=95% used) pauses Codex cleanly
-            snapshot["five_hour"]["used_percent"] = 96
+            # Genuine near-exhaustion (>=90% used) pauses Codex cleanly
+            snapshot["five_hour"]["used_percent"] = 91
             self.assertIn("exhausted", runner.execute(agent="codex", prompt="review", cwd=Path(".")).stderr_tail)
 
     def test_codex_guard_fails_closed_without_quota_and_on_provider_error(self) -> None:

@@ -2131,7 +2131,7 @@ class OfficeOrchestrator:
                     timeout_s=(min(timeout_s, 55) if str(task["title"]).startswith("[scout]") else
                                min(timeout_s, 120) if cur_prov == "qwen" and stage == "edit" and len(attempts_plan) > 1 else timeout_s),
                     original_task_prompt=task["prompt"],
-                    context_only=False,
+                    context_only=(cur_prov == "codex" and stage in ("review", "advisor", "plan") and task["mode"] == "read-only"),
                 )
                 with self._cancel_lock:
                     if run_id in self._cancelled_runs:

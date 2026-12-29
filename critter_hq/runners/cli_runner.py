@@ -676,10 +676,10 @@ class HeadlessCLIRunner:
                 return "", None  # Stale/missing snapshot: proceed and rely on reactive runtime 429 reroute
         except Exception:
             return "", None
-        if used >= 95.0:
-            return "Codex paused: five-hour quota is nearly exhausted (>=95% used).", used
-        if baseline is not None and (used - baseline) >= 10.0:
-            return "Codex stopped: single dispatch consumed >=10 percentage points of five-hour quota.", used
+        if used >= 90.0:
+            return "Codex paused: five-hour quota is nearly exhausted (>=90% used).", used
+        if baseline is not None and (used - baseline) >= 4.0:
+            return "Codex stopped: single run consumed >=4 percentage points of five-hour quota.", used
         return "", used
 
     def codex_preflight(self) -> str | None:
