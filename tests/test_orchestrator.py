@@ -1237,6 +1237,37 @@ class TestOrchestrator(unittest.TestCase):
         self.assertIn("**How to use it:**", ok_report)
         self.assertIn("-TailscaleMobile", ok_report)
 
+    def test_ephemeral_escalation_puts_all_crew_to_sleep_and_skips_label_outcome(self) -> None:
+        runner = FakeRunner(fail_agents={"codex", "qwen"})
+        orch = OfficeOrchestrator(self.store, runner=runner)
+        oid = self.office["office_id"]
+        # Force an ephemeral subagent starter that fails on codex and escalates to permanent gemini!
+        bal_quotas = {
+            "gemini": {"available": True, "five_hour": {"remaining_percent": 60.0}},
+            "codex": {"available": True, "five_hour": {"remaining_percent": 95.0}},
+            "claude": {"available": True, "five_hour": {"remaining_percent": 80.0}},
+        }
+        orch = OfficeOrchestrator(self.store, runner=runner, quota_provider=lambda: bal_quotas)
+        run, _ = orch.plan_tasks(office_id=oid, objective="Fix typo in button label", strategy="smart", mode="edit")
+        res = orch.execute_run(office_id=oid, run_id=run["run_id"], spawn_as_subagents=True)
+        self.assertEqual(res["status"], "completed")
+        # Every single permanent critter must be sleeping and zero ephemeral subagents may linger!
+        pres = self.store.get_office_presence(oid)
+        self.assertTrue(all(not p.get("profile", {}).get("is_ephemeral") for p in pres))
+        self.assertTrue(all(p["state"] == "sleeping" for p in pres))
+
+        # Outcome must never pick a bare label like "Manual check:"
+        rep = orch._compose_pip_final_report(
+            objective="Test outcome",
+            succeeded=True,
+            settings=self.office["settings"],
+            tasks=[
+                {"title": "[edit] Fix", "mode": "edit", "status": "completed", "result_summary": "## What changed\n- Fixed routing."},
+                {"title": "[review] Fix", "status": "completed", "result_summary": "APPROVED\n\nManual check:\n- Run live Chrome check."},
+            ],
+        )
+        self.assertNotIn("**Outcome:** Manual check:", rep)
+
 
 if __name__ == "__main__":
     unittest.main()

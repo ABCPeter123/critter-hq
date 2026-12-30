@@ -1098,30 +1098,34 @@
     });
   });
 
+  let isSubmittingPrompt = false;
   bossForm.addEventListener("submit", async (e) => {
     e.preventDefault();
-    if (!currentOfficeId) return;
+    if (!currentOfficeId || isSubmittingPrompt) return;
     const originalInput = promptInputEl.value;
     let objective = originalInput.trim();
     if (!objective && !pendingImage) return;
-    const imgToUpload = pendingImage;
-    if (imgToUpload) {
-      try {
-        const upRes = await fetch(`/api/offices/${currentOfficeId}/uploads`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ filename: imgToUpload.name, data_url: imgToUpload.dataUrl }),
-        });
-        const up = await upRes.json().catch(() => ({ ok: false, error: `HTTP ${upRes.status}` }));
-        if (!upRes.ok || !up.ok) { alert(up.error || "Image upload failed."); return; }
-        const baseText = objective || "Analyze the attached image.";
-        objective = `${baseText}\n[Attached image: ${up.path}]\n![${up.filename}](${up.url})`;
-      } catch (err) {
-        alert(`Image upload failed: ${err?.message || err}`);
-        return;
-      }
-    }
+    isSubmittingPrompt = true;
+    const submitBtn = bossForm.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
     try {
+      const imgToUpload = pendingImage;
+      if (imgToUpload) {
+        try {
+          const upRes = await fetch(`/api/offices/${currentOfficeId}/uploads`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ filename: imgToUpload.name, data_url: imgToUpload.dataUrl }),
+          });
+          const up = await upRes.json().catch(() => ({ ok: false, error: `HTTP ${upRes.status}` }));
+          if (!upRes.ok || !up.ok) { alert(up.error || "Image upload failed."); return; }
+          const baseText = objective || "Analyze the attached image.";
+          objective = `${baseText}\n[Attached image: ${up.path}]\n![${up.filename}](${up.url})`;
+        } catch (err) {
+          alert(`Image upload failed: ${err?.message || err}`);
+          return;
+        }
+      }
       const res = await fetch(`/api/offices/${currentOfficeId}/prompt`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1142,6 +1146,9 @@
       setChatView("thread");
     } catch (_) {
       alert("Could not reach CritterHQ. Your request is still in the text box; reconnect and try again.");
+    } finally {
+      isSubmittingPrompt = false;
+      if (submitBtn) submitBtn.disabled = false;
     }
   });
 

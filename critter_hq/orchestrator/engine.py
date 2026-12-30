@@ -1368,6 +1368,22 @@ class OfficeOrchestrator:
             station="boss_desk",
             bubble="All wrapped up! Ready whenever you are." if all_succeeded else "Hit a snag — check chat!",
         )
+        # Sweep any lingering awake crew or ephemeral subagents if no other run is currently active in this office!
+        try:
+            with self.store._lock:
+                other_active = self.store.conn.execute(
+                    "SELECT COUNT(*) FROM runs WHERE office_id = ? AND status IN ('queued', 'running')",
+                    (office_id,),
+                ).fetchone()[0]
+            if not other_active:
+                for p_row in self.store.get_office_presence(office_id):
+                    aid = p_row["agent_id"]
+                    if p_row.get("profile", {}).get("is_ephemeral"):
+                        self.store.despawn_subagent(office_id, aid)
+                    elif aid != "orchestrator" and p_row.get("state") != "sleeping":
+                        self.store.set_agent_presence(office_id, aid, state="sleeping", station="nap_zone", bubble="Zzz...")
+        except Exception:
+            pass
         completed_iso = dt.datetime.now(dt.timezone.utc).isoformat()
         if callback_url:
             self._notify_callback(
@@ -1413,7 +1429,7 @@ class OfficeOrchestrator:
             text = str(raw or "")
             for line in text.splitlines():
                 line = clean_line(line)
-                if not line or line.startswith(("#", "```")):
+                if not line or line.startswith(("#", "```")) or line.endswith(":"):
                     continue
                 first = re.split(r"(?<=[.!?])\s+", line, maxsplit=1)[0]
                 if len(first) > limit:
@@ -2347,6 +2363,8 @@ class OfficeOrchestrator:
             active_presence = presence_id
             active_creature = creature
             active_provider = provider
+            used_presences: set[str] = {presence_id}
+            cleaned_presences: set[str] = set()
             last_err = ""
             result: RunResult | None = None
             tried_providers: set[str] = set()
@@ -2368,9 +2386,13 @@ class OfficeOrchestrator:
                     else CREW_BY_ID[cur_prov].creature_name
                 )
                 if esc_idx > 0:
-                    # Put previous failed critter back to sleep and announce escalation in Lounge Chat!
-                    if active_presence != cur_pres and not is_ephemeral:
-                        self.store.set_agent_presence(office_id, active_presence, state="sleeping", station="nap_zone", bubble="Zzz...")
+                    # Put previous failed critter back to sleep (or despawn ephemeral starter) before escalating!
+                    if active_presence != cur_pres:
+                        if is_ephemeral and active_presence == presence_id:
+                            self.store.despawn_subagent(office_id, active_presence)
+                        else:
+                            self.store.set_agent_presence(office_id, active_presence, state="sleeping", station="nap_zone", bubble="Zzz...")
+                        cleaned_presences.add(active_presence)
                     self.store.post_message(
                         office_id=office_id, run_id=run_id, sender="Pip", recipient=cur_cname, msg_type="chat",
                         body=f"⬆️ Escalating [{stage}] from {active_creature} → {cur_cname} ({cur_mod}/{cur_eff}) after: {last_err[:180]}",
@@ -2379,6 +2401,7 @@ class OfficeOrchestrator:
                 active_presence = cur_pres
                 active_creature = cur_cname
                 active_provider = cur_prov
+                used_presences.add(active_presence)
                 tried_providers.add(cur_prov)
                 with self._cancel_lock:
                     if run_id in self._cancelled_runs:
@@ -2642,12 +2665,13 @@ class OfficeOrchestrator:
                     subject=f"Done: {task['title']}",
                     body=self._short_crew_handoff(task["title"], result.output),
                 )
-                if is_ephemeral:
+                if is_ephemeral and active_presence == presence_id:
                     self.store.set_agent_presence(office_id, active_presence, state="walking", station="door", bubble="Heading out, bye!")
                     time.sleep(0.15)
                     self.store.despawn_subagent(office_id, active_presence)
                 else:
                     self.store.set_agent_presence(office_id, active_presence, state="sleeping", station="nap_zone", bubble="Zzz...")
+                cleaned_presences.add(active_presence)
                 return True
 
             err = result.stderr_tail or f"Exited with code {result.exit_code}"
@@ -2661,11 +2685,20 @@ class OfficeOrchestrator:
                 subject=f"Blocked: {task['title']}",
                 body=f"Ran into a snag here: {err[:900]}",
             )
-            if is_ephemeral:
+            if is_ephemeral and active_presence == presence_id:
                 self.store.despawn_subagent(office_id, active_presence)
             else:
                 self.store.set_agent_presence(office_id, active_presence, state="sleeping", station="nap_zone", bubble="Zzz...")
+            cleaned_presences.add(active_presence)
             return False
         finally:
+            for p_id in used_presences - cleaned_presences:
+                try:
+                    if is_ephemeral and p_id == presence_id:
+                        self.store.despawn_subagent(office_id, p_id)
+                    elif p_id != "orchestrator":
+                        self.store.set_agent_presence(office_id, p_id, state="sleeping", station="nap_zone", bubble="Zzz...")
+                except Exception:
+                    pass
             if lease_paths:
                 self.store.release_leases(office_id, task_id)
