@@ -1198,6 +1198,44 @@ class TestOrchestrator(unittest.TestCase):
         )
         self.assertTrue(t_bal[0]["assigned_agent"].startswith("codex|"))
         self.assertTrue(t_bal[2]["assigned_agent"].startswith("gemini|"))
+        self.assertIn("NEVER reject solely because untouched files or a physical device", t_bal[2]["prompt"])
+
+    def test_pip_report_includes_how_to_use_even_on_snag(self) -> None:
+        orch = OfficeOrchestrator(self.store, runner=FakeRunner())
+        ed_out = (
+            "## What changed\n- Added Tailscale mobile control panel.\n\n"
+            "## How to use\n1. Run `.\\start_jarvis.ps1 -TailscaleMobile`.\n2. Scan the QR code on your iPhone.\n\n"
+            "## Verification\n- 6/6 tests passed.\n"
+        )
+        snag_report = orch._compose_pip_final_report(
+            objective="Mobile control panel",
+            succeeded=False,
+            settings=self.office["settings"],
+            tasks=[
+                {"title": "[edit] Mobile panel", "mode": "edit", "status": "completed", "result_summary": ed_out},
+                {"title": "[test] CI", "status": "completed", "result_summary": "Ran 6 tests in 1s\n\nOK"},
+                {"title": "[review] Mobile panel", "status": "failed", "error_message": "CHANGES_REQUIRED:\n- Physical iPhone not verified."},
+            ],
+        )
+        self.assertIn("**How to use it:**", snag_report)
+        self.assertIn("start_jarvis.ps1 -TailscaleMobile", snag_report)
+
+        # Also verify fallback extraction for trailing "To start ..." PowerShell blocks
+        trailing_out = (
+            "## What changed\n- Enabled remote mobile access.\n\n"
+            "To start JARVIS with remote mobile access:\n\n```powershell\n.\\start_jarvis.ps1 -TailscaleMobile\n```"
+        )
+        ok_report = orch._compose_pip_final_report(
+            objective="Mobile control panel",
+            succeeded=True,
+            settings=self.office["settings"],
+            tasks=[
+                {"title": "[edit] Mobile panel", "mode": "edit", "status": "completed", "result_summary": trailing_out},
+                {"title": "[test] CI", "status": "completed", "result_summary": "Ran 6 tests in 1s\n\nOK"},
+            ],
+        )
+        self.assertIn("**How to use it:**", ok_report)
+        self.assertIn("-TailscaleMobile", ok_report)
 
 
 if __name__ == "__main__":

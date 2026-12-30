@@ -512,7 +512,20 @@ class OfficeOrchestrator:
                 f"TASK: {obj}"
             )
 
-        def _review_prompt(obj: str) -> str:
+        def _review_prompt(obj: str, *, context_only: bool = False) -> str:
+            if context_only:
+                return (
+                    "STAGE 5 [review] — Fast single-turn diff review. Do NOT edit files or call tools.\n"
+                    "You are reviewing ONLY the supplied GIT DIFF, worker verification summary, and AUTOMATED TEST RESULT.\n"
+                    "Be practical and bug-focused:\n"
+                    "1. Start with `APPROVED` when the diff is clean, addresses the request, introduces no concrete bugs/regressions, "
+                    "and automated tests pass — even if untouched files are not shown in the diff or a physical-device/manual check remains "
+                    "(list any remaining manual/device check briefly under `Manual check:` after `APPROVED`).\n"
+                    "2. Only start with `CHANGES_REQUIRED:` for concrete code defects, broken logic, wrong IDs, security issues, "
+                    "missing wiring visible in the diff, or failing tests — NEVER reject solely because untouched files or a physical device weren't directly observed.\n"
+                    "Write 2–3 concise plain-language bullets explaining user-visible behavior.\n\n"
+                    f"BOSS OBJECTIVE: {obj}"
+                )
             return (
                 "STAGE 5 [review] — Verify the implementation against the original request. Do NOT edit files.\n"
                 "Inspect the GIT DIFF and AUTOMATED TEST RESULT below, then read relevant source and tests as needed. "
@@ -711,7 +724,7 @@ class OfficeOrchestrator:
                         f"PARALLEL EDIT (Part 1/2) — Teammate {c2_name} owns: {s2['scope'] or s2['title']}.\n"
                         f"YOUR SCOPE (edit ONLY these files/areas): {s1['scope'] or s1['title']}\n\n"
                         f"SUBTASK: {s1['prompt']}\n\n"
-                        "Apply clean, surgical edits and run a quick focused check. Include '## What changed' (plain language, <=3 bullets), '## Verification', and '## Remaining'."
+                        "Apply clean, surgical edits and run a quick focused check. Include '## What changed' (plain language, <=3 bullets), '## How to use' (2-4 concrete steps/commands/UI actions for the user), '## Verification', and '## Remaining'."
                     ),
                     lead,
                     edit_mode,
@@ -722,7 +735,7 @@ class OfficeOrchestrator:
                         f"PARALLEL EDIT (Part 2/2) — Teammate {c1_name} owns: {s1['scope'] or s1['title']}.\n"
                         f"YOUR SCOPE (edit ONLY these files/areas): {s2['scope'] or s2['title']}\n\n"
                         f"SUBTASK: {s2['prompt']}\n\n"
-                        "Apply clean, surgical edits and run a quick focused check. Include '## What changed' (plain language, <=3 bullets), '## Verification', and '## Remaining'."
+                        "Apply clean, surgical edits and run a quick focused check. Include '## What changed' (plain language, <=3 bullets), '## How to use' (2-4 concrete steps/commands/UI actions for the user), '## Verification', and '## Remaining'."
                     ),
                     r2,
                     edit_mode,
@@ -735,6 +748,7 @@ class OfficeOrchestrator:
                         f"DIRECT EDIT ({complexity}) — Using the preloaded Knowledge Graph file slices above, "
                         f"inspect only the exact target files, implement the full request cleanly, and run a fast focused check.\n"
                         "Include a '## What changed' section (<=3 plain-language bullets describing user-visible behavior), "
+                        "'## How to use' (2-4 concrete steps, commands, or UI controls so the Boss knows how to use/try the new features), "
                         "'## Verification', and '## Remaining'.\n\n"
                         f"ORIGINAL REQUEST: {obj}"
                     ),
@@ -771,7 +785,7 @@ class OfficeOrchestrator:
                 )
             t_rev = make_task(
                 f"[review] {obj[:56]}",
-                _review_prompt(obj),
+                _review_prompt(obj, context_only=True),
                 r_route,
                 "read-only",
                 deps=[t_test["task_id"], *edit_ids],
@@ -1426,13 +1440,37 @@ class OfficeOrchestrator:
                     continue
                 if re.match(r"^(?:tests?|verification|remaining|files? (?:changed|modified)|no changes)\b", item, re.I):
                     continue
-                if len(item) > 240:
-                    item = item[:240].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
+                if len(item) > 320:
+                    item = item[:320].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
                 if item.casefold() not in {p.casefold() for p in points}:
                     points.append(item)
                 if len(points) == 3:
                     break
             return points
+
+        def usage_block(raw: str) -> str:
+            text = str(raw or "").strip()
+            if not text:
+                return ""
+            lines = text.splitlines()
+            start = next(
+                (
+                    i + 1
+                    for i, line in enumerate(lines)
+                    if re.match(r"^#+\s*(?:how to use(?: it)?|usage|quick start|getting started|setup|try it)\s*:?\s*$", line.strip(), re.I)
+                ),
+                None,
+            )
+            if start is not None:
+                end = next((i for i in range(start, len(lines)) if lines[i].strip().startswith("#")), len(lines))
+                body = "\n".join(lines[start:end]).strip()
+                if body:
+                    return body[:1400]
+            # Fallback: capture trailing "To start / To run / Run ..." instructions & fenced command blocks (e.g. PowerShell)
+            m = re.search(r"(?ims)^(?:to (?:start|run|use|open|launch)[^\n]*:\s*\n(?:.*?\n)*?```[\s\S]*?```(?:\s*\n+(?:to (?:start|run|use|open|launch)[^\n]*:\s*\n)?```[\s\S]*?```)*)", text)
+            if m:
+                return m.group(0).strip()[:1400]
+            return ""
 
         def remaining_points(raw: str) -> list[str]:
             lines = str(raw or "").splitlines()
@@ -1502,6 +1540,9 @@ class OfficeOrchestrator:
                 lines.append(label + "\n" + "\n".join("- " + point for point in points))
             elif editor.get("status") == "completed":
                 lines.append("**What changed:** The implementation worker did not provide a clear summary of the changes.")
+            how_to = usage_block(str(editor.get("result_summary") or ""))
+            if how_to:
+                lines.append("**How to use it:**\n" + how_to)
 
         if succeeded and editor:
             remaining = remaining_points(str(editor.get("result_summary") or ""))
