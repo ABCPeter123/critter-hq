@@ -414,10 +414,11 @@ _BUG_DIAGNOSIS_HINTS = (
 
 _PURE_QUESTION_START = re.compile(
     r"^(?:(?:hey\s+\w+[, ]+|hi[, ]+|hello[, ]+|yo[, ]+)?(?:please\s+)?"
-    r"(?:(?:can|could|would)\s+you\s+(?:tell\s+me|explain|describe|summarize|list|show\s+me|check\s+(?:if|whether|what|how|why))\b|"
+    r"(?:(?:can|could|would)\s+you\s+(?:tell\s+me|explain|describe|summarize|list|show\s+me|give\s+me|check\s+(?:if|whether|what|how|why))\b|"
     r"(?:what|which|where|when|who|why|does|do|is|are|did|has|have)\b|"
     r"how\s+(?:do|does|is|are|can\s+i|to)\b|"
-    r"(?:tell\s+me|explain|describe|summarize|list|show\s+me)\b))"
+    r"(?:tell\s+me|explain|describe|summarize|list|show\s+me)\b|"
+    r"(?:give|send|share|paste|get)\s+me\s+(?:the\s+|a\s+|an\s+|that\s+)?(?:full\s+|exact\s+|complete\s+)?(?:command|comamnd|cmd|url|link|script|snippet|instructions?|steps?|path|example)\b))"
 )
 
 _EXPLICIT_EDIT_CLAUSE = re.compile(

@@ -1343,6 +1343,35 @@ class TestOrchestrator(unittest.TestCase):
         self.assertIn("**GitHub:**", final_msg["body"])
         self.assertIn("pushed to GitHub", final_msg["body"])
 
+    def test_pip_report_skips_cascade_block_and_preserves_worker_notes(self) -> None:
+        orch = OfficeOrchestrator(self.store, runner=FakeRunner())
+        report = orch._compose_pip_final_report(
+            objective="give me the full command to generate the R2 URL and how to update the secret",
+            succeeded=False,
+            settings=self.office["settings"],
+            tasks=[
+                {
+                    "title": "[edit] give me the command",
+                    "mode": "edit",
+                    "status": "failed",
+                    "error_message": (
+                        "Previous editor finished without modifying any files on disk. "
+                        "Their notes are unverified and may help locate the issue:\n"
+                        "gh secret set SWCOMPAT_INSTALLER_URL --repo ABCPeter123/Mac-Compatible-Solidworks"
+                    ),
+                },
+                {
+                    "title": "[test] Automated verification [0-tok CI]",
+                    "mode": "read-only",
+                    "status": "failed",
+                    "error_message": "Blocked because upstream dependency failed.",
+                },
+            ],
+        )
+        self.assertNotIn("Blocked because upstream dependency failed", report)
+        self.assertIn("SWCOMPAT_INSTALLER_URL", report)
+        self.assertIn("Automated checks skipped", report)
+
 
 if __name__ == "__main__":
     unittest.main()

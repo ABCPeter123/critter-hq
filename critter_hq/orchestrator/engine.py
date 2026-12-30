@@ -1570,19 +1570,42 @@ class OfficeOrchestrator:
             summary = brief(str(chosen.get("result_summary") or ""))
             lines = ["**Outcome:** " + (summary or "The run finished; check the task cards for evidence.")]
         else:
-            failed = advisor if advisor and advisor.get("status") == "failed" else next(
-                (t for t in reversed(tasks) if t.get("status") in ("failed", "circuit_broken")
-                 and not str(t.get("title") or "").startswith("[scout]")), {})
+            def _is_cascade_block(t: dict[str, Any]) -> bool:
+                em = str(t.get("error_message") or "").lower()
+                return "blocked because upstream dependency failed" in em or "dependencies did not resolve" in em
+
+            failed = advisor if advisor and advisor.get("status") == "failed" else (
+                next(
+                    (t for t in reversed(tasks) if t.get("status") in ("failed", "circuit_broken")
+                     and not str(t.get("title") or "").startswith("[scout]")
+                     and not _is_cascade_block(t)),
+                    None,
+                )
+                or next(
+                    (t for t in reversed(tasks) if t.get("status") in ("failed", "circuit_broken")
+                     and not str(t.get("title") or "").startswith("[scout]")),
+                    {},
+                )
+            )
             raw = str(failed.get("error_message") or failed.get("result_summary") or "")
             review = find_stage("[review]")
             if raw.lower().startswith("review did not pass") and review:
                 raw = str(review.get("error_message") or review.get("result_summary") or raw)
             raw = re.sub(r"^Independent re-review did not approve:\s*", "", raw, flags=re.I)
+            # If the worker actually produced useful notes/commands before hitting the no-change guard, surface them!
+            worker_notes = ""
+            m_notes = re.search(r"Their notes are unverified and may help locate the issue:\s*(.+)$", raw, flags=re.I | re.S)
+            if not m_notes:
+                m_notes = re.search(r"Previous worker's unverified notes:\s*(.+)$", raw, flags=re.I | re.S)
+            if m_notes:
+                worker_notes = m_notes.group(1).strip()[:1600]
             # Prefer the concrete failure over an introductory status sentence.
             if not advisor and "failed:" in raw.lower():
                 raw = raw[raw.lower().rfind("failed:") + len("failed:"):].strip()
             detail = issue_detail(raw)
             lines = ["**Outcome:** Incomplete." + (" " + detail if detail else " The run did not finish.")]
+            if worker_notes:
+                lines.append("**Worker answer (no files were modified):**\n" + worker_notes)
 
         if editor:
             points = change_points(str(editor.get("result_summary") or ""))
@@ -1634,6 +1657,8 @@ class OfficeOrchestrator:
                     lines.append("**Checks:** No automated tests were run.")
                 else:
                     lines.append("**Checks:** Automated checks passed; see the test card for scope.")
+            elif "blocked because upstream dependency failed" in str(tester.get("error_message") or "").lower():
+                lines.append("**Checks:** Automated checks skipped because an earlier step failed.")
             elif tester.get("status") in ("failed", "circuit_broken"):
                 lines.append("**Checks:** Automated checks failed.")
             else:
