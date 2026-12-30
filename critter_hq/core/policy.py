@@ -37,6 +37,39 @@ QUOTA_ERROR_PATTERNS = (
 )
 
 
+def compute_dynamic_run_quota_cap(
+    remaining_percent: float,
+    resets_at_iso: str = "",
+    *,
+    now_epoch: float | None = None,
+    window_hours: float = 5.0,
+) -> float:
+    """Compute a dynamic per-run 5h quota cap (percentage points) from remaining quota & time until reset.
+
+    - Early in the window with high quota (e.g. 4.5h left, 100% remaining): ~10% cap so real edits finish cleanly.
+    - Near reset (e.g. <1h left): scales up to 25% ("use it or lose it" before the 5h window resets).
+    - Low quota far from reset (e.g. 4.5h left, 18% remaining): tightens down to ~3% to stretch the window.
+    - <=5% remaining: returns 0.0 (exhausted).
+    """
+    import datetime as _dt
+    import time as _time
+
+    rem = max(0.0, min(100.0, float(remaining_percent)))
+    if rem <= QUOTA_EXHAUSTED_PCT:
+        return 0.0
+    hours_left = window_hours * 0.5
+    if resets_at_iso:
+        try:
+            reset_ts = _dt.datetime.fromisoformat(str(resets_at_iso).replace("Z", "+00:00")).timestamp()
+            now_ts = _time.time() if now_epoch is None else now_epoch
+            hours_left = max(0.1, min(window_hours, (reset_ts - now_ts) / 3600.0))
+        except Exception:
+            pass
+    raw_cap = rem * (0.55 / max(0.55, hours_left)) * 0.85
+    cap = max(3.0, min(25.0, raw_cap))
+    return round(min(cap, max(1.0, rem - 2.0)), 1)
+
+
 def is_quota_exhausted_error(error_text: str) -> bool:
     """Return True if a runtime CLI error indicates exhausted credits, 5h/weekly quota, or 429 rate limiting."""
     low = (error_text or "").lower()

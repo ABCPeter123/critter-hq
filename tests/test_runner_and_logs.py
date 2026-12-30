@@ -120,13 +120,31 @@ class TestRunnerAndDiagnostics(unittest.TestCase):
             self.assertTrue(result.ok)
             self.assertEqual(execute.call_args.kwargs["timeout_s"], 180)
             guard = execute.call_args.kwargs["quota_check"]
-            # Single-run cap (>=4 percentage points) trips mid-run guard to prevent token burn
+            # Dynamic cap at 2.5h left with 80% remaining is 15.0% — small 4% burn is ALLOWED to finish!
             snapshot["five_hour"]["used_percent"] = 24
-            self.assertIn("4 percentage points", guard())
+            self.assertEqual(guard(), "")
+            # Exceeding dynamic cap (>=15.0% burn) trips mid-run guard cleanly
+            snapshot["five_hour"]["used_percent"] = 36
+            self.assertIn("dynamic cap", guard())
             self.assertFalse(runner.execute(agent="codex", prompt="review", cwd=Path("."), budget_id="run-1").ok)
-            # Genuine near-exhaustion (>=90% used) pauses Codex cleanly
-            snapshot["five_hour"]["used_percent"] = 91
+            # Genuine near-exhaustion (>=95% used) pauses Codex cleanly
+            snapshot["five_hour"]["used_percent"] = 96
             self.assertIn("exhausted", runner.execute(agent="codex", prompt="review", cwd=Path(".")).stderr_tail)
+
+        # Verify dynamic guard also applies to Gemini and Claude
+        all_q = {
+            "gemini": {"available": True, "as_of": iso(now), "five_hour": {"used_percent": 10, "resets_at": iso(now + 16200)}},
+            "claude": {"available": True, "as_of": iso(now), "five_hour": {"used_percent": 10, "resets_at": iso(now + 16200)}},
+        }
+        runner_all = HeadlessCLIRunner(quota_provider=lambda: all_q)
+        with mock.patch("critter_hq.runners.cli_runner.time.time", return_value=now), \
+             mock.patch.object(runner_all, "_execute_unchecked", return_value=RunResult(True, "gemini", "gemini-4-hydrogen", "low", 0, 1, "ok")) as ex_all:
+            self.assertTrue(runner_all.execute(agent="gemini", prompt="review", cwd=Path("."), budget_id="r2").ok)
+            g_guard = ex_all.call_args.kwargs["quota_check"]
+            all_q["gemini"]["five_hour"]["used_percent"] = 22
+            self.assertIn("dynamic cap", g_guard())
+            all_q["claude"]["five_hour"]["used_percent"] = 97
+            self.assertIn("exhausted", runner_all.execute(agent="claude", prompt="review", cwd=Path(".")).stderr_tail)
 
     def test_codex_guard_fails_closed_without_quota_and_on_provider_error(self) -> None:
         from critter_hq.runners.cli_runner import HeadlessCLIRunner

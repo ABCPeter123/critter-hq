@@ -2483,6 +2483,9 @@ class OfficeOrchestrator:
             tried_providers: set[str] = set()
             esc_idx = 0
             review_before = snapshot_worktree(workspace) if stage == "review" else None
+            # Track workspace state from BEFORE the very first attempt in this task so an escalated verifier
+            # isn't falsely rejected when Attempt 1 already wrote real edits before hitting a quota cap/timeout.
+            task_before_diff = snapshot_worktree(workspace) if (stage == "edit" and isinstance(self.runner, HeadlessCLIRunner)) else None
 
             while esc_idx < len(attempts_plan) and esc_idx < 5:
                 with self._cancel_lock:
@@ -2565,7 +2568,13 @@ class OfficeOrchestrator:
                             "already wired",
                         )
                     )
-                    if before_diff is not None and after_diff is not None and before_diff == after_diff and not no_changes_claimed:
+                    if (
+                        before_diff is not None
+                        and after_diff is not None
+                        and before_diff == after_diff
+                        and (task_before_diff is None or task_before_diff == after_diff)
+                        and not no_changes_claimed
+                    ):
                         last_err = ("Previous editor finished without modifying any files on disk. "
                                     "Their notes are unverified and may help locate the issue:\n" + (result.output or "")[-1600:])
                         result = RunResult(

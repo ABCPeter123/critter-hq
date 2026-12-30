@@ -36,6 +36,7 @@ from critter_hq.core.policy import (
     DEFAULT_QWEN_BASE_URL,
     DEFAULT_QWEN_MODEL,
     VALID_MODES,
+    compute_dynamic_run_quota_cap,
     normalize_agent,
     redact_secrets,
     validate_cost_policy,
@@ -669,59 +670,109 @@ def doctor_status() -> dict[str, Any]:
 class HeadlessCLIRunner:
     """Executes qwen, codex, or gemini with real-time streaming progress, cancellation, and full SSD diagnostic logs."""
 
-    def __init__(self, codex_quota_provider: Callable[[], dict[str, Any]] | None = None) -> None:
+    def __init__(
+        self,
+        codex_quota_provider: Callable[[], dict[str, Any]] | None = None,
+        quota_provider: Callable[[], dict[str, Any]] | None = None,
+    ) -> None:
         self._codex_quota_provider = codex_quota_provider
+        self._quota_provider = quota_provider
         self._codex_locks_guard = threading.Lock()
         self._codex_locks: dict[str, threading.Lock] = {}
         self._codex_run_baselines: dict[tuple[str, str], float] = {}
+        self._provider_run_baselines: dict[tuple[str, str, str], float] = {}
 
-    def _codex_budget(self, baseline: float | None = None) -> tuple[str, float | None]:
-        """Pause Codex only on genuine near-exhaustion (>=95% 5h used) or runaway single-dispatch burn (>=10% spike)."""
-        if self._codex_quota_provider is None:
+    def _provider_quota_entry(self, provider: str) -> dict[str, Any]:
+        norm = normalize_agent(provider)
+        if self._quota_provider is not None:
+            try:
+                snap = self._quota_provider() or {}
+                if isinstance(snap.get(norm), dict):
+                    return snap[norm]
+            except Exception:
+                pass
+        if norm == "codex" and self._codex_quota_provider is not None:
+            try:
+                return self._codex_quota_provider() or {}
+            except Exception:
+                return {}
+        return {}
+
+    def _provider_budget(self, provider: str, baseline: float | None = None) -> tuple[str, float | None]:
+        """Dynamic 5h quota guard for codex, gemini, and claude scaled by time until the 5-hour reset."""
+        norm = normalize_agent(provider)
+        if norm not in ("codex", "gemini", "claude"):
             return "", None
         try:
-            quota = self._codex_quota_provider() or {}
+            quota = self._provider_quota_entry(norm)
             window = quota.get("five_hour") or {}
             used = float(window["used_percent"])
+            resets_at = str(window.get("resets_at") or "")
             observed = dt.datetime.fromisoformat(str(quota["as_of"]).replace("Z", "+00:00")).timestamp()
             now = time.time()
             if not quota.get("available") or not 0 <= used <= 100 or now - observed > 900 or observed > now + 60:
                 return "", None  # Stale/missing snapshot: proceed and rely on reactive runtime 429 reroute
         except Exception:
             return "", None
-        if used >= 90.0:
-            return "Codex paused: five-hour quota is nearly exhausted (>=90% used).", used
-        if baseline is not None and (used - baseline) >= 4.0:
-            return "Codex stopped: single run consumed >=4 percentage points of five-hour quota.", used
+        label = norm.capitalize()
+        remaining = max(0.0, 100.0 - used)
+        if used >= 95.0 or remaining <= 5.0:
+            return f"{label} paused: five-hour quota is nearly exhausted ({used:.1f}% used).", used
+        if baseline is not None:
+            cap = compute_dynamic_run_quota_cap(max(0.0, 100.0 - baseline), resets_at, now_epoch=now)
+            burned = used - baseline
+            if cap > 0 and burned >= cap:
+                return (
+                    f"{label} stopped: single run consumed {burned:.1f}% of five-hour quota "
+                    f"(dynamic cap {cap:.1f}% based on time until reset)."
+                ), used
         return "", used
+
+    def _codex_budget(self, baseline: float | None = None) -> tuple[str, float | None]:
+        return self._provider_budget("codex", baseline)
 
     def codex_preflight(self) -> str | None:
         """Return a quota pause reason if Codex is genuinely exhausted, else None."""
-        if self._codex_quota_provider is None:
+        if self._codex_quota_provider is None and self._quota_provider is None:
             return None
-        return self._codex_budget()[0] or None
+        return self._provider_budget("codex")[0] or None
 
     def execute(self, *, agent: str, **kwargs: Any) -> RunResult:
         budget_id = kwargs.pop("budget_id", "")
         office_id = str(kwargs.pop("office_id", "") or "__default__")
-        if normalize_agent(agent) != "codex":
+        norm = normalize_agent(agent)
+        if norm not in ("codex", "gemini", "claude"):
             return self._execute_unchecked(agent=agent, **kwargs)
-        model = kwargs.get("model") or DEFAULT_CODEX_MODEL
+        model = kwargs.get("model") or (DEFAULT_CODEX_MODEL if norm == "codex" else "")
         effort = kwargs.get("effort", "low")
+        if norm != "codex":
+            reason, baseline = self._provider_budget(norm)
+            if reason:
+                return RunResult(False, norm, model, effort, 1, 0, "", reason)
+            if budget_id and baseline is not None:
+                baseline = self._provider_run_baselines.setdefault((office_id, budget_id, norm), baseline)
+                reason, _ = self._provider_budget(norm, baseline)
+                if reason:
+                    return RunResult(False, norm, model, effort, 1, 0, "", reason)
+            return self._execute_unchecked(
+                agent=agent,
+                quota_check=(lambda: self._provider_budget(norm, baseline)[0]) if baseline is not None else None,
+                **kwargs,
+            )
         with self._codex_locks_guard:
             office_lock = self._codex_locks.setdefault(office_id, threading.Lock())
         if not office_lock.acquire(blocking=False):
             return RunResult(False, "codex", model, effort, 1, 0, "", "Codex paused: another Codex dispatch is already running in this office.")
         try:
-            reason, baseline = self._codex_budget()
+            reason, baseline = self._provider_budget("codex")
             if reason:
                 return RunResult(False, "codex", model, effort, 1, 0, "", reason)
             if budget_id and baseline is not None:
                 baseline = self._codex_run_baselines.setdefault((office_id, budget_id), baseline)
-                reason, _ = self._codex_budget(baseline)
+                reason, _ = self._provider_budget("codex", baseline)
                 if reason:
                     return RunResult(False, "codex", model, effort, 1, 0, "", reason)
-            return self._execute_unchecked(agent=agent, quota_check=lambda: self._codex_budget(baseline)[0], **kwargs)
+            return self._execute_unchecked(agent=agent, quota_check=lambda: self._provider_budget("codex", baseline)[0], **kwargs)
         finally:
             office_lock.release()
 

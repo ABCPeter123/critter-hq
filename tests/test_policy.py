@@ -222,6 +222,30 @@ class TestPolicy(unittest.TestCase):
         self.assertEqual(choose_balanced_editor_order(DEFAULT_OFFICE_SETTINGS, q_tied, last_editor="gemini")[:2], ["codex", "gemini"])
         self.assertEqual(choose_balanced_editor_order(DEFAULT_OFFICE_SETTINGS, q_tied, last_editor="codex")[:2], ["gemini", "codex"])
 
+    def test_dynamic_run_quota_cap_scales_with_reset_time(self) -> None:
+        import datetime as dt
+        from critter_hq.core.policy import compute_dynamic_run_quota_cap
+
+        now_ts = dt.datetime(2026, 12, 30, 12, 0, 0, tzinfo=dt.timezone.utc).timestamp()
+        in_4h5 = dt.datetime(2026, 12, 30, 16, 30, 0, tzinfo=dt.timezone.utc).isoformat()
+        in_30m = dt.datetime(2026, 12, 30, 12, 30, 0, tzinfo=dt.timezone.utc).isoformat()
+
+        # Early in window (4.5h left, 100% rem): moderate ~10% cap so real edits finish
+        cap_early = compute_dynamic_run_quota_cap(100.0, in_4h5, now_epoch=now_ts)
+        self.assertGreaterEqual(cap_early, 8.0)
+        self.assertLessEqual(cap_early, 14.0)
+
+        # Near reset (30m left, 60% rem): generous cap ("use it or lose it")
+        cap_late = compute_dynamic_run_quota_cap(60.0, in_30m, now_epoch=now_ts)
+        self.assertEqual(cap_late, 25.0)
+
+        # Low quota far from reset (4.5h left, 18% rem): tightened to ~3%
+        cap_low = compute_dynamic_run_quota_cap(18.0, in_4h5, now_epoch=now_ts)
+        self.assertEqual(cap_low, 3.0)
+
+        # Exhausted (<=5% rem): 0.0
+        self.assertEqual(compute_dynamic_run_quota_cap(5.0, in_30m, now_epoch=now_ts), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

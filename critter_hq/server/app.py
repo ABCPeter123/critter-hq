@@ -46,7 +46,10 @@ class CritterApp:
         self.shells = OfficeShellManager()
         self.orchestrator = OfficeOrchestrator(
             self.store,
-            runner=runner or HeadlessCLIRunner(codex_quota_provider=self.telemetry.get_codex_guard_quota),
+            runner=runner or HeadlessCLIRunner(
+                codex_quota_provider=self.telemetry.get_codex_guard_quota,
+                quota_provider=self.telemetry.get_quota_snapshot,
+            ),
             quota_provider=self.telemetry.get_quota_snapshot,
         )
         self.ui_dir = ui_dir or UI_DIR
