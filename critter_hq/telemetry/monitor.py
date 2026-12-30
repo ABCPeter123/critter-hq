@@ -329,7 +329,7 @@ def _read_agy_quotas(agy_exe: str | None = None, now_epoch: float | None = None)
         err = {"available": False, "source": "agy-usage", "error": "agy CLI not found"}
         return {"gemini": err, "claude": dict(err)}
     try:
-        kwargs: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 8.0, "encoding": "utf-8", "errors": "replace"}
+        kwargs: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 20.0, "encoding": "utf-8", "errors": "replace"}
         if sys.platform == "win32":
             kwargs["creationflags"] = _CREATE_NO_WINDOW
         proc = subprocess.run([exe, "usage", "--json"], **kwargs)
@@ -364,6 +364,7 @@ class TelemetryCollector:
         self._last_guard_refresh = 0.0
         self._cached_gemini_quota: tuple[float, dict[str, Any]] | None = None
         self._gemini_refreshing = False
+        self._last_gemini_refresh = 0.0
 
     def get_codex_guard_quota(self) -> dict[str, Any]:
         """Return newest observed quota while refreshing live data in the background."""
@@ -541,8 +542,10 @@ class TelemetryCollector:
         def _worker() -> None:
             try:
                 data = _read_agy_quotas()
+                has_available = any(isinstance(v, dict) and v.get("available") for v in data.values())
                 with self._lock:
-                    self._cached_gemini_quota = (time.monotonic(), data)
+                    if has_available or self._cached_gemini_quota is None:
+                        self._cached_gemini_quota = (time.monotonic(), data)
             finally:
                 with self._lock:
                     self._gemini_refreshing = False
@@ -551,6 +554,7 @@ class TelemetryCollector:
             if self._gemini_refreshing:
                 return
             self._gemini_refreshing = True
+            self._last_gemini_refresh = time.monotonic()
         threading.Thread(target=_worker, daemon=True, name="critter-agy-quota").start()
 
     def _get_subscription_quotas(self, *, force_refresh: bool = False) -> dict[str, Any]:
@@ -559,6 +563,7 @@ class TelemetryCollector:
             codex_entry = self._cached_codex_quota
             gemini_entry = self._cached_gemini_quota
             gemini_busy = self._gemini_refreshing
+            last_gemini_refresh = self._last_gemini_refresh
 
         if force_refresh or not codex_entry or (now - codex_entry[0]) >= self.quota_ttl_s:
             codex = _read_codex_quota()
@@ -567,7 +572,7 @@ class TelemetryCollector:
         else:
             codex = codex_entry[1]
 
-        gemini_stale = force_refresh or not gemini_entry or (now - gemini_entry[0]) >= self.quota_ttl_s
+        gemini_stale = force_refresh or not gemini_entry or (now - last_gemini_refresh) >= self.quota_ttl_s
         if gemini_stale and not gemini_busy:
             self._refresh_gemini_quota_async()
 

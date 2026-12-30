@@ -671,8 +671,9 @@ class HeadlessCLIRunner:
 
     def __init__(self, codex_quota_provider: Callable[[], dict[str, Any]] | None = None) -> None:
         self._codex_quota_provider = codex_quota_provider
-        self._codex_lock = threading.Lock()
-        self._codex_run_baselines: dict[str, float] = {}
+        self._codex_locks_guard = threading.Lock()
+        self._codex_locks: dict[str, threading.Lock] = {}
+        self._codex_run_baselines: dict[tuple[str, str], float] = {}
 
     def _codex_budget(self, baseline: float | None = None) -> tuple[str, float | None]:
         """Pause Codex only on genuine near-exhaustion (>=95% 5h used) or runaway single-dispatch burn (>=10% spike)."""
@@ -702,24 +703,27 @@ class HeadlessCLIRunner:
 
     def execute(self, *, agent: str, **kwargs: Any) -> RunResult:
         budget_id = kwargs.pop("budget_id", "")
+        office_id = str(kwargs.pop("office_id", "") or "__default__")
         if normalize_agent(agent) != "codex":
             return self._execute_unchecked(agent=agent, **kwargs)
         model = kwargs.get("model") or DEFAULT_CODEX_MODEL
         effort = kwargs.get("effort", "low")
-        if not self._codex_lock.acquire(blocking=False):
-            return RunResult(False, "codex", model, effort, 1, 0, "", "Codex paused: another Codex dispatch is already using the quota budget.")
+        with self._codex_locks_guard:
+            office_lock = self._codex_locks.setdefault(office_id, threading.Lock())
+        if not office_lock.acquire(blocking=False):
+            return RunResult(False, "codex", model, effort, 1, 0, "", "Codex paused: another Codex dispatch is already running in this office.")
         try:
             reason, baseline = self._codex_budget()
             if reason:
                 return RunResult(False, "codex", model, effort, 1, 0, "", reason)
             if budget_id and baseline is not None:
-                baseline = self._codex_run_baselines.setdefault(budget_id, baseline)
+                baseline = self._codex_run_baselines.setdefault((office_id, budget_id), baseline)
                 reason, _ = self._codex_budget(baseline)
                 if reason:
                     return RunResult(False, "codex", model, effort, 1, 0, "", reason)
             return self._execute_unchecked(agent=agent, quota_check=lambda: self._codex_budget(baseline)[0], **kwargs)
         finally:
-            self._codex_lock.release()
+            office_lock.release()
 
     def _execute_unchecked(
         self,

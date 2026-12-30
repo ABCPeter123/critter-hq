@@ -201,6 +201,13 @@ class TestOrchestrator(unittest.TestCase):
             self.assertIn(marker, str(final["prompt"]))
         self.assertEqual(set(tasks[-1]["deps"]), {t["task_id"] for t in tasks[:-1]})
 
+    def test_only_fast_review_disables_read_tools(self) -> None:
+        task = {"mode": "read-only", "prompt": "Inspect the latest log and verify the failure."}
+        for stage in ("analysis", "plan", "review", "advisor"):
+            self.assertFalse(OfficeOrchestrator._is_context_only(task, stage))
+        task["prompt"] = OfficeOrchestrator._FAST_REVIEW_HEADER + " Do NOT call tools."
+        self.assertTrue(OfficeOrchestrator._is_context_only(task, "review"))
+
     def test_single_provider_review_discloses_independence_limit(self) -> None:
         oid = self.office["office_id"]
         self.store.update_office_settings(oid, {"providers": {"codex":{"enabled":False}, "gemini":{"enabled":False}, "claude":{"enabled":False}}})
@@ -755,6 +762,14 @@ class TestOrchestrator(unittest.TestCase):
         self.assertIn("TEAMMATE HANDOFF", str(runner.calls[1]["prompt"]))
         self.assertIn("qwen completed cleanly.", str(runner.calls[1]["prompt"]))
 
+    def test_stop_keeps_worker_lease_until_worker_releases_it(self) -> None:
+        oid = self.office["office_id"]
+        self.assertTrue(self.store.acquire_leases(oid, "task_a", "qwen", ["app.py"])[0])
+        OfficeOrchestrator(self.store, runner=FakeRunner()).stop_office_runs(oid)
+        self.assertFalse(self.store.acquire_leases(oid, "task_b", "codex", ["app.py"])[0])
+        self.store.release_leases(oid, "task_a")
+        self.assertTrue(self.store.acquire_leases(oid, "task_b", "codex", ["app.py"])[0])
+
     def test_file_leases_prevent_conflicts(self) -> None:
         oid = self.office["office_id"]
         ok1, c1 = self.store.acquire_leases(oid, "task_a", "qwen", ["app.py"])
@@ -837,16 +852,25 @@ class TestOrchestrator(unittest.TestCase):
         wave1_agents = {t["assigned_agent"].split("|")[0] for t in tasks_5 if not t["deps"]}
         self.assertEqual(wave1_agents, {"orchestrator", "qwen", "gemini"})
 
-        # Pure questions auto-downgrade to a single fast read-only answer even when UI mode is 'edit'!
+        # Explicit 'edit' mode is never silently downgraded to read-only.
         run_q, tasks_q = orch.plan_tasks(
             office_id=oid,
             objective="tell me the commands to run jarvis",
             strategy="auto",
             mode="edit",
         )
-        self.assertEqual(len(tasks_q), 1)
-        self.assertEqual(tasks_q[0]["mode"], "read-only")
-        self.assertTrue(tasks_q[0]["assigned_agent"].startswith("qwen|"))
+        self.assertTrue(any(t["mode"] == "edit" for t in tasks_q))
+
+        # Pure questions in read-only mode run as a single fast read-only answer.
+        _, tasks_ro = orch.plan_tasks(
+            office_id=oid,
+            objective="tell me the commands to run jarvis",
+            strategy="auto",
+            mode="read-only",
+        )
+        self.assertEqual(len(tasks_ro), 1)
+        self.assertEqual(tasks_ro[0]["mode"], "read-only")
+        self.assertTrue(tasks_ro[0]["assigned_agent"].startswith("qwen|"))
 
     def test_5stage_edit_escalates_automatically_when_mochi_fails(self) -> None:
         # Simulate Mochi (qwen) failing — Pip must automatically escalate [search] and [edit] to Tier 2 paid agent!
@@ -1091,7 +1115,7 @@ class TestOrchestrator(unittest.TestCase):
             office_id=oid,
             objective="The UI is mismatched in the floor plan where agents are not aligned, please check.",
             strategy="auto",
-            mode="edit",
+            mode="read-only",
         )
         self.assertEqual(diag_tasks[0]["mode"], "read-only")
         self.assertTrue(diag_tasks[0]["assigned_agent"].startswith("gemini|"))
@@ -1121,7 +1145,7 @@ class TestOrchestrator(unittest.TestCase):
         orch = OfficeOrchestrator(self.store, runner=FakeRunner())
         oid = self.office["office_id"]
         for objective in ("Why did that bug happen?", "Review the code for problems"):
-            _, tasks = orch.plan_tasks(office_id=oid, objective=objective, mode="edit")
+            _, tasks = orch.plan_tasks(office_id=oid, objective=objective, mode="read-only")
             self.assertEqual(len(tasks), 1)
             self.assertEqual(tasks[0]["mode"], "read-only")
 
@@ -1267,6 +1291,57 @@ class TestOrchestrator(unittest.TestCase):
             ],
         )
         self.assertNotIn("**Outcome:** Manual check:", rep)
+
+    def test_execute_run_auto_commits_and_pushes_verified_edits_to_remote(self) -> None:
+        import subprocess
+        from critter_hq.runners.cli_runner import RunResult
+
+        bare = Path(self.tmp.name) / "bare_origin.git"
+        subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+        ws = Path(self.office["workspace_path"])
+        subprocess.run(["git", "init", "-b", "main"], cwd=ws, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@critterhq.local"], cwd=ws, check=True)
+        subprocess.run(["git", "config", "user.name", "Critter Test"], cwd=ws, check=True)
+        subprocess.run(["git", "remote", "add", "origin", str(bare)], cwd=ws, check=True)
+        subprocess.run(["git", "add", "."], cwd=ws, check=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=ws, check=True, capture_output=True)
+        subprocess.run(["git", "push", "-u", "origin", "main"], cwd=ws, check=True, capture_output=True)
+
+        class _EditingRunner(FakeRunner):
+            def execute(self, **kwargs):
+                self.calls.append(kwargs)
+                if kwargs["mode"] == "edit":
+                    (Path(kwargs["cwd"]) / "app.py").write_text(
+                        "def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8"
+                    )
+                    return RunResult(
+                        ok=True, agent=kwargs["agent"], model="fake", effort="low",
+                        exit_code=0, duration_s=0.1,
+                        output="## What changed\n- Updated add() implementation.\n\n## How to use\n1. Call add(1, 2).",
+                    )
+                if "[review]" in kwargs["prompt"] or "STAGE 5" in kwargs["prompt"]:
+                    return RunResult(
+                        ok=True, agent=kwargs["agent"], model="fake", effort="low",
+                        exit_code=0, duration_s=0.1, output="APPROVED\n- Verified cleanly.",
+                    )
+                return super().execute(**kwargs)
+
+        orch = OfficeOrchestrator(self.store, runner=_EditingRunner())
+        oid = self.office["office_id"]
+        run, _ = orch.plan_tasks(office_id=oid, objective="Update add helper", strategy="smart", mode="edit")
+        res = orch.execute_run(office_id=oid, run_id=run["run_id"])
+        self.assertEqual(res["status"], "completed")
+
+        # Verify commit was pushed to origin and Pip's final report mentions GitHub
+        log_p = subprocess.run(
+            ["git", "--git-dir", str(bare), "log", "main", "--oneline", "-n", "1"],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertIn(run["run_id"], log_p.stdout)
+        msgs = self.store.list_messages(oid)
+        final_msg = next(m for m in msgs if m.get("run_id") == run["run_id"] and m["msg_type"] == "final_report")
+        self.assertIn("**GitHub:**", final_msg["body"])
+        self.assertIn("pushed to GitHub", final_msg["body"])
 
 
 if __name__ == "__main__":

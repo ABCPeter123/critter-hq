@@ -740,6 +740,11 @@ def execute_native_qwen(
                 err_lines.append(f"Qwen HTTP error: {exc}")
             break
 
+        if cancel_event and cancel_event.is_set():
+            cancelled = True
+            err_lines.append("Stopped by Boss.")
+            break
+
         usage = data.get("usage") or {}
         in_tokens = max(in_tokens, int(usage.get("prompt_tokens") or 0))
         out_tokens += int(usage.get("completion_tokens") or 0)
@@ -781,6 +786,11 @@ def execute_native_qwen(
 
         loop_aborted = False
         for tc in tool_calls:
+            if cancel_event and cancel_event.is_set():
+                cancelled = True
+                err_lines.append("Stopped by Boss.")
+                loop_aborted = True
+                break
             fn = tc.get("function") or {}
             tname = str(fn.get("name") or "")
             raw_args = fn.get("arguments") or "{}"

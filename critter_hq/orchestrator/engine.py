@@ -51,6 +51,7 @@ from critter_hq.runners.cli_runner import (
     run_deterministic_test_stage,
     try_optional_local_triage,
 )
+from critter_hq.runners.git_vcs import auto_commit_and_push, is_temp_workspace
 from critter_hq.runners.qwen_native import classify_complexity_with_qwen, split_parallel_subtasks_with_qwen
 from critter_hq.store.db import CritterStore
 
@@ -142,7 +143,7 @@ class OfficeOrchestrator:
         return eff, q_status
 
     def stop_office_runs(self, office_id: str) -> int:
-        """Immediately & safely halt all active agents, pending tasks, and leases in ONLY this office."""
+        """Request cancellation of active work in this office."""
         with self._cancel_lock:
             with self.store._lock:
                 rows = self.store.conn.execute(
@@ -164,18 +165,7 @@ class OfficeOrchestrator:
                 "UPDATE runs SET status = 'cancelled', updated_at = ? WHERE office_id = ? AND status IN ('queued', 'running')",
                 (dt.datetime.now(dt.timezone.utc).isoformat(), office_id),
             )
-            self.store.conn.execute("DELETE FROM file_leases WHERE office_id = ?", (office_id,))
             self.store.conn.commit()
-
-        # Despawn ephemeral subagents and return permanent crew in THIS office to sleep cleanly
-        for p in self.store.get_office_presence(office_id):
-            aid = p["agent_id"]
-            if p.get("profile", {}).get("is_ephemeral"):
-                self.store.despawn_subagent(office_id, aid)
-            elif aid == "orchestrator":
-                self.store.set_agent_presence(office_id, aid, state="sleeping", station="boss_desk", bubble="Stopped cleanly — ready when you are!")
-            elif p["state"] != "sleeping":
-                self.store.set_agent_presence(office_id, aid, state="sleeping", station="nap_zone", bubble="Zzz...")
 
         stopped_cnt = max(len(events), cancelled_tasks)
         if stopped_cnt:
@@ -184,7 +174,7 @@ class OfficeOrchestrator:
                 sender="Pip",
                 recipient="Boss",
                 msg_type="chat",
-                body=f"🛑 Stopped this office cleanly ({len(events)} live process(es) signalled, {cancelled_tasks} task(s) cancelled, file leases released). Other offices & Qwen untouched!",
+                body=f"🛑 Stop requested for this office ({len(events)} active dispatch(es) signalled, {cancelled_tasks} task(s) cancelled). Workers may still be stopping; file leases remain until their tasks finish.",
             )
         return stopped_cnt
 
@@ -265,6 +255,7 @@ class OfficeOrchestrator:
                 effort=route["effort"],
                 timeout_s=60,
                 allow_high_cost=settings["tuning"]["allow_high_cost"],
+                **({"office_id": office_id} if isinstance(self.runner, HeadlessCLIRunner) else {}),
             )
             if not res.ok:
                 return {"ok": False, "error": res.stderr_tail or "AI assist failed", "provider": route["provider"]}
@@ -354,6 +345,7 @@ class OfficeOrchestrator:
             effort=route["effort"],
             timeout_s=90,
             allow_high_cost=settings["tuning"]["allow_high_cost"],
+            **({"office_id": oid} if isinstance(self.runner, HeadlessCLIRunner) else {}),
         )
         if not res.ok:
             return None
@@ -515,7 +507,7 @@ class OfficeOrchestrator:
         def _review_prompt(obj: str, *, context_only: bool = False) -> str:
             if context_only:
                 return (
-                    "STAGE 5 [review] — Fast single-turn diff review. Do NOT edit files or call tools.\n"
+                    f"{self._FAST_REVIEW_HEADER} Do NOT edit files or call tools.\n"
                     "You are reviewing ONLY the supplied GIT DIFF, worker verification summary, and AUTOMATED TEST RESULT.\n"
                     "Be practical and bug-focused:\n"
                     "1. Start with `APPROVED` when the diff is clean, addresses the request, introduces no concrete bugs/regressions, "
@@ -817,7 +809,7 @@ class OfficeOrchestrator:
                 effort_override=effort,
                 allow_high_cost=allow_high_cost,
             )
-            if is_read_only_question(objective) and (mode != "read-only" or is_bug_diagnosis_question(objective)):
+            if is_read_only_question(objective) and mode == "read-only" and is_bug_diagnosis_question(objective):
                 qa_route = primary
                 needs_vision_or_diag = is_bug_diagnosis_question(objective) or ("[Attached image:" in objective)
                 capable = next((p for p in choose_balanced_editor_order(settings, quota_status) if p in ("gemini", "codex")), None)
@@ -850,7 +842,7 @@ class OfficeOrchestrator:
             # Smart Q&A shortcut: if Boss asks a pure question ("tell me the command to run jarvis"),
             # answer quickly in read-only mode even if the UI dropdown was left on Edit!
             # Route real bug/UI/performance diagnoses to Nova (low effort, fast & accurate) instead of 4B Mochi.
-            if is_read_only_question(objective) and (mode != "read-only" or is_bug_diagnosis_question(objective)):
+            if is_read_only_question(objective) and mode == "read-only" and is_bug_diagnosis_question(objective):
                 qa_route = primary
                 needs_vision_or_diag = is_bug_diagnosis_question(objective) or ("[Attached image:" in objective)
                 capable = next((p for p in ("gemini", "codex") if settings["providers"].get(p, {}).get("enabled")), None)
@@ -1316,13 +1308,6 @@ class OfficeOrchestrator:
         extra_note = ""
 
         if all_succeeded:
-            self.store.add_milestone(
-                office_id,
-                f"Completed: {objective_text[:80]}{vcs_note}",
-                kind="milestone",
-                status="done",
-                details=f"Run {run_id} finished {len(done_tasks)} task(s) for: {objective_text}",
-            )
             diff_after = get_git_diff_summary(workspace, max_chars=400)
             changed_py = [f for f in diff_after.get("changed_files", []) if f.startswith("critter_hq/") and f.endswith(".py")]
             if changed_py:
@@ -1330,6 +1315,43 @@ class OfficeOrchestrator:
                     f"The backend server code changed ({len(changed_py)} file(s)) — "
                     "restart CritterHQ so the new updates take effect live."
                 )
+            had_edit = any(
+                t.get("mode") == "edit" or str(t.get("title", "")).startswith(("[edit]", "[fix]"))
+                for t in done_tasks
+            )
+            if had_edit and settings["tuning"].get("auto_git_push", True):
+                allow_remote = type(self.runner) is HeadlessCLIRunner and not is_temp_workspace(workspace)
+                vcs = auto_commit_and_push(
+                    workspace,
+                    objective_text,
+                    run_id,
+                    push=True,
+                    ensure_repo=not is_temp_workspace(workspace),
+                    create_remote=allow_remote,
+                    repo_name=office.get("name"),
+                )
+                if vcs.get("pushed"):
+                    sha = vcs.get("sha") or ""
+                    branch = vcs.get("branch") or "main"
+                    n_files = len(vcs.get("files") or [])
+                    vcs_note = f" · pushed {sha}" if sha else " · pushed to GitHub"
+                    repo_extra = f" (created private GitHub repo {vcs['repo']})" if vcs.get("created_repo") and vcs.get("repo") else ""
+                    vcs_detail = f"Committed {n_files} file(s) ({sha}) and pushed to GitHub ({branch}){repo_extra}."
+                elif vcs.get("committed"):
+                    sha = vcs.get("sha") or ""
+                    n_files = len(vcs.get("files") or [])
+                    push_err = vcs.get("push_error") or vcs.get("reason") or "no GitHub remote configured"
+                    vcs_note = f" · committed {sha} (push pending)"
+                    vcs_detail = f"Committed {n_files} file(s) locally ({sha}), but GitHub push failed: {push_err}"
+                elif vcs.get("error"):
+                    vcs_detail = f"Git auto-commit failed: {vcs['error']}"
+            self.store.add_milestone(
+                office_id,
+                f"Completed: {objective_text[:80]}{vcs_note}",
+                kind="milestone",
+                status="done",
+                details=f"Run {run_id} finished {len(done_tasks)} task(s) for: {objective_text}",
+            )
 
         # Pip synthesizes all crew reports into one warm, human-friendly final report (using local Qwen when live!)
         self.store.set_agent_presence(
@@ -1631,6 +1653,8 @@ class OfficeOrchestrator:
                 next_step = brief(next_raw.split(";", 1)[0], 230)
                 if next_step:
                     lines.append("**Next:** " + next_step)
+        if vcs_detail:
+            lines.append("**GitHub:** " + vcs_detail)
         if extra_note:
             lines.append("**Action:** " + brief(extra_note, 180))
         return "\n\n".join(lines)
@@ -1710,6 +1734,13 @@ class OfficeOrchestrator:
         t.start()
         self._bg_threads.append(t)
         return {"ok": True, "demo_started": True}
+
+    _FAST_REVIEW_HEADER = "STAGE 5 [review] — Fast single-turn diff review."
+
+    @classmethod
+    def _is_context_only(cls, task: dict[str, Any], stage: str) -> bool:
+        return (stage == "review" and task["mode"] == "read-only"
+                and task["prompt"].startswith(cls._FAST_REVIEW_HEADER))
 
     @staticmethod
     def _detect_stage(title: str, mode: str) -> str:
@@ -1853,6 +1884,7 @@ class OfficeOrchestrator:
                         "cancel_event": cancel_ev,
                         "extra_folders": extra_dirs,
                         "budget_id": run_id,
+                        "office_id": office_id,
                         "context_only": context_only and provider in ("codex", "qwen"),
                     })
                 if cancel_ev.is_set():
@@ -2424,7 +2456,7 @@ class OfficeOrchestrator:
                     timeout_s=(min(timeout_s, 55) if str(task["title"]).startswith("[scout]") else
                                min(timeout_s, 120) if cur_prov == "qwen" and stage == "edit" and len(attempts_plan) > 1 else timeout_s),
                     original_task_prompt=task["prompt"],
-                    context_only=(cur_prov in ("codex", "qwen") and stage in ("review", "advisor", "plan") and task["mode"] == "read-only"),
+                    context_only=self._is_context_only(task, stage),
                 )
                 with self._cancel_lock:
                     if run_id in self._cancelled_runs:

@@ -8,8 +8,10 @@ Guarantees:
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +48,193 @@ def _run_git(workspace: Path, args: list[str], *, timeout_s: int = 25) -> subpro
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     return subprocess.run([git_exe, *args], **kwargs)
+
+
+def _run_gh(workspace: Path, args: list[str], *, timeout_s: int = 30) -> subprocess.CompletedProcess[str]:
+    gh_exe = shutil.which("gh") or "gh"
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GH_PROMPT_DISABLED"] = "1"
+    kwargs: dict[str, Any] = {
+        "cwd": str(workspace),
+        "env": env,
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout_s,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return subprocess.run([gh_exe, *args], **kwargs)
+
+
+def is_temp_workspace(workspace: Path) -> bool:
+    """Return True if workspace lives inside the OS temp directory (e.g. unit tests)."""
+    try:
+        tmp_root = Path(tempfile.gettempdir()).resolve()
+        ws_res = workspace.resolve()
+        return ws_res == tmp_root or tmp_root in ws_res.parents
+    except OSError:
+        return False
+
+
+def _sanitize_repo_name(name: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", (name or "").strip()).strip("-.")
+    return slug[:80] or "critterhq-project"
+
+
+_DEFAULT_GITIGNORE = """# CritterHQ safe defaults
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.log
+__pycache__/
+*.pyc
+.venv/
+venv/
+node_modules/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
+dist/
+build/
+tmp/
+temp/
+.data/
+data/
+"""
+
+
+def _ensure_default_gitignore(workspace: Path) -> None:
+    gi = workspace / ".gitignore"
+    if not gi.exists():
+        try:
+            gi.write_text(_DEFAULT_GITIGNORE, encoding="utf-8")
+        except OSError:
+            pass
+
+
+def ensure_github_remote(
+    workspace: Path,
+    *,
+    repo_name: str | None = None,
+    private: bool = True,
+    create_if_missing: bool = True,
+) -> dict[str, Any]:
+    """Ensure workspace has a local git repo and (optionally) a GitHub remote for version history."""
+    if not shutil.which("git"):
+        return {"ok": False, "is_git": False, "remote": "", "created_repo": False, "reason": "git not installed"}
+
+    if not (workspace / ".git").exists():
+        if not create_if_missing:
+            return {"ok": False, "is_git": False, "remote": "", "created_repo": False, "reason": "Not a git repository"}
+        init_p = _run_git(workspace, ["init", "-b", "main"])
+        if init_p.returncode != 0:
+            init_p = _run_git(workspace, ["init"])
+        if init_p.returncode != 0:
+            return {
+                "ok": False,
+                "is_git": False,
+                "remote": "",
+                "created_repo": False,
+                "error": (init_p.stderr or init_p.stdout or "git init failed").strip()[:300],
+            }
+        _ensure_default_gitignore(workspace)
+
+    rem_p = _run_git(workspace, ["remote"])
+    remotes = [r.strip() for r in (rem_p.stdout or "").splitlines() if r.strip()]
+    if remotes:
+        target = "origin" if "origin" in remotes else remotes[0]
+        return {"ok": True, "is_git": True, "remote": target, "created_repo": False}
+
+    if not create_if_missing or os.environ.get("CRITTER_HQ_DISABLE_GITHUB_CREATE") == "1" or is_temp_workspace(workspace):
+        return {
+            "ok": True,
+            "is_git": True,
+            "remote": "",
+            "created_repo": False,
+            "reason": "No git remote configured",
+        }
+
+    if not shutil.which("gh"):
+        return {
+            "ok": True,
+            "is_git": True,
+            "remote": "",
+            "created_repo": False,
+            "reason": "No git remote configured and GitHub CLI (gh) is not installed",
+        }
+
+    auth_p = _run_gh(workspace, ["auth", "status"], timeout_s=15)
+    if auth_p.returncode != 0:
+        return {
+            "ok": True,
+            "is_git": True,
+            "remote": "",
+            "created_repo": False,
+            "reason": "No git remote configured and GitHub CLI (gh) is not authenticated",
+        }
+
+    head_check = _run_git(workspace, ["rev-parse", "--verify", "HEAD"])
+    if head_check.returncode != 0:
+        _ensure_default_gitignore(workspace)
+        dirty = _list_dirty_paths(workspace)
+        safe = [p for p in dirty if is_safe_to_commit(workspace, p)[0]]
+        if not safe:
+            return {
+                "ok": True,
+                "is_git": True,
+                "remote": "",
+                "created_repo": False,
+                "reason": "Repository has no commits or safe files to push yet",
+            }
+        _run_git(workspace, ["add", "--", *safe])
+        st_p = _run_git(workspace, ["diff", "--cached", "--name-only"])
+        if not (st_p.stdout or "").strip():
+            return {
+                "ok": True,
+                "is_git": True,
+                "remote": "",
+                "created_repo": False,
+                "reason": "No safe files staged for initial GitHub push",
+            }
+        cm_p = _run_git(workspace, ["commit", "-m", "chore(critterhq): initial commit"])
+        if cm_p.returncode != 0:
+            return {
+                "ok": True,
+                "is_git": True,
+                "remote": "",
+                "created_repo": False,
+                "error": (cm_p.stderr or cm_p.stdout or "initial commit failed").strip()[:300],
+            }
+
+    slug = _sanitize_repo_name(repo_name or workspace.name)
+    vis_flag = "--private" if private else "--public"
+    gh_p = _run_gh(workspace, ["repo", "create", slug, vis_flag, "--source=.", "--remote=origin", "--push"], timeout_s=45)
+    if gh_p.returncode != 0:
+        return {
+            "ok": True,
+            "is_git": True,
+            "remote": "",
+            "created_repo": False,
+            "error": (gh_p.stderr or gh_p.stdout or "gh repo create failed").strip()[:300],
+        }
+    return {
+        "ok": True,
+        "is_git": True,
+        "remote": "origin",
+        "created_repo": True,
+        "repo": slug,
+        "pushed_initial": True,
+    }
 
 
 def is_safe_to_commit(workspace: Path, rel_path: str) -> tuple[bool, str]:
@@ -143,10 +332,26 @@ def auto_commit_and_push(
     run_id: str,
     *,
     push: bool = True,
+    ensure_repo: bool = False,
+    create_remote: bool = False,
+    repo_name: str | None = None,
 ) -> dict[str, Any]:
     """Safely commit verified code changes (skipping cache/memory/DBs/secrets) and push to GitHub remote."""
-    if not shutil.which("git") or not (workspace / ".git").exists():
+    if not shutil.which("git"):
         return {"ok": False, "is_git": False, "committed": False, "pushed": False, "reason": "Not a git repository"}
+
+    if not (workspace / ".git").exists():
+        if not ensure_repo:
+            return {"ok": False, "is_git": False, "committed": False, "pushed": False, "reason": "Not a git repository"}
+        init_res = ensure_github_remote(workspace, repo_name=repo_name, create_if_missing=True)
+        if not init_res.get("is_git"):
+            return {
+                "ok": False,
+                "is_git": False,
+                "committed": False,
+                "pushed": False,
+                "reason": init_res.get("error") or init_res.get("reason") or "Failed to initialize git repository",
+            }
 
     dirty = _list_dirty_paths(workspace)
     safe_files: list[str] = []
@@ -217,10 +422,22 @@ def auto_commit_and_push(
     rebased = False
     backup_branch = ""
     push_error = ""
+    created_repo = False
+    created_repo_name = ""
     if push:
         rem_p = _run_git(workspace, ["remote"])
         remotes = [r.strip() for r in (rem_p.stdout or "").splitlines() if r.strip()]
-        if remotes:
+        if not remotes and create_remote:
+            rem_res = ensure_github_remote(workspace, repo_name=repo_name, create_if_missing=True)
+            if rem_res.get("remote"):
+                remotes = [rem_res["remote"]]
+                created_repo = bool(rem_res.get("created_repo"))
+                created_repo_name = str(rem_res.get("repo") or "")
+                if rem_res.get("pushed_initial"):
+                    pushed = True
+            elif rem_res.get("error") or rem_res.get("reason"):
+                push_error = str(rem_res.get("error") or rem_res.get("reason"))[:300]
+        if remotes and not pushed:
             target_remote = "origin" if "origin" in remotes else remotes[0]
             push_args = ["push", target_remote, branch] if branch and branch != "HEAD" else ["push"]
             pp = _run_git(workspace, push_args, timeout_s=30)
@@ -257,6 +474,8 @@ def auto_commit_and_push(
                             )[:300]
                 else:
                     push_error = first_err[:300]
+        elif not push_error:
+            push_error = "No git remote configured"
 
     return {
         "ok": True,
@@ -265,6 +484,8 @@ def auto_commit_and_push(
         "pushed": pushed,
         "rebased": rebased,
         "backup_branch": backup_branch,
+        "created_repo": created_repo,
+        "repo": created_repo_name,
         "push_error": push_error,
         "sha": new_sha,
         "branch": backup_branch or branch,

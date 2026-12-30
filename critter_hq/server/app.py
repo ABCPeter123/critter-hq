@@ -332,8 +332,11 @@ def _make_handler(app: CritterApp):
                     district=str(body.get("district") or "engineering"),
                     description=str(body.get("description") or ""),
                 )
+                from critter_hq.runners.git_vcs import ensure_github_remote
+
+                github_info = ensure_github_remote(Path(ws), repo_name=name, create_if_missing=True)
                 kg_stats = app.orchestrator.ensure_indexed(office["office_id"])
-                self._send_json(HTTPStatus.CREATED, {"ok": True, "office": office, "kg": kg_stats})
+                self._send_json(HTTPStatus.CREATED, {"ok": True, "office": office, "kg": kg_stats, "github": github_info})
                 return
 
             parts = [p for p in path.split("/") if p]

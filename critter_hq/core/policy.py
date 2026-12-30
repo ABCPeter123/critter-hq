@@ -319,7 +319,7 @@ DEFAULT_OFFICE_SETTINGS: dict[str, Any] = {
         "task_timeout_s": 600,
         "allow_high_cost": False,
         "adaptive_effort": True,
-        "auto_git_push": False,
+        "auto_git_push": True,
     },
     "extra_folders": [],
 }

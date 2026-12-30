@@ -42,6 +42,9 @@
   const elevator = byId("elevator");
   const floors = new Map();
   const MAX_OFFICES_PER_FLOOR = 4;
+  let currentFloorKey = 0;
+  let elevatorTimer = null;
+  let elevatorRideCursor = null;
   let doorHoverProgress = 0;
 
 
@@ -743,13 +746,42 @@
     }).join("");
   }
 
+  function strollingCrittersHtml() {
+    return ["Pip", "Mochi", "Bolt", "Nova", "Sage"].map((name, i) =>
+      `<span style="--delay:-${i * 2}s">${avatarSvg(name)}</span>`
+    ).join("");
+  }
+
+  function updateElevatorPeek(key) {
+    const floor = floors.get(key);
+    if (!floor) return;
+    const count = floor.offices.length;
+    const cards = floor.offices.map(o =>
+      `<button type="button" class="elevator-peek-card" data-peek-office="${escHtml(o.office_id)}">` +
+      `<strong>${escHtml(o.name)}</strong><span>${o.kg_symbols || 0} sym</span></button>`
+    ).join("");
+    const addCard = count < MAX_OFFICES_PER_FLOOR
+      ? `<button type="button" class="elevator-peek-card is-add" data-peek-add="${escHtml(floor.district)}">+ Open Office</button>`
+      : "";
+    byId("elevatorPeek").innerHTML =
+      `<div class="elevator-peek-head">` +
+        `<strong>Floor ${key + 1} · ${escHtml(floor.district)}</strong>` +
+        `<span>${count}/${MAX_OFFICES_PER_FLOOR} offices open</span>` +
+      `</div>` +
+      `<div class="elevator-peek-stage">${strollingCrittersHtml()}</div>` +
+      `<div class="elevator-peek-offices">${cards}${addCard}</div>`;
+  }
+
   function showFloor(key) {
+    if (!floors.has(key)) return;
+    currentFloorKey = key;
     const { district, offices } = floors.get(key);
     const keys = [...floors.keys()];
+    byId("floorSlider").value = key + 1;
+    byId("floorSliderValue").textContent = key + 1;
+    byId("floorSlider").setAttribute("aria-valuetext", `Floor ${key + 1}, ${district}`);
     byId("floorBadge").textContent = `Floor ${key + 1} · ${district} (${offices.length}/${MAX_OFFICES_PER_FLOOR})`;
-    const actors = ["Pip","Mochi","Bolt","Nova","Sage"].map((name,i) =>
-      `<span style="--delay:-${i*2}s">${avatarSvg(name)}</span>`
-    ).join("");
+    const actors = strollingCrittersHtml();
     rooms.innerHTML = offices.map(o =>
       `<button data-office-id="${escHtml(o.office_id)}">
         <div class="room-stage">${actors}</div>
@@ -760,9 +792,16 @@
       rooms.insertAdjacentHTML("beforeend", `<button data-add-slot="${escHtml(district)}">+ Open Office</button>`);
     }
     building.classList.remove("hidden");
-    elevator.innerHTML = keys.map(k =>
-      `<button class="btn btn-cream" value="${k}" ${k === key ? "disabled" : ""}>Floor ${k+1} · ${escHtml(floors.get(k).district)}</button>`
-    ).join("");
+    byId("elevatorDir").textContent = "◆";
+    byId("elevatorDisplay").textContent = `Floor ${key + 1} · ${district}`;
+    updateElevatorPeek(key);
+    byId("elevatorFloors").innerHTML = keys.map(k => {
+      const f = floors.get(k);
+      return `<button type="button" class="elev-floor-btn" data-floor="${k}" ${k === key ? 'aria-current="true"' : ""}>` +
+        `<span class="elev-num">${k + 1}</span>` +
+        `<span class="elev-meta"><strong>${escHtml(f.district)}</strong><span>${f.offices.length}/${MAX_OFFICES_PER_FLOOR} offices</span></span>` +
+        `</button>`;
+    }).join("");
   }
 
   function openFloorView() {
@@ -790,6 +829,8 @@
       }
       floor.offices.push(o);
     }
+    byId("floorSlider").max = Math.max(1, floors.size);
+    byId("floorSlider").disabled = floors.size < 2;
     officeSelect.innerHTML = offices.map(o =>
       `<option value="${o.office_id}">${escHtml(o.name)} (${o.kg_symbols} sym)</option>`
     ).join("");
@@ -859,6 +900,14 @@
 
   async function selectOffice(officeId) {
     currentOfficeId = officeId;
+    for (const [key, floor] of floors) {
+      if (floor.offices.some(o => o.office_id === officeId)) {
+        byId("floorSlider").value = key + 1;
+        byId("floorSliderValue").textContent = key + 1;
+        byId("floorSlider").setAttribute("aria-valuetext", `Floor ${key + 1}, ${floor.district}`);
+        break;
+      }
+    }
     showOffice();
     officeSelect.value = officeId;
     currentThreadId = "general";
@@ -983,16 +1032,135 @@
     await refreshOfficeState(currentOfficeId);
   });
 
+  let elevatorAudioCtx = null;
+
+  function playElevatorDing() {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      if (!elevatorAudioCtx) elevatorAudioCtx = new AudioCtx();
+      if (elevatorAudioCtx.state === "suspended") elevatorAudioCtx.resume();
+      const now = elevatorAudioCtx.currentTime;
+      [[783.99, 0], [1046.5, 0.14]].forEach(([freq, offset]) => {
+        const osc = elevatorAudioCtx.createOscillator();
+        const gain = elevatorAudioCtx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(freq, now + offset);
+        gain.gain.setValueAtTime(0.001, now + offset);
+        gain.gain.exponentialRampToValueAtTime(0.16, now + offset + 0.015);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + offset + 0.55);
+        osc.connect(gain);
+        gain.connect(elevatorAudioCtx.destination);
+        osc.start(now + offset);
+        osc.stop(now + offset + 0.58);
+      });
+    } catch { /* ignore audio errors in restricted environments */ }
+  }
+
+  function cancelElevatorRide() {
+    if (elevatorTimer) {
+      clearTimeout(elevatorTimer);
+      clearInterval(elevatorTimer);
+      elevatorTimer = null;
+    }
+    const cabin = byId("elevatorCabin");
+    if (cabin) cabin.classList.remove("is-traveling", "doors-open");
+    if (elevatorRideCursor !== null) {
+      const stoppedAt = elevatorRideCursor;
+      elevatorRideCursor = null;
+      showFloor(stoppedAt);
+    }
+    byId("elevatorFloors").querySelectorAll(".is-target").forEach(b => b.classList.remove("is-target"));
+  }
+
+  function exitElevator() {
+    cancelElevatorRide();
+    elevator.classList.add("hidden");
+    byId("btnOpenElevator").focus();
+  }
+
   officeSelect.addEventListener("change", () => selectOffice(officeSelect.value));
   byId("btnBackToRoom").onclick = showOffice;
-  byId("btnOpenElevator").onclick = () => elevator.showModal();
-  elevator.onclick = e => { if (e.target === elevator || e.target.matches("button")) elevator.close();
-    if (e.target.matches("button")) showFloor(Number(e.target.value)); };
+  byId("floorSlider").addEventListener("input", e => { cancelElevatorRide(); elevator.classList.add("hidden"); showFloor(Number(e.target.value) - 1); });
+  byId("btnOpenElevator").onclick = () => {
+    cancelElevatorRide();
+    updateElevatorPeek(currentFloorKey);
+    elevator.classList.remove("hidden");
+    const activeBtn = byId("elevatorFloors").querySelector('button[aria-current="true"]');
+    (activeBtn || byId("btnExitElevator")).focus();
+  };
+  byId("btnExitElevator").onclick = exitElevator;
+  byId("btnElevatorBell").onclick = () => {
+    const floor = floors.get(currentFloorKey);
+    const label = floor ? `Floor ${currentFloorKey + 1} · ${floor.district}` : "";
+    playElevatorDing();
+    byId("elevatorDisplay").textContent = `🔔 Ding! · ${label}`;
+  };
+  byId("elevatorPeek").onclick = e => {
+    const card = e.target.closest("button[data-peek-office]");
+    if (card) { selectOffice(card.dataset.peekOffice); return; }
+    const addBtn = e.target.closest("button[data-peek-add]");
+    if (addBtn) {
+      exitElevator();
+      byId("btnCreateOffice").disabled = false;
+      byId("officeCreateStatus").textContent = "";
+      byId("newOfficeDistrict").value = addBtn.dataset.peekAdd || "engineering";
+      dlg.showModal();
+    }
+  };
+  byId("elevatorFloors").onclick = e => {
+    const button = e.target.closest("button[data-floor]");
+    if (!button) return;
+    const target = Number(button.dataset.floor);
+    if (!floors.has(target)) return;
+    cancelElevatorRide();
+    const cabin = byId("elevatorCabin");
+    const dirEl = byId("elevatorDir");
+    const dispEl = byId("elevatorDisplay");
+    if (target === currentFloorKey) {
+      const f = floors.get(target);
+      cabin.classList.add("doors-open");
+      playElevatorDing();
+      dispEl.textContent = `🔔 Ding! · Floor ${target + 1}${f ? ` · ${f.district}` : ""}`;
+      return;
+    }
+    byId("elevatorFloors").querySelectorAll(".is-target").forEach(b => b.classList.remove("is-target"));
+    button.classList.add("is-target");
+    cabin.classList.add("is-traveling");
+    const step = target > currentFloorKey ? 1 : -1;
+    dirEl.textContent = step > 0 ? "▲" : "▼";
+    let cursor = currentFloorKey;
+    elevatorRideCursor = cursor;
+    const steps = Math.abs(target - currentFloorKey);
+    const stepMs = Math.min(160, Math.max(80, Math.floor(480 / steps)));
+    elevatorTimer = setInterval(() => {
+      cursor += step;
+      elevatorRideCursor = cursor;
+      currentFloorKey = cursor;
+      const f = floors.get(cursor);
+      if (f) dispEl.textContent = `Floor ${cursor + 1} · ${f.district}`;
+      if (cursor === target) {
+        clearInterval(elevatorTimer);
+        elevatorTimer = null;
+        elevatorRideCursor = null;
+        cabin.classList.remove("is-traveling");
+        showFloor(target);
+        cabin.classList.add("doors-open");
+        playElevatorDing();
+        dispEl.textContent = `🔔 Ding! · Floor ${target + 1}${f ? ` · ${f.district}` : ""}`;
+      }
+    }, stepMs);
+  };
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape" && !elevator.classList.contains("hidden")) exitElevator();
+  });
   rooms.onclick = (e) => {
     const card = e.target.closest("button[data-office-id]");
     if (card) { selectOffice(card.dataset.officeId); return; }
     const emptySlot = e.target.closest("button[data-add-slot]");
     if (emptySlot) {
+      byId("btnCreateOffice").disabled = false;
+      byId("officeCreateStatus").textContent = "";
       byId("newOfficeDistrict").value = emptySlot.dataset.addSlot || "engineering";
       dlg.showModal();
     }
@@ -1228,25 +1396,48 @@
   });
 
   const dlg = byId("addOfficeDialog");
+  let creatingOffice = false;
+  dlg.addEventListener("cancel", e => { if (creatingOffice) e.preventDefault(); });
   byId("btnAddOffice").addEventListener("click", () => {
+    byId("btnCreateOffice").disabled = false;
+    byId("officeCreateStatus").textContent = "";
     byId("newOfficeDistrict").value = "engineering";
     dlg.showModal();
   });
   byId("btnCancelOffice").addEventListener("click", () => dlg.close());
   byId("addOfficeForm").addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (creatingOffice) return;
     const name = byId("newOfficeName").value.trim();
     const workspace_path = byId("newOfficePath").value.trim();
     const district = byId("newOfficeDistrict").value.trim() || "engineering";
-    const res = await fetch("/api/offices", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, workspace_path, district }),
-    });
-    const data = await res.json();
-    if (!data.ok) { alert(data.error || "Could not create office."); return; }
-    dlg.close();
-    await loadCity(data.office.office_id);
+    creatingOffice = true;
+    byId("btnCreateOffice").disabled = true;
+    byId("btnCancelOffice").disabled = true;
+    byId("btnCreateOffice").textContent = "Creating…";
+    byId("officeCreateStatus").textContent = "Creating and indexing your office. Please wait…";
+    let created = false;
+    try {
+      const res = await fetch("/api/offices", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, workspace_path, district }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || "Could not create office.");
+      created = true;
+      byId("officeCreateStatus").textContent = "Office created. Loading your room…";
+      await loadCity(data.office.office_id);
+      dlg.close();
+      byId("officeCreateStatus").textContent = "";
+    } catch (err) {
+      byId("officeCreateStatus").textContent = created ? "Office created, but it could not be loaded. Refresh the page to open it." : `Could not confirm creation: ${err.message}. Check the office list before trying again.`;
+    } finally {
+      creatingOffice = false;
+      byId("btnCreateOffice").disabled = created;
+      byId("btnCancelOffice").disabled = false;
+      byId("btnCreateOffice").textContent = "Create & Index";
+    }
   });
 
   function drawRoundBox(x, y, w, h, r, fill, stroke, lw = 1.6) {
@@ -1462,7 +1653,9 @@
   let frame = requestAnimationFrame(loop);
 
   function showOffice() {
+    cancelElevatorRide();
     building.classList.add("hidden");
+    elevator.classList.add("hidden");
     if (frame === null) frame = requestAnimationFrame(loop);
   }
 

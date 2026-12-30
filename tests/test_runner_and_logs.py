@@ -7,6 +7,7 @@ import datetime as dt
 import json
 import os
 import io
+import threading
 from pathlib import Path
 from unittest import mock
 
@@ -23,6 +24,28 @@ from critter_hq.telemetry.monitor import _parse_agy_usage_json, _read_codex_quot
 
 
 class TestRunnerAndDiagnostics(unittest.TestCase):
+    def test_codex_dispatch_lock_is_per_office(self) -> None:
+        from critter_hq.runners.cli_runner import HeadlessCLIRunner
+        runner = HeadlessCLIRunner()
+        entered = threading.Event()
+        release = threading.Event()
+        def execute(**kwargs):
+            if kwargs["prompt"] == "first":
+                entered.set()
+                release.wait(5)
+            return RunResult(True, "codex", "model", "low", 0, 1, "ok")
+        with mock.patch.object(runner, "_execute_unchecked", side_effect=execute):
+            thread = threading.Thread(target=lambda: runner.execute(agent="codex", office_id="a", prompt="first", cwd=Path(".")))
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertFalse(runner.execute(agent="codex", office_id="a", prompt="same", cwd=Path(".")).ok)
+                self.assertTrue(runner.execute(agent="codex", office_id="b", prompt="other", cwd=Path(".")).ok)
+            finally:
+                release.set()
+                thread.join(5)
+            self.assertFalse(thread.is_alive())
+
     def test_context_only_detects_tool_calls(self) -> None:
         from critter_hq.runners.cli_runner import _context_only_tool_event
         for kind in ("command_execution", "tool_call", "mcp_tool_call", "collab_tool_call"):
@@ -868,6 +891,77 @@ class TestRunnerAndDiagnostics(unittest.TestCase):
         self.assertEqual(ev2["kind"], "thinking")
         if os.name == "nt":
             self.assertFalse(CritterHTTPServer.allow_reuse_address)
+
+    def test_git_vcs_auto_commit_and_ensure_github_remote(self) -> None:
+        import subprocess
+        from critter_hq.core.policy import DEFAULT_OFFICE_SETTINGS
+        from critter_hq.runners import git_vcs
+
+        self.assertTrue(DEFAULT_OFFICE_SETTINGS["tuning"]["auto_git_push"])
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bare = root / "remote.git"
+            ws = root / "project"
+            ws.mkdir()
+
+            subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+            subprocess.run(["git", "init", "-b", "main"], cwd=ws, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@critterhq.local"], cwd=ws, check=True)
+            subprocess.run(["git", "config", "user.name", "Critter Test"], cwd=ws, check=True)
+            subprocess.run(["git", "remote", "add", "origin", str(bare)], cwd=ws, check=True)
+
+            (ws / "app.py").write_text("print('v1')\n", encoding="utf-8")
+            (ws / ".env").write_text("SECRET=123\n", encoding="utf-8")
+            (ws / "state.db").write_bytes(b"sqlite")
+
+            res = git_vcs.auto_commit_and_push(ws, "Add app entrypoint", "run-123", push=True)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["committed"])
+            self.assertTrue(res["pushed"])
+            self.assertIn("app.py", res["files"])
+            self.assertNotIn(".env", res["files"])
+            self.assertNotIn("state.db", res["files"])
+
+            # Verify remote received the commit
+            log_p = subprocess.run(["git", "--git-dir", str(bare), "log", "main", "--oneline", "-n", "1"], capture_output=True, text=True, check=True)
+            self.assertIn("run-123", log_p.stdout)
+
+        # Verify ensure_github_remote initializes .git + .gitignore and invokes gh repo create when missing
+        with tempfile.TemporaryDirectory() as td2:
+            proj = Path(td2) / "new-app"
+            proj.mkdir()
+            (proj / "main.py").write_text("print('hello')\n", encoding="utf-8")
+
+            gh_calls: list[list[str]] = []
+
+            def fake_gh(workspace: Path, args: list[str], *, timeout_s: int = 30):
+                gh_calls.append(args)
+                return subprocess.CompletedProcess(args=["gh", *args], returncode=0, stdout="ok", stderr="")
+
+            with mock.patch.object(git_vcs, "is_temp_workspace", return_value=False), \
+                 mock.patch.object(git_vcs.shutil, "which", side_effect=lambda name: name), \
+                 mock.patch.object(git_vcs, "_run_gh", side_effect=fake_gh):
+                # Configure git user locally after init by wrapping _run_git
+                orig_run_git = git_vcs._run_git
+
+                def fake_run_git(workspace: Path, args: list[str], *, timeout_s: int = 25):
+                    out = orig_run_git(workspace, args, timeout_s=timeout_s)
+                    if args[:1] == ["init"] and out.returncode == 0:
+                        orig_run_git(workspace, ["config", "user.email", "test@critterhq.local"])
+                        orig_run_git(workspace, ["config", "user.name", "Critter Test"])
+                    return out
+
+                with mock.patch.object(git_vcs, "_run_git", side_effect=fake_run_git):
+                    rem = git_vcs.ensure_github_remote(proj, repo_name="New App", create_if_missing=True)
+
+            self.assertTrue(rem["ok"])
+            self.assertTrue(rem["is_git"])
+            self.assertTrue(rem["created_repo"])
+            self.assertEqual(rem["repo"], "New-App")
+            self.assertTrue((proj / ".gitignore").exists())
+            self.assertEqual(gh_calls[0], ["auth", "status"])
+            self.assertEqual(gh_calls[1][:4], ["repo", "create", "New-App", "--private"])
 
 
 if __name__ == "__main__":

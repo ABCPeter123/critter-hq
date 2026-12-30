@@ -37,6 +37,7 @@
     <section class="office-pane">
       <div class="office-frame">
         <canvas id="officeCanvas" width="1280" height="720" aria-label="Illustrated Cozy Critter Office"></canvas>
+        <div class="floor-slider"><label for="floorSlider">Floor <output id="floorSliderValue">1</output></label><input id="floorSlider" type="range" min="1" max="1" value="1" aria-label="Switch floors" /></div>
         <div class="hover-pill hidden" id="hoverPill"></div>
         <div class="office-meta-chip" id="officeMetaChip">
           <span id="orchBadge">🦉 Pip: Advisor-led</span>
@@ -55,7 +56,36 @@
             <button type="button" id="btnOpenElevator" class="btn btn-cream btn-xs" title="Take the elevator to another floor">🛗 Elevator</button>
           </div>
           <div id="rooms"></div>
-          <dialog id="elevator" class="modal" aria-label="Elevator"></dialog>
+          <div id="elevator" class="elevator-interior hidden" aria-label="Elevator interior" role="dialog" aria-modal="false">
+            <div class="elevator-cabin" id="elevatorCabin">
+              <div class="elevator-ceiling" aria-hidden="true"><span class="elevator-light"></span></div>
+              <div class="elevator-indicator">
+                <span id="elevatorDir" class="elevator-dir" aria-hidden="true">◆</span>
+                <div class="elevator-display" id="elevatorDisplay" aria-live="polite">Floor 1</div>
+              </div>
+              <div class="elevator-stage">
+                <div class="elevator-shaft">
+                  <div class="elevator-peek" id="elevatorPeek"></div>
+                  <div class="elevator-doors" aria-hidden="true">
+                    <span class="door-left"><i class="door-window"></i></span>
+                    <span class="door-right"><i class="door-window"></i></span>
+                  </div>
+                  <div class="elevator-rail" aria-hidden="true"></div>
+                </div>
+                <div class="elevator-panel">
+                  <div class="elevator-panel-head">
+                    <span class="panel-brand">CRITTER LIFT</span>
+                    <span class="panel-sub">Select Floor</span>
+                  </div>
+                  <div id="elevatorFloors" class="elevator-floors"></div>
+                  <div class="elevator-panel-actions">
+                    <button type="button" id="btnElevatorBell" class="btn btn-cream btn-xs" title="Ring elevator bell">🔔 Bell</button>
+                    <button type="button" id="btnExitElevator" class="btn btn-soft btn-xs" title="Step back into hallway">◀|▶ Step Out</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -385,9 +415,10 @@
       <label>Room / Office Name <input id="newOfficeName" required placeholder="e.g. Trading Sim" /></label>
       <label>Project Folder Path <input id="newOfficePath" required placeholder="e.g. E:\workspace\my-project" /></label>
       <label>Floor <input id="newOfficeDistrict" value="engineering"></label>
+      <p id="officeCreateStatus" class="helper-text" role="status" aria-live="polite"></p>
       <div class="modal-actions">
         <button type="button" class="btn btn-soft" id="btnCancelOffice">Cancel</button>
-        <button type="submit" class="btn btn-warm">Create &amp; Index</button>
+        <button type="submit" class="btn btn-warm" id="btnCreateOffice">Create &amp; Index</button>
       </div>
     </form>
   </dialog>
