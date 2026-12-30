@@ -1415,6 +1415,28 @@ class TestOrchestrator(unittest.TestCase):
         self.assertIn("RUNTIME_EVALUATION_OMLX_SPLASH.md", md_report)
         self.assertNotIn("the implementation", md_report)
 
+    def test_smart_strategy_routes_pure_qa_to_readonly_even_in_edit_mode(self) -> None:
+        orch = OfficeOrchestrator(self.store, runner=FakeRunner())
+        oid = self.office["office_id"]
+        _, t_qa = orch.plan_tasks(
+            office_id=oid,
+            objective="how do i run the commands again",
+            strategy="smart",
+            mode="edit",
+        )
+        self.assertEqual(len(t_qa), 1)
+        self.assertEqual(t_qa[0]["mode"], "read-only")
+        self.assertTrue(t_qa[0]["assigned_agent"].startswith("qwen|"))
+
+        _, t_edit = orch.plan_tasks(
+            office_id=oid,
+            objective="Add a dark mode toggle switch in settings and persist the theme preference",
+            strategy="smart",
+            mode="edit",
+        )
+        self.assertIn("do NOT skip requested items", t_edit[0]["prompt"])
+        self.assertIn("NO TOOLS AVAILABLE", t_edit[2]["prompt"])
+
 
 if __name__ == "__main__":
     unittest.main()

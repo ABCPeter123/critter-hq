@@ -524,14 +524,15 @@ class OfficeOrchestrator:
         def _review_prompt(obj: str, *, context_only: bool = False) -> str:
             if context_only:
                 return (
-                    f"{self._FAST_REVIEW_HEADER} Do NOT edit files or call tools.\n"
+                    f"{self._FAST_REVIEW_HEADER} NO TOOLS AVAILABLE — respond in a single message using ONLY the diff, worker report, and test result below.\n"
                     "You are reviewing ONLY the supplied GIT DIFF, worker verification summary, and AUTOMATED TEST RESULT.\n"
                     "Be practical and bug-focused:\n"
-                    "1. Start with `APPROVED` when the diff is clean, addresses the request, introduces no concrete bugs/regressions, "
+                    "1. Start with `APPROVED` when the diff is clean, addresses ALL code parts of the request, introduces no concrete bugs/regressions, "
                     "and automated tests pass — even if untouched files are not shown in the diff or a physical-device/manual check remains "
                     "(list any remaining manual/device check briefly under `Manual check:` after `APPROVED`).\n"
-                    "2. Only start with `CHANGES_REQUIRED:` for concrete code defects, broken logic, wrong IDs, security issues, "
-                    "missing wiring visible in the diff, or failing tests — NEVER reject solely because untouched files, a truncated tail of a large diff, or a physical device weren't directly observed.\n"
+                    "2. Start with `CHANGES_REQUIRED:` for concrete code defects, broken logic, wrong IDs, security issues, "
+                    "missing wiring visible in the diff, failing tests, OR when the worker explicitly deferred requested code fixes to `## Remaining` "
+                    "— NEVER reject solely because untouched files, a truncated tail of a large diff, or a physical device weren't directly observed.\n"
                     "Write 2–3 concise plain-language bullets explaining user-visible behavior.\n\n"
                     f"BOSS OBJECTIVE: {obj}"
                 )
@@ -768,7 +769,9 @@ class OfficeOrchestrator:
                     f"[edit] {obj[:56]}",
                     (
                         f"DIRECT EDIT ({complexity}) — Using the preloaded Knowledge Graph file slices above, "
-                        f"inspect only the exact target files, implement the full request cleanly, and run a fast focused check.\n"
+                        f"inspect only the exact target files, implement the FULL request from beginning to end (do NOT skip requested items), and run a fast focused check.\n"
+                        "COMPLETION RULE: If the request has multiple numbered items or requirements, address EVERY actionable code item before finishing. "
+                        "NEVER defer doable code fixes into '## Remaining' — only list checks that are genuinely impossible headlessly (e.g. physical phone, mic, or live desktop UI click).\n"
                         "Include a '## What changed' section (<=3 plain-language bullets describing user-visible behavior), "
                         "'## How to use' (2-4 concrete steps, commands, or UI controls so the Boss knows how to use/try the new features), "
                         "'## Verification', and '## Remaining'.\n\n"
@@ -826,7 +829,7 @@ class OfficeOrchestrator:
                 effort_override=effort,
                 allow_high_cost=allow_high_cost,
             )
-            if is_read_only_question(objective) and mode == "read-only" and is_bug_diagnosis_question(objective):
+            if is_read_only_question(objective) and (mode != "read-only" or is_bug_diagnosis_question(objective)):
                 qa_route = primary
                 needs_vision_or_diag = is_bug_diagnosis_question(objective) or ("[Attached image:" in objective)
                 capable = next((p for p in choose_balanced_editor_order(settings, quota_status) if p in ("gemini", "codex")), None)
