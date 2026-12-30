@@ -45,6 +45,31 @@ class TestOrchestrator(unittest.TestCase):
         self.store.close()
         self.tmp.cleanup()
 
+    def test_swarm_keywords_route_edits_to_parallel_scouts(self) -> None:
+        orch = OfficeOrchestrator(self.store, runner=FakeRunner())
+        for keyword in ("SWARM", "zerg"):
+            with self.subTest(keyword=keyword):
+                _, tasks = orch.plan_tasks(office_id=self.office["office_id"],
+                    objective=f"{keyword} this feature", strategy="smart", mode="edit")
+                scouts = [t for t in tasks if t["title"].startswith("[scout]")]
+                plan = next(t for t in tasks if t["title"].startswith("[plan]"))
+                self.assertGreaterEqual(len(scouts), 2)
+                self.assertTrue(all(not t["deps"] and t["mode"] == "read-only" for t in scouts))
+                self.assertTrue({t["task_id"] for t in scouts}.issubset(plan["deps"]))
+                self.assertEqual(len([t for t in tasks if t["mode"] == "edit"]), 1)
+
+    def test_swarm_read_only_combines_parallel_findings(self) -> None:
+        orch = OfficeOrchestrator(self.store, runner=FakeRunner())
+        _, tasks = orch.plan_tasks(office_id=self.office["office_id"],
+            objective="zerg this investigation", mode="read-only")
+        self.assertEqual(len(tasks), 3)
+        self.assertTrue(all(t["mode"] == "read-only" for t in tasks))
+        self.assertTrue(all(not t["deps"] for t in tasks[:2]))
+        self.assertEqual(set(tasks[2]["deps"]), {t["task_id"] for t in tasks[:2]})
+        _, normal = orch.plan_tasks(office_id=self.office["office_id"],
+            objective="Investigate swarming behavior", mode="read-only")
+        self.assertEqual(len(normal), 1)
+
     def test_reuses_search_and_same_advisor_review_on_unchanged_workspace(self) -> None:
         from critter_hq.kg.query import build_tier0_search_dossier
         class ModelRunner(FakeRunner):

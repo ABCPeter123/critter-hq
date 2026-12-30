@@ -400,6 +400,7 @@ class OfficeOrchestrator:
         raw_settings = office["settings"]
         settings, quota_status = self._effective_settings_for_quotas(raw_settings)
         strategy_key = strategy.strip().lower()
+        swarm_requested = bool(re.search(r"\b(?:swarm|zerg)\b", objective, re.IGNORECASE))
         if strategy_key == "5-stage" and mode == "read-only":
             raise ValueError("The five-stage implementation workflow needs edit mode. Choose auto for read-only analysis.")
         orch_mode = office.get("orchestrator_mode") or "deterministic"
@@ -456,7 +457,7 @@ class OfficeOrchestrator:
                 lease_paths=leases if t_mode != "read-only" else [],
             )
 
-        if strategy_key == "auto" and mode == "read-only" and orch_mode in ("llm-qwen", "llm-gemini", "llm-terra", "llm-luna"):
+        if not swarm_requested and strategy_key == "auto" and mode == "read-only" and orch_mode in ("llm-qwen", "llm-gemini", "llm-terra", "llm-luna"):
             planner_map = {
                 "llm-qwen": ("qwen", None),
                 "llm-gemini": ("gemini", None),
@@ -576,9 +577,9 @@ class OfficeOrchestrator:
                               next((r for r in advisor_ladder if r["provider"] == "codex" and r["effort"] == "low"), None))
             # A second full scout by the model likely to become the advisor
             # duplicates context and spends quota without adding independence.
-            if paid_scout and paid_scout["provider"] == advisor["provider"]:
+            if not swarm_requested and paid_scout and paid_scout["provider"] == advisor["provider"]:
                 paid_scout = None
-            elif (paid_scout and advisor["provider"] == "codex" and paid_scout["provider"] == "gemini"
+            elif (not swarm_requested and paid_scout and advisor["provider"] == "codex" and paid_scout["provider"] == "gemini"
                   and isinstance(self.runner, HeadlessCLIRunner) and self.runner.codex_preflight()):
                 paid_scout = None
             qwen_scout = next((r for r in advisor_ladder if r["provider"] == "qwen"), None)
@@ -818,7 +819,33 @@ class OfficeOrchestrator:
             return [*edit_tasks, t_test, t_rev]
 
         tasks = []
-        if strategy_key in ("5-stage", "advisor"):
+        if swarm_requested and strategy_key in ("auto", "smart") and mode != "read-only":
+            tasks.extend(_build_advisor_dag(objective, mode))
+
+        elif swarm_requested and strategy_key in ("auto", "smart"):
+            enabled = [p for p in ("qwen", "gemini", "codex", "claude") if settings["providers"][p]["enabled"]]
+            if not enabled:
+                raise ValueError("All agents are disabled in this office. Enable at least one in the Pip tab.")
+            routes = [resolve_route(settings, task_type="analysis", explicit_provider=p, effort_override=effort,
+                                    model_override=model, allow_high_cost=allow_high_cost) for p in enabled[:2]]
+            if len(routes) == 1:
+                routes.append(dict(routes[0]))
+            scouts = [make_task(
+                f"[scout] {focus}: {objective[:40]}",
+                f"Independently {instruction} for the following request. Do not edit files. "
+                f"Report evidence and uncertainties concisely.\n\nREQUEST: {objective}", route, "read-only")
+                for focus, instruction, route in zip(
+                    ("findings", "risks"),
+                    ("investigate the main question and relevant evidence", "investigate edge cases, alternatives, and missing evidence"),
+                    routes)]
+            final = make_task(
+                f"[advisor] Combined answer: {objective[:40]}",
+                "Combine the independent scout findings into one direct answer to the request. "
+                "Resolve disagreements using evidence and identify uncertainties. Do not edit files.\n\n"
+                f"REQUEST: {objective}", routes[-1], "read-only", deps=[t["task_id"] for t in scouts])
+            tasks.extend([*scouts, final])
+
+        elif strategy_key in ("5-stage", "advisor"):
             tasks.extend(_build_advisor_dag(objective, mode))
 
         elif strategy_key == "smart":
