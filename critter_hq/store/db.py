@@ -881,6 +881,13 @@ class CritterStore:
                 """,
                 (dispatch_id, task_id, run_id, office_id, agent_id, model, effort, now),
             )
+            self._append_event_unlocked(
+                office_id,
+                "dispatch_updated",
+                agent_id,
+                {"dispatch_id": dispatch_id, "task_id": task_id, "run_id": run_id, "status": "running"},
+                now,
+            )
             self._conn.commit()
             return dispatch_id
 
@@ -889,6 +896,10 @@ class CritterStore:
     ) -> None:
         now = utc_now()
         with self._lock:
+            row = self._conn.execute(
+                "SELECT office_id, task_id, run_id, agent_id FROM dispatches WHERE dispatch_id = ?",
+                (dispatch_id,),
+            ).fetchone()
             self._conn.execute(
                 """
                 UPDATE dispatches
@@ -897,6 +908,14 @@ class CritterStore:
                 """,
                 (status, duration_s, output_text, error_text, now, log_path, dispatch_id),
             )
+            if row:
+                self._append_event_unlocked(
+                    row["office_id"],
+                    "dispatch_updated",
+                    row["agent_id"],
+                    {"dispatch_id": dispatch_id, "task_id": row["task_id"], "run_id": row["run_id"], "status": status},
+                    now,
+                )
             self._conn.commit()
 
     def list_dispatches(self, office_id: str, limit: int = 25) -> list[dict[str, Any]]:

@@ -572,6 +572,14 @@
     liveRunChip.classList.remove("hidden");
   }, 500);
 
+  // Safety sync: if SSE ever drops or finishes out-of-order while a dispatch/agent looks active, resync every 3s.
+  setInterval(() => {
+    if (!currentOfficeId) return;
+    const hasRunning = activeDispatches.some((d) => d.status === "running");
+    const hasAwake = Array.from(sprites.values()).some((s) => s.state !== "sleeping");
+    if (hasRunning || hasAwake) refreshOfficeState(currentOfficeId).catch(() => {});
+  }, 3000);
+
   function renderPanels(data) {
     currentSettings = data.office.settings;
     activeDispatches = data.dispatches || [];
@@ -824,11 +832,29 @@
       : `<div class="helper-text" style="text-align:center;padding:18px">No matching group chats. Click <b>✎</b> to create one!</div>`;
   }
 
+  let stateReqSeq = 0;
+  let lastAppliedSeq = 0;
+  let refreshTimer = null;
+
   async function refreshOfficeState(officeId) {
+    const myReq = ++stateReqSeq;
     const res = await fetch(`/api/offices/${officeId}/state?thread_id=${encodeURIComponent(currentThreadId)}`);
     const data = await res.json();
-    if (data.ok) renderPanels(data);
+    if (!data.ok || currentOfficeId !== officeId) return data;
+    const serverSeq = Number(data.latest_seq || 0);
+    // Drop stale out-of-order responses so an older "running" snapshot can never revert a finished UI!
+    if (myReq < stateReqSeq && serverSeq < lastAppliedSeq) return data;
+    lastAppliedSeq = Math.max(lastAppliedSeq, serverSeq);
+    renderPanels(data);
     return data;
+  }
+
+  function scheduleRefresh(officeId) {
+    if (refreshTimer) return;
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null;
+      if (currentOfficeId === officeId) refreshOfficeState(officeId).catch(() => {});
+    }, 80);
   }
 
   async function selectOffice(officeId) {
@@ -836,17 +862,21 @@
     showOffice();
     officeSelect.value = officeId;
     currentThreadId = "general";
+    stateReqSeq = 0;
+    lastAppliedSeq = 0;
+    if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = null; }
     sprites.clear();
     if (sse) { sse.close(); sse = null; }
     const data = await refreshOfficeState(officeId);
     if (!data.ok) return;
 
     sse = new EventSource(`/api/offices/${officeId}/events?since=${data.latest_seq || 0}`);
-    const refresh = async () => {
+    const refresh = () => {
       if (currentOfficeId !== officeId) return;
-      await refreshOfficeState(officeId);
+      scheduleRefresh(officeId);
     };
-    ["presence", "worker_spawned", "worker_despawned", "message", "messages_cleared", "thread_created", "thread_deleted", "checkpoint_saved", "task_created", "task_updated", "milestone", "kg_indexed", "run_updated", "orchestrator_mode", "settings_updated"].forEach((ev) => {
+    sse.addEventListener("open", refresh);
+    ["presence", "dispatch_updated", "worker_spawned", "worker_despawned", "message", "messages_cleared", "thread_created", "thread_deleted", "checkpoint_saved", "task_created", "task_updated", "milestone", "kg_indexed", "run_updated", "orchestrator_mode", "settings_updated"].forEach((ev) => {
       sse.addEventListener(ev, refresh);
     });
   }
