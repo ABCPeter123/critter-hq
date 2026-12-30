@@ -391,7 +391,8 @@ _MUTATION_KEYWORDS = (
     "fix", "implement", "impement", "implem", "build", "write", "add ", "create ", "patch", "edit",
     "move ", "configure", "change ", "replace ", "update ", "remove ", "delete ",
     "rename", "migrate", "install", "commit", "push", "enable ", "disable ",
-    "display", "support ", "switch ", "i want ", "incorporate", "refactor", "redesign",
+    "display", "support ", "switch ", "i want ", "i need ", "make it ", "make this ", "smarter",
+    "should be able to ", "incorporate", "refactor", "redesign",
     "improve", "optimize", "speed up", "faster", "accelerate", "boost", "upgrade", "apply ",
     "finish", "complete", "continue", "retry", "resume", "do it",
 )

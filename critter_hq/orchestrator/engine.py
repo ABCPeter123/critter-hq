@@ -2309,6 +2309,17 @@ class OfficeOrchestrator:
                         for a in attempts_plan
                     ):
                         attempts_plan.append(cand)
+            elif provider == "qwen" and task["mode"] == "read-only" and isinstance(self.runner, HeadlessCLIRunner):
+                # If local Qwen times out or hits an HTTP error on a read-only Q&A, fall back smoothly to a low-effort paid teammate!
+                for fb_prov in ("gemini", "codex"):
+                    if settings["providers"].get(fb_prov, {}).get("enabled"):
+                        fb_cfg = settings["providers"][fb_prov]
+                        attempts_plan.append({
+                            "provider": fb_prov,
+                            "model": fb_cfg["model"],
+                            "effort": "low",
+                        })
+                        break
                 attempts_plan = attempts_plan[:3]
 
             work_state = "reviewing" if (stage == "review" or task["deps"]) else "coding"

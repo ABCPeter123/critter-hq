@@ -547,10 +547,9 @@ def execute_native_qwen(
             "Report what changed, what you tested, and anything unresolved."
         )
 
-    # JARVIS stability setting: disable hidden <think> burn on mechanical blueprint edits (3-4x faster, zero JSON truncation!)
-    has_blueprint = "TARGET:" in prompt and "REPLACEMENT:" in prompt
+    # JARVIS stability setting: disable hidden <think> burn on local 4B Qwen turns (prevents 3,200-tok <think> monologues & 90s HTTP timeouts!)
     single_turn_ctx = bool(context_only and mode == "read-only")
-    disable_thinking = single_turn_ctx or (mode in ("edit", "full") and has_blueprint)
+    disable_thinking = True
     if single_turn_ctx:
         max_turns = 1
 
@@ -692,7 +691,7 @@ def execute_native_qwen(
         payload: dict[str, Any] = {
             "model": eff_model,
             "temperature": 0.0,
-            "max_tokens": 1200 if single_turn_ctx else 3200,
+            "max_tokens": 1200 if single_turn_ctx else (1400 if mode == "read-only" else 2400),
             "cache_prompt": True,
             "messages": messages,
         }

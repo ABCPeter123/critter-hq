@@ -88,6 +88,8 @@ class TestPolicy(unittest.TestCase):
         self.assertTrue(is_read_only_question("What does the monitor display right now?"))
         self.assertTrue(is_read_only_question("Did it push the last commit?"))
         self.assertFalse(is_read_only_question("What caused the crash and please fix it"))
+        self.assertFalse(is_read_only_question("again, i need this system to be smarter and actually determine these things on its own"))
+        self.assertTrue(is_read_only_question("what do i need to run jarvis?"))
         from critter_hq.core.policy import is_bug_diagnosis_question
         self.assertTrue(is_bug_diagnosis_question("The UI is mismatched in the floor plan, please check"))
         self.assertTrue(is_bug_diagnosis_question("why is jarvis slow?"))
