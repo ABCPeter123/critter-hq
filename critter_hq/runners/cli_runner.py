@@ -40,7 +40,7 @@ from critter_hq.core.policy import (
     redact_secrets,
     validate_cost_policy,
 )
-from critter_hq.runners.qwen_native import execute_native_qwen
+from critter_hq.runners.qwen_native import assess_progress_with_qwen, execute_native_qwen
 
 SANDBOX_LAUNCHER = Path(r"E:\workspace\orca-qwen-sandbox\start_shared_qwen.py")
 
@@ -264,6 +264,7 @@ def build_headless_invocation(
                 "[EDIT MODE: Use view_file, list_dir, find_by_name, grep_search, search_web, read_url_content, "
                 "replace_file_content, multi_replace_file_content, write_to_file. "
                 "Use run_command to inspect relevant logs and run focused tests for your changes. "
+                "NEVER call ask_question or ask_permission — work autonomously and note any assumptions in ## Remaining. "
                 "Report the exact checks and any failures; a separate test stage will also verify them.]\n\n"
                 + img_hint + prompt
                 if mode == "edit"
@@ -424,9 +425,20 @@ def _extract_stream_progress(obj: dict[str, Any]) -> tuple[dict[str, Any] | None
             in_tok = max(in_tok, int(su["usage"].get("input_tokens") or 0))
             out_tok = max(out_tok, int(su["usage"].get("output_tokens") or 0))
         stype = str(su.get("step_type") or "")
-        if stype == "tool_call" and su.get("state") == "ACTIVE":
+        if stype in ("tool", "tool_call") and su.get("state") == "ACTIVE":
             tname = str(su.get("tool_name") or su.get("name") or "tool")
-            return {"kind": "tool", "tool": tname, "target": "", "summary": f"Using {tname}"}, None, in_tok, out_tok
+            params = (su.get("tool_info") or {}).get("parameters") if isinstance(su.get("tool_info"), dict) else {}
+            target = ""
+            if isinstance(params, dict):
+                for key in ("AbsolutePath", "TargetFile", "Path", "DirectoryPath", "SearchPath", "CommandLine", "Query", "Url"):
+                    val = params.get(key)
+                    if isinstance(val, str) and val.strip():
+                        target = val.strip()[:160]
+                        break
+            summary = f"Using {tname}: {target[:72]}" if target else f"Using {tname}"
+            return {"kind": "tool", "tool": tname, "target": target, "summary": summary}, None, in_tok, out_tok
+        if stype == "agent_response" and su.get("state") == "DONE" and (in_tok or out_tok):
+            return {"kind": "thinking", "summary": f"Step done ({in_tok:,} in / {out_tok:,} out tok)"}, None, in_tok, out_tok
         return None, None, in_tok, out_tok
 
     if etype == "system" and obj.get("subtype") == "init":
@@ -817,6 +829,14 @@ class HeadlessCLIRunner:
                     if ready_msg == "auto-started" and on_progress:
                         on_progress({"kind": "started", "pid": 0, "elapsed_s": round(time.monotonic() - t0, 1), "summary": "Auto-started local Qwen server on 127.0.0.1:8081!"})
 
+                def _safe_progress(ev: dict[str, Any]) -> None:
+                    if not on_progress:
+                        return
+                    try:
+                        on_progress(ev)
+                    except Exception:
+                        pass
+
                 proc = subprocess.Popen(
                     argv,
                     cwd=str(cwd),
@@ -830,8 +850,7 @@ class HeadlessCLIRunner:
                     bufsize=1,
                 )
                 pid = proc.pid
-                if on_progress:
-                    on_progress({"kind": "started", "pid": pid, "elapsed_s": 0.0, "summary": f"Process started (PID {pid})"})
+                _safe_progress({"kind": "started", "pid": pid, "elapsed_s": 0.0, "summary": f"Process started (PID {pid})"})
 
                 # Prepare live incremental diagnostic log path so crashes/hangs always leave a trail!
                 live_log_path: Path | None = None
@@ -945,8 +964,8 @@ class HeadlessCLIRunner:
                             ev["elapsed_s"] = round(time.monotonic() - t0, 1)
                             ev["pid"] = pid
                             stream_events.append(ev)
-                            if on_progress and not (timed_out or cancelled):
-                                on_progress(ev)
+                            if not (timed_out or cancelled):
+                                _safe_progress(ev)
                             if ev.get("kind") in ("init", "tool", "result"):
                                 _flush_log(finished=False)
 
@@ -957,38 +976,78 @@ class HeadlessCLIRunner:
 
                 last_hb = t0
                 last_quota_check = t0
+                last_watchdog = t0
+                stuck_strikes = 0
                 quota_stop_reason = ""
-                # Keep active workers running; stop only on cancellation or timeout.
-                idle_limit = float(timeout_s)
+                timeout_reason = ""
+                # Real silence guard: if a CLI produces zero output/events for 120s, stop & escalate instead of hanging!
+                idle_limit = min(float(timeout_s), 120.0)
                 hard_ceiling = float(timeout_s)
-                while proc.poll() is None:
-                    now = time.monotonic()
-                    if quota_check and now - last_quota_check >= 2:
-                        last_quota_check = now
-                        quota_stop_reason = quota_check()
-                        if quota_stop_reason:
+                try:
+                    while proc.poll() is None:
+                        now = time.monotonic()
+                        if quota_check and now - last_quota_check >= 2:
+                            last_quota_check = now
+                            quota_stop_reason = quota_check()
+                            if quota_stop_reason:
+                                _kill_process_tree(pid)
+                                break
+                        if cancel_event and cancel_event.is_set():
+                            cancelled = True
                             _kill_process_tree(pid)
                             break
-                    if cancel_event and cancel_event.is_set():
-                        cancelled = True
-                        _kill_process_tree(pid)
-                        break
-                    idle_s = now - last_activity[0]
-                    if idle_s >= idle_limit or (now - t0) >= hard_ceiling:
-                        timed_out = True
-                        _kill_process_tree(pid)
-                        break
-                    if (now - last_hb) >= 12.0:
-                        last_hb = now
-                        _flush_log(finished=False)
-                        if on_progress:
-                            on_progress({
+                        idle_s = now - last_activity[0]
+                        if idle_s >= idle_limit:
+                            timed_out = True
+                            timeout_reason = f"Timed out after {int(idle_s)}s of silence (no output or tool activity)."
+                            _kill_process_tree(pid)
+                            break
+                        if (now - t0) >= hard_ceiling:
+                            timed_out = True
+                            timeout_reason = f"Timed out after {timeout_s}s."
+                            _kill_process_tree(pid)
+                            break
+                        # Active progress watchdog: past 180s, ask local Qwen every 60s whether real progress is being made
+                        if norm != "qwen" and (now - t0) >= 180.0 and (now - last_watchdog) >= 60.0:
+                            last_watchdog = now
+                            verdict = assess_progress_with_qwen(
+                                objective=prompt[:260],
+                                agent_name=norm,
+                                elapsed_s=now - t0,
+                                recent_events=list(stream_events[-12:]),
+                                api_key=resolve_qwen_api_key(),
+                                timeout_s=4.0,
+                            )
+                            if verdict:
+                                _safe_progress({
+                                    "kind": "watchdog",
+                                    "status": verdict["status"],
+                                    "pid": pid,
+                                    "elapsed_s": round(now - t0, 1),
+                                    "summary": verdict["reason"] or verdict["status"],
+                                })
+                                if verdict["status"] == "stuck":
+                                    stuck_strikes += 1
+                                    if stuck_strikes >= 2 or (now - t0) >= 240.0:
+                                        timed_out = True
+                                        timeout_reason = f"Stopped by progress watchdog: {verdict['reason'] or 'agent stuck'}."
+                                        _kill_process_tree(pid)
+                                        break
+                                else:
+                                    stuck_strikes = 0
+                        if (now - last_hb) >= 12.0:
+                            last_hb = now
+                            _flush_log(finished=False)
+                            _safe_progress({
                                 "kind": "heartbeat",
                                 "pid": pid,
                                 "elapsed_s": round(now - t0, 1),
                                 "summary": f"Still working ({int(now - t0)}s elapsed, PID {pid})...",
                             })
-                    time.sleep(0.2)
+                        time.sleep(0.2)
+                finally:
+                    if proc.poll() is None:
+                        _kill_process_tree(pid)
 
                 try:
                     proc.wait(timeout=3)
@@ -1010,7 +1069,7 @@ class HeadlessCLIRunner:
             output_clean = redact_secrets(raw_output, secrets_to_hide)
             stderr_clean = redact_secrets(clean_stderr_lines(stderr_lines), secrets_to_hide)
             if timed_out:
-                t_msg = f"Timed out after {timeout_s}s."
+                t_msg = timeout_reason or f"Timed out after {timeout_s}s."
                 stderr_clean = (stderr_clean + f"\n{t_msg}").strip()
             if cancelled:
                 stderr_clean = (stderr_clean + "\nStopped by Boss.").strip()

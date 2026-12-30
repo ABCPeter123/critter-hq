@@ -5,6 +5,7 @@ import argparse
 import base64
 import json
 import mimetypes
+import os
 import re
 import secrets
 import time
@@ -527,8 +528,13 @@ def _make_handler(app: CritterApp):
     return CritterHTTPHandler
 
 
+class CritterHTTPServer(ThreadingHTTPServer):
+    # On Windows, SO_REUSEADDR allows two servers to bind 127.0.0.1:7860 simultaneously (split-brain!).
+    allow_reuse_address = os.name != "nt"
+
+
 def create_server(host: str, port: int, app: CritterApp) -> ThreadingHTTPServer:
-    return ThreadingHTTPServer((host, port), _make_handler(app))
+    return CritterHTTPServer((host, port), _make_handler(app))
 
 
 def seed_default_offices(app: CritterApp) -> None:

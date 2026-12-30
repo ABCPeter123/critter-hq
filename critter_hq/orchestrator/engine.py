@@ -954,17 +954,46 @@ class OfficeOrchestrator:
             thread_id=thread_id,
         )
         use_subagents = spawn_as_subagents or strategy.strip().lower() == "spawn-subagents"
+
+        def _run_guarded() -> None:
+            try:
+                self.execute_run(
+                    office_id=office_id,
+                    run_id=run["run_id"],
+                    allow_high_cost=allow_high_cost,
+                    timeout_s=eff_timeout,
+                    spawn_as_subagents=use_subagents,
+                    callback_url=callback_url,
+                    callback_token=callback_token,
+                )
+            except Exception as exc:
+                err_msg = f"Orchestrator thread crashed unexpectedly: {exc}"
+                try:
+                    for t_row in self.store.list_tasks(office_id, run_id=run["run_id"]):
+                        if t_row["status"] in ("pending", "ready", "dispatched"):
+                            self.store.update_task(t_row["task_id"], status="failed", error_message=err_msg)
+                    self.store.update_run_status(run["run_id"], office_id, "failed")
+                    for p in self.store.get_office_presence(office_id):
+                        if p.get("profile", {}).get("is_ephemeral"):
+                            self.store.despawn_subagent(office_id, p["agent_id"])
+                        elif p["state"] != "sleeping":
+                            st = "boss_desk" if p["agent_id"] == "orchestrator" else "nap_zone"
+                            self.store.set_agent_presence(office_id, p["agent_id"], state="sleeping", station=st, bubble="Hit a snag — check chat!")
+                    self.store.post_message(
+                        office_id=office_id,
+                        run_id=run["run_id"],
+                        thread_id=thread_id,
+                        sender="Pip",
+                        recipient="Boss",
+                        msg_type="escalation",
+                        subject="Run Snag Report",
+                        body=f"**Outcome:** Incomplete. {err_msg}",
+                    )
+                except Exception:
+                    pass
+
         t = threading.Thread(
-            target=self.execute_run,
-            kwargs={
-                "office_id": office_id,
-                "run_id": run["run_id"],
-                "allow_high_cost": allow_high_cost,
-                "timeout_s": eff_timeout,
-                "spawn_as_subagents": use_subagents,
-                "callback_url": callback_url,
-                "callback_token": callback_token,
-            },
+            target=_run_guarded,
             daemon=True,
             name=f"critter-run-{run['run_id']}",
         )
@@ -1761,6 +1790,11 @@ class OfficeOrchestrator:
                                        exit_code=130, duration_s=0, output="", stderr_tail="Stopped by Boss.")
                 else:
                     result = self.runner.execute(**exec_kwargs)
+            except Exception as exc:
+                result = RunResult(
+                    ok=False, agent=provider, model=model_name, effort=eff_name,
+                    exit_code=1, duration_s=0.0, output="", stderr_tail=f"Runner exception: {exc}",
+                )
             finally:
                 with self._cancel_lock:
                     arr = self._cancel_events.get(office_id, [])

@@ -833,6 +833,42 @@ class TestRunnerAndDiagnostics(unittest.TestCase):
             self.assertEqual(seen_payloads[0].get("max_tokens"), 1200)
             self.assertIn("APPROVED", res["output"])
 
+    def test_agy_step_update_parses_tool_and_target_and_windows_no_reuse(self) -> None:
+        import os
+        from critter_hq.runners.cli_runner import _extract_stream_progress
+        from critter_hq.server.app import CritterHTTPServer
+
+        ev, txt, it, ot = _extract_stream_progress({
+            "event": "step_update",
+            "step_update": {
+                "step_index": 2,
+                "state": "ACTIVE",
+                "step_type": "tool",
+                "tool_name": "run_command",
+                "tool_info": {"name": "run_command", "parameters": {"CommandLine": "python -m unittest"}},
+            },
+        })
+        self.assertIsNotNone(ev)
+        self.assertEqual(ev["kind"], "tool")
+        self.assertEqual(ev["tool"], "run_command")
+        self.assertEqual(ev["target"], "python -m unittest")
+        self.assertIsNone(txt)
+
+        ev2, _, it2, ot2 = _extract_stream_progress({
+            "event": "step_update",
+            "step_update": {
+                "step_index": 3,
+                "state": "DONE",
+                "step_type": "agent_response",
+                "usage": {"input_tokens": 12000, "output_tokens": 340},
+            },
+        })
+        self.assertEqual((it2, ot2), (12000, 340))
+        self.assertIsNotNone(ev2)
+        self.assertEqual(ev2["kind"], "thinking")
+        if os.name == "nt":
+            self.assertFalse(CritterHTTPServer.allow_reuse_address)
+
 
 if __name__ == "__main__":
     unittest.main()
