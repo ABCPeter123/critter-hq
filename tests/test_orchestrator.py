@@ -1067,6 +1067,28 @@ class TestOrchestrator(unittest.TestCase):
         run2, tasks2 = orch.plan_tasks(office_id=oid, objective="Fix another bug in app.py", strategy="auto", mode="edit")
         self.assertNotEqual(tasks2[0]["assigned_agent"].split("|")[0], "gemini")
 
+    def test_follow_up_chain_stays_in_selected_chat(self) -> None:
+        orch = OfficeOrchestrator(self.store, runner=FakeRunner())
+        oid = self.office["office_id"]
+        first, _ = orch.plan_tasks(office_id=oid, objective="Make the header red")
+        second, _ = orch.plan_tasks(
+            office_id=oid, objective="Use blue instead", follow_up_to=first["run_id"]
+        )
+        third, tasks = orch.plan_tasks(
+            office_id=oid, objective="Also add a footer", follow_up_to=second["run_id"]
+        )
+        self.assertIn("Make the header red", third["objective"])
+        self.assertIn("Use blue instead", third["objective"])
+        self.assertEqual(third["objective"].count("Treat these requests as one task"), 1)
+        self.assertTrue(third["objective"].endswith("Also add a footer"))
+        self.assertIn(third["objective"], tasks[0]["prompt"])
+        other = self.store.create_thread(oid, "Other")
+        with self.assertRaises(ValueError):
+            orch.plan_tasks(
+                office_id=oid, objective="Continue", thread_id=other["thread_id"],
+                follow_up_to=first["run_id"],
+            )
+
     def test_group_chat_threads_keep_isolated_lightweight_memory(self) -> None:
         runner = FakeRunner()
         orch = OfficeOrchestrator(self.store, runner=runner)

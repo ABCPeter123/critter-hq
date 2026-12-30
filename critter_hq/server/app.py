@@ -513,6 +513,7 @@ def _make_handler(app: CritterApp):
                         res = app.orchestrator.submit_prompt_async(
                             office_id=office_id,
                             objective=objective,
+                            follow_up_to=str(body.get("follow_up_to") or "").strip(),
                             strategy=str(body.get("strategy") or "smart"),
                             mode=str(body.get("mode") or "read-only"),
                             effort=body.get("effort") or None,

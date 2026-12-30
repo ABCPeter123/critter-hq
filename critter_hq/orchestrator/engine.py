@@ -391,6 +391,7 @@ class OfficeOrchestrator:
         allow_high_cost: bool | None = None,
         lease_paths: list[str] | None = None,
         thread_id: str = "general",
+        follow_up_to: str = "",
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """Deterministically plan a Run + Task DAG strictly honoring disabled agents & per-task model/effort policy."""
         office = self.store.get_office(office_id)
@@ -402,6 +403,22 @@ class OfficeOrchestrator:
         if strategy_key == "5-stage" and mode == "read-only":
             raise ValueError("The five-stage implementation workflow needs edit mode. Choose auto for read-only analysis.")
         orch_mode = office.get("orchestrator_mode") or "deterministic"
+        if follow_up_to:
+            parent = self.store.conn.execute(
+                "SELECT objective FROM runs WHERE run_id = ? AND office_id = ? AND thread_id = ?",
+                (follow_up_to, office_id, thread_id),
+            ).fetchone()
+            if not parent:
+                raise ValueError("Choose a prompt from this office and chat.")
+            guidance = (
+                "Treat these requests as one task. Apply the newest changes wherever they conflict "
+                "with earlier instructions. Keep compatible requirements and include added tasks. "
+                "Use existing work and resume unfinished parts without repeating completed steps.\n\n"
+            )
+            history = parent["objective"]
+            if not history.startswith(guidance):
+                history = f"{guidance}Earlier request:\n{history}"
+            objective = f"{history}\n\nFollow-up:\n{objective}"
         inferred_type = task_type or classify_task_type(objective)
         run = self.store.create_run(office_id, objective, strategy=strategy_key, thread_id=thread_id)
         run_id = run["run_id"]
@@ -954,6 +971,7 @@ class OfficeOrchestrator:
         callback_url: str | None = None,
         callback_token: str | None = None,
         thread_id: str = "general",
+        follow_up_to: str = "",
     ) -> dict[str, Any]:
         office = self.store.get_office(office_id)
         if not office:
@@ -971,12 +989,14 @@ class OfficeOrchestrator:
             task_type=task_type,
             allow_high_cost=allow_high_cost,
             thread_id=thread_id,
+            follow_up_to=follow_up_to,
         )
         use_subagents = spawn_as_subagents or strategy.strip().lower() == "spawn-subagents"
 
         def _run_guarded() -> None:
             try:
                 self.execute_run(
+                    boss_message=objective,
                     office_id=office_id,
                     run_id=run["run_id"],
                     allow_high_cost=allow_high_cost,
@@ -1062,6 +1082,7 @@ class OfficeOrchestrator:
         *,
         office_id: str,
         run_id: str,
+        boss_message: str | None = None,
         effort: str | None = None,
         allow_high_cost: bool | None = None,
         timeout_s: int | None = None,
@@ -1094,7 +1115,7 @@ class OfficeOrchestrator:
             recipient="Pip",
             msg_type="boss",
             subject="Directive",
-            body=objective_text,
+            body=boss_message or objective_text,
         )
 
         index_office_workspace(self.store, office_id, workspace)

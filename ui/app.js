@@ -628,6 +628,7 @@
 
     currentThreads = data.threads || [];
     if (data.active_thread_id) currentThreadId = data.active_thread_id;
+    if (reply && (reply.office !== currentOfficeId || reply.thread !== currentThreadId)) followUp.onclick();
     const activeThread = currentThreads.find((t) => t.thread_id === currentThreadId) || currentThreads[0] || {
       thread_id: "general", title: "General Lounge", topic: "Main project group chat", avatar_emoji: "☕", message_count: 0,
     };
@@ -672,7 +673,9 @@
             <div class="msg-row ${isBoss ? "from-boss" : ""} ${isReport ? "is-report" : ""}">
               <div class="msg-avatar">${avatarSvg(m.sender)}</div>
               <div class="msg-col">
-                <div class="msg-meta"><strong>${escHtml(isBoss ? "You (Boss)" : m.sender)}</strong>${toLabel}${badge} · ${formatTime(m.created_at)}</div>
+                <div class="msg-meta"><strong>${escHtml(isBoss ? "You (Boss)" : m.sender)}</strong>${toLabel}${badge} · ${formatTime(m.created_at)}
+                  ${isBoss && m.run_id ? `<button type="button" class="btn btn-cream btn-xs" data-follow="${escHtml(m.run_id)}">Follow up</button>` : ""}
+                </div>
                 <div class="bubble-box ${cls}">${bodyHtml}</div>
               </div>
             </div>`;
@@ -1407,6 +1410,21 @@
   const imagePreviewChip = byId("imagePreviewChip");
   const bossForm = byId("bossForm");
   const promptInputEl = byId("promptInput");
+  const followUp = byId("followUp");
+  let reply = null;
+  followUp.onclick = () => {
+    reply = null;
+    followUp.classList.add("hidden");
+  };
+  chatFeed.addEventListener("click", e => {
+    const button = e.target.closest("[data-follow]");
+    if (!button) return;
+    reply = { office: currentOfficeId, thread: currentThreadId, run: button.dataset.follow };
+    const body = button.closest(".msg-col").querySelector(".bubble-box").textContent.trim();
+    followUp.textContent = "Following up on “" + smartPreview(body, 48) + "” ×";
+    followUp.classList.remove("hidden");
+    promptInputEl.focus();
+  });
   const btnExpandPrompt = byId("btnExpandPrompt");
 
   function syncPromptHeight() {
@@ -1506,6 +1524,14 @@
     e.preventDefault();
     if (!currentOfficeId || isSubmittingPrompt) return;
     const originalInput = promptInputEl.value;
+    const target = reply;
+    const office = currentOfficeId;
+    const thread = currentThreadId;
+    if (target && (target.office !== office || target.thread !== thread)) {
+      followUp.onclick();
+      alert("The chat changed. Select the prompt again before sending.");
+      return;
+    }
     let objective = originalInput.trim();
     if (!objective && !pendingImage) return;
     isSubmittingPrompt = true;
@@ -1515,7 +1541,7 @@
       const imgToUpload = pendingImage;
       if (imgToUpload) {
         try {
-          const upRes = await fetch(`/api/offices/${currentOfficeId}/uploads`, {
+          const upRes = await fetch(`/api/offices/${office}/uploads`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ filename: imgToUpload.name, data_url: imgToUpload.dataUrl }),
@@ -1529,14 +1555,15 @@
           return;
         }
       }
-      const res = await fetch(`/api/offices/${currentOfficeId}/prompt`, {
+      const res = await fetch(`/api/offices/${office}/prompt`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           objective,
           strategy: "smart",
           mode: byId("modeSelect").value,
-          thread_id: currentThreadId,
+          thread_id: thread,
+          follow_up_to: target?.run,
           model: null,
           effort: null,
         }),
@@ -1544,6 +1571,7 @@
       const out = await res.json();
       if (!res.ok || !out.ok) { alert(out.error || "Pip could not start this request."); return; }
       if (promptInputEl.value === originalInput) promptInputEl.value = "";
+      if (reply === target) followUp.onclick();
       if (imgToUpload && pendingImage === imgToUpload) clearPendingImage();
       setPromptExpanded(false);
       setChatView("thread");
