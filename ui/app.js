@@ -72,7 +72,12 @@
     chatViewMode = mode === "inbox" ? "inbox" : "thread";
     chatInboxView.classList.toggle("hidden", chatViewMode !== "inbox");
     chatThreadView.classList.toggle("hidden", chatViewMode === "inbox");
-    if (chatViewMode === "thread") scrollChatToBottom();
+    if (chatViewMode === "thread") {
+      if (lastOfficeState?.office?.office_id === currentOfficeId) rememberVisibleReports(lastOfficeState);
+      scrollChatToBottom();
+    } else {
+      updateUnreadIndicators();
+    }
   }
 
   function formatAgo(iso) {
@@ -214,7 +219,10 @@
   function setActiveTab(name) {
     document.querySelectorAll(".seg-tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
     document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${name}`));
-    if (name === "chat" && chatViewMode === "thread") scrollChatToBottom();
+    if (name === "chat" && chatViewMode === "thread") {
+      if (lastOfficeState?.office?.office_id === currentOfficeId) rememberVisibleReports(lastOfficeState);
+      scrollChatToBottom();
+    }
   }
   document.querySelectorAll(".seg-tab").forEach((b) => b.addEventListener("click", () => setActiveTab(b.dataset.tab)));
 
@@ -748,31 +756,165 @@
 
   function strollingCrittersHtml() {
     return ["Pip", "Mochi", "Bolt", "Nova", "Sage"].map((name, i) =>
-      `<span style="--delay:-${i * 2}s">${avatarSvg(name)}</span>`
+      `<span style="--x:${40 + i * 5}%;--y:${i % 2 === 0 ? 76 : 83}%;--delay:-${i * 1.4}s">${avatarSvg(name)}</span>`
     ).join("");
   }
 
-  // Read markers are local to this browser and only advance when a chat is visible.
+  // Read markers are local to this browser and only advance when the thread chat is visible.
   const reportReads = (() => {
     try { return JSON.parse(localStorage.getItem("critter-report-reads") || "{}"); }
     catch (_) { return {}; }
   })();
-  function rememberVisibleReports(data) {
-    if (!building.classList.contains("hidden") || document.hidden) return;
-    const thread = (data.threads || []).find(t => t.thread_id === data.active_thread_id);
-    const latestReportId = thread?.latest_report_id;
-    if (!latestReportId) return;
-    reportReads[`${data.office.office_id}:${data.active_thread_id}`] = latestReportId;
+  function saveReportReads() {
     try { localStorage.setItem("critter-report-reads", JSON.stringify(reportReads)); } catch (_) {}
   }
+  function isThreadReportUnread(officeId, threadId, reportId) {
+    return Boolean(officeId && threadId && reportId && reportReads[`${officeId}:${threadId}`] !== reportId);
+  }
+  function unreadThreadIdsForOffice(office) {
+    if (!office) return [];
+    return Object.entries(office.reports || {})
+      .filter(([threadId, reportId]) => isThreadReportUnread(office.office_id, threadId, reportId))
+      .map(([threadId]) => threadId);
+  }
+  function isChatThreadVisible() {
+    const chatPanel = byId("panel-chat");
+    return Boolean(
+      building.classList.contains("hidden") &&
+      !document.hidden &&
+      chatPanel &&
+      chatPanel.classList.contains("active") &&
+      chatViewMode === "thread"
+    );
+  }
+  function updateUnreadIndicators() {
+    const chatTab = document.querySelector('.seg-tab[data-tab="chat"]');
+    const backBtn = byId("btnBackInbox");
+    const hasAnyUnread = currentOfficeId && currentThreads.some((t) =>
+      isThreadReportUnread(currentOfficeId, t.thread_id, t.latest_report_id)
+    );
+    const hasOtherUnread = currentOfficeId && currentThreads.some((t) =>
+      t.thread_id !== currentThreadId && isThreadReportUnread(currentOfficeId, t.thread_id, t.latest_report_id)
+    );
+    if (chatTab) {
+      chatTab.classList.toggle("has-unread", Boolean(hasAnyUnread));
+      chatTab.title = hasAnyUnread ? "Unread final report in Lounge Chat" : "";
+    }
+    if (backBtn) {
+      backBtn.classList.toggle("has-unread", Boolean(hasOtherUnread));
+      backBtn.title = hasOtherUnread
+        ? "Unread final report in another group chat — click to switch"
+        : "Switch group chats (Instagram DM Inbox)";
+    }
+  }
+  function syncFloorOfficeFromState(data) {
+    if (!data?.office?.office_id) return;
+    const oid = data.office.office_id;
+    const reports = {};
+    for (const t of data.threads || []) {
+      if (t.latest_report_id) reports[t.thread_id] = t.latest_report_id;
+    }
+    const presence = data.presence || [];
+    const working = (data.dispatches || []).some((d) => d.status === "running") ||
+      presence.some((p) => ["coding", "reading_kg", "reviewing", "waking"].includes(p.state));
+    for (const floor of floors.values()) {
+      floor.offices = floor.offices.map((o) =>
+        o.office_id === oid ? { ...o, presence, working, reports } : o
+      );
+    }
+  }
+  function rememberVisibleReports(data) {
+    if (!data?.office?.office_id || !isChatThreadVisible()) {
+      updateUnreadIndicators();
+      return false;
+    }
+    const thread = (data.threads || []).find((t) => t.thread_id === data.active_thread_id);
+    const latestReportId = thread?.latest_report_id;
+    let changed = false;
+    if (latestReportId && isThreadReportUnread(data.office.office_id, data.active_thread_id, latestReportId)) {
+      reportReads[`${data.office.office_id}:${data.active_thread_id}`] = latestReportId;
+      saveReportReads();
+      changed = true;
+    }
+    updateUnreadIndicators();
+    if (changed) renderInstagramThreadList();
+    return changed;
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && lastOfficeState?.office?.office_id === currentOfficeId) {
+      rememberVisibleReports(lastOfficeState);
+    }
+  });
   function officeStatus(o) {
-    const unread = Object.entries(o.reports || {}).some(([thread, id]) => reportReads[`${o.office_id}:${thread}`] !== id);
-    return { unread, working: !!o.working, label: unread ? (o.working ? "Working - report unread" : "Report unread") : o.working ? "Working" : "Napping" };
+    const unreadIds = unreadThreadIdsForOffice(o);
+    const unread = unreadIds.length > 0;
+    const badge = unreadIds.length > 1 ? `New report (${unreadIds.length})` : "New report!";
+    const label = unread
+      ? (o.working ? "Working - report unread" : "Report unread")
+      : o.working ? "Working" : "Napping";
+    return { unread, unreadIds, badge, working: !!o.working, label };
+  }
+  const HALLWAY_NAP_SPOTS = [
+    [73.0, 74.0], // green cushion
+    [83.0, 73.5], // pink cushion
+    [72.5, 84.5], // yellow cushion
+    [84.5, 83.0], // beige blanket
+    [14.5, 80.5], // terracotta lounge pouf
+    [32.5, 81.5], // cream lounge pouf
+  ];
+  const HALLWAY_WORK_SPOTS = {
+    boss_desk:   [50.0, 27.0],
+    desk_qwen:   [20.0, 58.0],
+    desk_codex:  [50.0, 63.0],
+    desk_gemini: [80.0, 58.0],
+  };
+  const HALLWAY_LOUNGE_SPOTS = [
+    [14.5, 80.5], // terracotta pouf
+    [32.5, 81.5], // cream pouf
+  ];
+  function hallwayWorkSpot(p, deskUsed, loungeIdx) {
+    const id = String(p.agent_id || "").toLowerCase();
+    const st = String(p.station || "");
+    if (st === "boss_desk" || id === "orchestrator") return HALLWAY_WORK_SPOTS.boss_desk;
+    const pref = st.startsWith("desk_")
+      ? st
+      : id === "qwen" ? "desk_qwen"
+      : id === "codex" ? "desk_codex"
+      : id === "gemini" ? "desk_gemini"
+      : "";
+    if (pref && HALLWAY_WORK_SPOTS[pref] && !deskUsed.has(pref)) {
+      deskUsed.add(pref);
+      return HALLWAY_WORK_SPOTS[pref];
+    }
+    for (const d of ["desk_qwen", "desk_codex", "desk_gemini"]) {
+      if (!deskUsed.has(d)) {
+        deskUsed.add(d);
+        return HALLWAY_WORK_SPOTS[d];
+      }
+    }
+    const spot = HALLWAY_LOUNGE_SPOTS[loungeIdx.n % HALLWAY_LOUNGE_SPOTS.length];
+    loungeIdx.n += 1;
+    return spot;
   }
   function officeActors(o, working) {
     const crew = (o.presence || []).slice(0, 5);
-    if (!crew.length) return `<span class="room-critter ${working ? "is-awake" : "is-asleep"}" style="--spot:30%">${avatarSvg("Pip")}${working ? "" : "<i>z</i>"}</span>`;
-    return crew.map((p, i) => `<span class="room-critter ${working && ["coding", "reading_kg", "reviewing", "waking"].includes(p.state) ? "is-awake" : "is-asleep"}" style="--delay:-${i * 2}s;--spot:${18 + i * 14}%">${avatarSvg(p.profile?.creature_name || p.agent_id)}${working && p.state !== "sleeping" ? "" : '<i>z</i>'}</span>`).join("");
+    if (!crew.length) {
+      const [x, y] = working ? HALLWAY_WORK_SPOTS.boss_desk : HALLWAY_NAP_SPOTS[0];
+      return `<span class="room-critter ${working ? "is-awake" : "is-asleep"}" style="--x:${x}%;--y:${y}%;--delay:0s">${avatarSvg("Pip")}${working ? "" : "<i>z</i>"}</span>`;
+    }
+    const deskUsed = new Set();
+    const loungeIdx = { n: 0 };
+    let napIdx = 0;
+    return crew.map((p, i) => {
+      const isAwake = working && (
+        ["coding", "reading_kg", "reviewing", "waking"].includes(p.state) ||
+        (p.agent_id === "orchestrator" && p.state === "chatting")
+      );
+      const [x, y] = isAwake
+        ? hallwayWorkSpot(p, deskUsed, loungeIdx)
+        : HALLWAY_NAP_SPOTS[napIdx++ % HALLWAY_NAP_SPOTS.length];
+      return `<span class="room-critter ${isAwake ? "is-awake" : "is-asleep"}" style="--x:${x}%;--y:${y}%;--delay:-${i * 0.45}s">${avatarSvg(p.profile?.creature_name || p.agent_id)}${isAwake ? "" : "<i>z</i>"}</span>`;
+    }).join("");
   }
   let floorRefreshBusy = false;
   async function refreshFloorStatus() {
@@ -799,10 +941,11 @@
     const floor = floors.get(key);
     if (!floor) return;
     const count = floor.offices.length;
-    const cards = floor.offices.map(o =>
-      `<button type="button" class="elevator-peek-card" data-peek-office="${escHtml(o.office_id)}">` +
-      `<strong>${escHtml(o.name)}</strong><span>${o.kg_symbols || 0} sym</span></button>`
-    ).join("");
+    const cards = floor.offices.map(o => {
+      const status = officeStatus(o);
+      return `<button type="button" class="elevator-peek-card${status.unread ? " is-unread" : ""}" data-peek-office="${escHtml(o.office_id)}">` +
+        `<strong>${escHtml(o.name)}</strong><span>${status.unread ? "✨ " : ""}${status.label}</span></button>`;
+    }).join("");
     const addCard = count < MAX_OFFICES_PER_FLOOR
       ? `<button type="button" class="elevator-peek-card is-add" data-peek-add="${escHtml(floor.district)}">+ Open Office</button>`
       : "";
@@ -811,7 +954,7 @@
         `<strong>Floor ${key + 1} · ${escHtml(floor.district)}</strong>` +
         `<span>${count}/${MAX_OFFICES_PER_FLOOR} offices open</span>` +
       `</div>` +
-      `<div class="elevator-peek-stage">${strollingCrittersHtml()}</div>` +
+      `<div class="elevator-peek-stage"><div class="room-scene">${strollingCrittersHtml()}</div></div>` +
       `<div class="elevator-peek-offices">${cards}${addCard}</div>`;
   }
 
@@ -827,7 +970,10 @@
     rooms.innerHTML = offices.map(o => {
       const status = officeStatus(o);
       return `<button data-office-id="${escHtml(o.office_id)}" class="${status.unread ? "has-unread" : ""}" aria-label="${escHtml(o.name)}: ${status.label}">
-        <div class="room-stage">${officeActors(o, status.working)}${status.unread ? '<b class="room-report">New report!</b>' : ""}</div>
+        <div class="room-stage">
+          <div class="room-scene">${officeActors(o, status.working)}</div>
+          ${status.unread ? `<b class="room-report">${escHtml(status.badge)}</b>` : ""}
+        </div>
         <div class="room-label">${escHtml(o.name)} · ${status.label}</div>
       </button>`;
     }).join("");
@@ -898,13 +1044,14 @@
           const who = t.last_message_sender ? `${t.last_message_sender === "Boss" ? "You" : t.last_message_sender}: ` : "";
           const ago = t.last_message_at ? ` · ${formatAgo(t.last_message_at)}` : "";
           const prev = t.last_message_preview ? `${who}${t.last_message_preview}${ago}` : (t.topic || "Tap to start chatting...");
+          const isUnread = isThreadReportUnread(currentOfficeId, t.thread_id, t.latest_report_id);
           const delBtn = t.thread_id !== "general"
             ? `<button type="button" class="ig-del-btn" data-del-thread="${escHtml(t.thread_id)}" title="Delete group chat">✕</button>`
             : "";
-          return `<div class="ig-thread-row ${isActive ? "active" : ""}" data-thread-id="${escHtml(t.thread_id)}">
+          return `<div class="ig-thread-row ${isActive ? "active" : ""} ${isUnread ? "is-unread" : ""}" data-thread-id="${escHtml(t.thread_id)}">
             <div class="ig-avatar-ring"><div class="ig-avatar-inner">${escHtml(t.avatar_emoji || "💬")}</div></div>
             <div class="ig-row-mid">
-              <div class="ig-row-top"><strong>${escHtml(t.title)}</strong></div>
+              <div class="ig-row-top"><strong>${escHtml(t.title)}</strong>${isUnread ? '<span class="ig-report-pill">New report</span>' : ""}</div>
               <div class="ig-row-preview">${escHtml(prev)}</div>
             </div>
             <div class="ig-row-right">
@@ -930,6 +1077,7 @@
     // Drop stale out-of-order responses so an older "running" snapshot can never revert a finished UI!
     if (myReq < stateReqSeq && serverSeq < lastAppliedSeq) return data;
     lastAppliedSeq = Math.max(lastAppliedSeq, serverSeq);
+    syncFloorOfficeFromState(data);
     renderPanels(data);
     rememberVisibleReports(data);
     return data;
@@ -943,19 +1091,31 @@
     }, 80);
   }
 
-  async function selectOffice(officeId) {
+  async function selectOffice(officeId, opts = {}) {
     currentOfficeId = officeId;
+    lastOfficeState = null;
+    let targetOffice = null;
     for (const [key, floor] of floors) {
-      if (floor.offices.some(o => o.office_id === officeId)) {
+      const found = floor.offices.find(o => o.office_id === officeId);
+      if (found) {
+        targetOffice = found;
         byId("floorSlider").value = key + 1;
         byId("floorSliderValue").textContent = key + 1;
         byId("floorSlider").setAttribute("aria-valuetext", `Floor ${key + 1}, ${floor.district}`);
         break;
       }
     }
+    const unreadIds = opts.preferUnread ? unreadThreadIdsForOffice(targetOffice) : [];
+    const nextThread = unreadIds.length
+      ? (unreadIds.includes("general") ? "general" : unreadIds[0])
+      : "general";
+    if (unreadIds.length) {
+      setActiveTab("chat");
+      setChatView("thread");
+    }
     showOffice();
     officeSelect.value = officeId;
-    currentThreadId = "general";
+    currentThreadId = nextThread;
     stateReqSeq = 0;
     lastAppliedSeq = 0;
     if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = null; }
@@ -1143,7 +1303,7 @@
   };
   byId("elevatorPeek").onclick = e => {
     const card = e.target.closest("button[data-peek-office]");
-    if (card) { selectOffice(card.dataset.peekOffice); return; }
+    if (card) { selectOffice(card.dataset.peekOffice, { preferUnread: true }); return; }
     const addBtn = e.target.closest("button[data-peek-add]");
     if (addBtn) {
       exitElevator();
@@ -1201,7 +1361,7 @@
   });
   rooms.onclick = (e) => {
     const card = e.target.closest("button[data-office-id]");
-    if (card) { selectOffice(card.dataset.officeId); return; }
+    if (card) { selectOffice(card.dataset.officeId, { preferUnread: true }); return; }
     const emptySlot = e.target.closest("button[data-add-slot]");
     if (emptySlot) {
       byId("btnCreateOffice").disabled = false;
@@ -1701,6 +1861,7 @@
     cancelElevatorRide();
     building.classList.add("hidden");
     elevator.classList.add("hidden");
+    if (lastOfficeState?.office?.office_id === currentOfficeId) rememberVisibleReports(lastOfficeState);
     if (frame === null) frame = requestAnimationFrame(loop);
   }
 

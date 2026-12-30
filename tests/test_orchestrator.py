@@ -1222,7 +1222,7 @@ class TestOrchestrator(unittest.TestCase):
         )
         self.assertTrue(t_bal[0]["assigned_agent"].startswith("codex|"))
         self.assertTrue(t_bal[2]["assigned_agent"].startswith("gemini|"))
-        self.assertIn("NEVER reject solely because untouched files or a physical device", t_bal[2]["prompt"])
+        self.assertIn("NEVER reject solely because untouched files, a truncated tail of a large diff, or a physical device", t_bal[2]["prompt"])
 
     def test_pip_report_includes_how_to_use_even_on_snag(self) -> None:
         orch = OfficeOrchestrator(self.store, runner=FakeRunner())

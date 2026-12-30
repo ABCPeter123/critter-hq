@@ -514,7 +514,7 @@ class OfficeOrchestrator:
                     "and automated tests pass — even if untouched files are not shown in the diff or a physical-device/manual check remains "
                     "(list any remaining manual/device check briefly under `Manual check:` after `APPROVED`).\n"
                     "2. Only start with `CHANGES_REQUIRED:` for concrete code defects, broken logic, wrong IDs, security issues, "
-                    "missing wiring visible in the diff, or failing tests — NEVER reject solely because untouched files or a physical device weren't directly observed.\n"
+                    "missing wiring visible in the diff, or failing tests — NEVER reject solely because untouched files, a truncated tail of a large diff, or a physical device weren't directly observed.\n"
                     "Write 2–3 concise plain-language bullets explaining user-visible behavior.\n\n"
                     f"BOSS OBJECTIVE: {obj}"
                 )
@@ -2267,7 +2267,7 @@ class OfficeOrchestrator:
                         name for name in (init_dirty.keys() | cur_dirty.keys())
                         if init_dirty.get(name) != cur_dirty.get(name)
                     ) or None
-                diff_info = get_git_diff_summary(workspace, max_chars=9000, only_files=run_changed)
+                diff_info = get_git_diff_summary(workspace, max_chars=32000, only_files=run_changed)
                 files_hdr = ", ".join(diff_info["changed_files"]) or "(no tracked diff)"
                 kg_text = f"=== GIT DIFF TO REVIEW (changed files: {files_hdr}) ===\n{diff_info['diff'] or '(no diff detected)'}"
                 kg_matched_files = diff_info["changed_files"]

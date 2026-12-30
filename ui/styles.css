@@ -178,22 +178,22 @@ body {
 #rooms button:hover { border-color: #ed9934; }
 .room-stage {
   position: relative;
-  container-type: inline-size;
+  container-type: size;
+  display: grid;
+  place-items: center;
   overflow: hidden;
   flex: 1;
-  background: url(assets/office-bg.jpg) center / cover;
+  background: #fffdfb;
 }
-.room-stage span {
-  position: absolute;
-  top: 76%;
-  left: 33%;
-  animation: stroll 12s ease-in-out var(--delay) infinite alternate;
+.room-scene {
+  position: relative;
+  width: min(100cqw, 177.7778cqh);
+  height: min(100cqh, 56.25cqw);
+  background: url(assets/office-bg.jpg) center / 100% 100% no-repeat;
 }
-.room-stage span:nth-child(even) { top: 82%; animation-direction: alternate-reverse; }
 @keyframes stroll {
-  0%, 15% { transform: scale(.8); }
-  45%, 60% { transform: translateX(13cqw) scale(.8); }
-  90%, 100% { transform: translateX(26cqw) scale(.8); }
+  0%, 100% { transform: translate(-50%, -50%) translateX(-18%) scale(.86); }
+  50% { transform: translate(-50%, -50%) translateX(18%) scale(.86); }
 }
 .room-label { padding: 5px; }
 
@@ -273,14 +273,19 @@ body {
 .elevator-peek-head span { font-size: 11px; font-weight: 600; color: #6c5643; }
 .elevator-peek-stage {
   position: relative; flex: 1; min-height: 0; overflow: hidden;
-  container-type: inline-size;
-  background: url(assets/office-bg.jpg) center / cover;
+  container-type: size;
+  display: grid; place-items: center;
+  background: #fffdfb;
 }
-.elevator-peek-stage > span {
-  position: absolute; top: 68%; left: 26%;
-  animation: stroll 12s ease-in-out var(--delay) infinite alternate;
+.elevator-peek-stage .room-scene > span {
+  position: absolute; left: var(--x, 50%); top: var(--y, 78%);
+  width: 6.8%; max-width: 44px; aspect-ratio: 1;
+  display: grid; place-items: center;
+  transform: translate(-50%, -50%) scale(.86);
+  animation: stroll 6s ease-in-out var(--delay, 0s) infinite;
+  pointer-events: none;
 }
-.elevator-peek-stage > span:nth-child(even) { top: 74%; animation-direction: alternate-reverse; }
+.elevator-peek-stage .room-scene > span svg { width: 100%; height: 100%; display: block; }
 .elevator-peek-offices {
   position: relative; z-index: 2;
   display: flex; flex-wrap: wrap; gap: 6px;
@@ -296,6 +301,7 @@ body {
   font: inherit; transition: border-color 0.14s ease, transform 0.1s ease;
 }
 .elevator-peek-card:hover { border-color: #ed9934; background: #fffdf8; transform: translateY(-1px); }
+.elevator-peek-card.is-unread { border-color: #e8a62c; background: #fff8e1; box-shadow: 0 0 0 1px rgba(241, 180, 35, 0.35); }
 .elevator-peek-card strong { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
 .elevator-peek-card span { font-size: 10.5px; color: #6c5643; }
 .elevator-peek-card.is-add { align-items: center; justify-content: center; border-style: dashed; font-weight: 700; font-size: 12px; }
@@ -1009,14 +1015,41 @@ body {
 }
 
 /* Each hallway room reflects its own crew and unread reports. */
-.room-stage .room-critter { left: var(--spot, 30%); top: 76%; animation: nap-breathe 2.4s ease-in-out infinite alternate; }
-.room-stage .room-critter:nth-child(even) { top: 82%; animation-direction: alternate; }
-.room-stage .room-critter.is-awake { animation: room-work 3s ease-in-out var(--delay) infinite alternate; }
-.room-critter i { position: absolute; right: -2px; top: -8px; color: #61538e; font-style: normal; animation: nap-z 2s ease-out infinite; }
-.room-report { position: absolute; top: 6px; right: 6px; padding: 4px 7px; border-radius: 10px; background: #fff1aa; color: #6d4300; font-size: 11px; animation: report-glow 1.5s ease-in-out infinite alternate; }
+.room-scene .room-critter {
+  position: absolute;
+  left: var(--x, 78%);
+  top: var(--y, 78%);
+  width: 6.8%;
+  max-width: 44px;
+  aspect-ratio: 1;
+  display: grid;
+  place-items: center;
+  transform: translate(-50%, -50%) rotate(-18deg) scale(.86);
+  animation: nap-breathe 2.4s ease-in-out var(--delay, 0s) infinite alternate;
+  pointer-events: none;
+}
+.room-scene .room-critter svg { width: 100%; height: 100%; display: block; }
+.room-scene .room-critter.is-awake {
+  transform: translate(-50%, -50%) scale(.94);
+  animation: room-work 1.1s ease-in-out var(--delay, 0s) infinite alternate;
+}
+.room-critter i { position: absolute; right: -4px; top: -6px; color: #61538e; font-style: normal; font-size: 11px; font-weight: 800; line-height: 1; animation: nap-z 2s ease-out infinite; }
+.room-report { position: absolute; top: 8px; right: 8px; z-index: 2; padding: 4px 8px; border-radius: 10px; background: #fff1aa; color: #6d4300; font-size: 11px; animation: report-glow 1.5s ease-in-out infinite alternate; }
 #rooms button.has-unread { border-color: #e8a62c; }
-@keyframes nap-breathe { from { transform: rotate(-18deg) scale(.72); } to { transform: rotate(-18deg) scale(.77); } }
-@keyframes nap-z { from { opacity: .3; transform: translateY(2px); } to { opacity: 1; transform: translateY(-8px); } }
-@keyframes room-work { from { transform: translateX(-5cqw) scale(.8); } to { transform: translateX(5cqw) scale(.8); } }
+.seg-tab, .ig-back-btn { position: relative; }
+.seg-tab.has-unread::after, .ig-back-btn.has-unread::after {
+  content: ""; position: absolute; top: 5px; right: 5px;
+  width: 8px; height: 8px; border-radius: 50%;
+  background: #e8a62c; box-shadow: 0 0 6px #f1b423;
+}
+.ig-back-btn.has-unread::after { top: -1px; right: -1px; }
+.ig-thread-row.is-unread { background: #fff8e6; border-color: #efd089; }
+.ig-report-pill {
+  flex-shrink: 0; font-size: 9.5px; font-weight: 800; padding: 1px 6px;
+  border-radius: 999px; background: #fff1aa; color: #6d4300; border: 1px solid #e8c35f;
+}
+@keyframes nap-breathe { from { transform: translate(-50%, -50%) rotate(-18deg) scale(.86); } to { transform: translate(-50%, -50%) rotate(-18deg) scale(.94); } }
+@keyframes nap-z { from { opacity: .25; transform: translateY(2px); } to { opacity: 1; transform: translateY(-7px); } }
+@keyframes room-work { from { transform: translate(-50%, -50%) translateY(0) scale(.94); } to { transform: translate(-50%, -50%) translateY(-8%) scale(.98); } }
 @keyframes report-glow { from { box-shadow: 0 0 2px #f1b423; } to { box-shadow: 0 0 14px #f1b423; } }
-@media (prefers-reduced-motion: reduce) { .room-stage .room-critter, .room-critter i, .room-report { animation: none !important; } }
+@media (prefers-reduced-motion: reduce) { .room-scene .room-critter, .elevator-peek-stage .room-scene > span, .room-critter i, .room-report { animation: none !important; } }
