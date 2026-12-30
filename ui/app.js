@@ -1406,6 +1406,9 @@
 
   let pendingImage = null;
   const imageUploadInput = byId("imageUploadInput");
+  let pendingFile = null;
+  const fileUploadInput = byId("fileUploadInput");
+  const btnAttachFile = byId("btnAttachFile");
   const btnAttachImage = byId("btnAttachImage");
   const imagePreviewChip = byId("imagePreviewChip");
   const bossForm = byId("bossForm");
@@ -1499,6 +1502,18 @@
     const file = imageUploadInput.files && imageUploadInput.files[0];
     if (file) setPendingImage(file);
   });
+  btnAttachFile?.addEventListener("click", () => fileUploadInput?.click());
+  fileUploadInput?.addEventListener("change", () => {
+    const file = fileUploadInput.files && fileUploadInput.files[0];
+    if (!file) return;
+    if (file.size > 8 * 1024 * 1024) { alert("File must be 8 MB or smaller."); fileUploadInput.value = ""; return; }
+    pendingFile = file;
+    imagePreviewChip.innerHTML = `<span>📎 ${escHtml(file.name)}</span><button type="button" id="btnRemoveImage" title="Remove file">✕</button>`;
+    imagePreviewChip.classList.remove("hidden");
+    byId("btnRemoveImage")?.addEventListener("click", () => {
+      pendingFile = null; fileUploadInput.value = ""; imagePreviewChip.innerHTML = ""; imagePreviewChip.classList.add("hidden");
+    });
+  });
   document.addEventListener("paste", (e) => {
     const items = e.clipboardData?.items || [];
     for (const item of items) {
@@ -1533,12 +1548,13 @@
       return;
     }
     let objective = originalInput.trim();
-    if (!objective && !pendingImage) return;
+    if (!objective && !pendingImage && !pendingFile) return;
     isSubmittingPrompt = true;
     const submitBtn = bossForm.querySelector('button[type="submit"]');
     if (submitBtn) submitBtn.disabled = true;
     try {
       const imgToUpload = pendingImage;
+      const fileToUpload = pendingFile;
       if (imgToUpload) {
         try {
           const upRes = await fetch(`/api/offices/${office}/uploads`, {
@@ -1554,6 +1570,23 @@
           alert(`Image upload failed: ${err?.message || err}`);
           return;
         }
+      }
+      if (fileToUpload) {
+        try {
+          const dataUrl = await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ""));
+            reader.onerror = () => reject(new Error("Could not read file."));
+            reader.readAsDataURL(fileToUpload);
+          });
+          const upRes = await fetch(`/api/offices/${office}/uploads`, {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ filename: fileToUpload.name, data_url: dataUrl }),
+          });
+          const up = await upRes.json().catch(() => ({ ok: false, error: `HTTP ${upRes.status}` }));
+          if (!upRes.ok || !up.ok) { alert(up.error || "File upload failed."); return; }
+          objective = `${objective || "Please inspect the attached file."}\n[Attached file: ${up.path}]`;
+        } catch (err) { alert(`File upload failed: ${err?.message || err}`); return; }
       }
       const res = await fetch(`/api/offices/${office}/prompt`, {
         method: "POST",
@@ -1573,6 +1606,10 @@
       if (promptInputEl.value === originalInput) promptInputEl.value = "";
       if (reply === target) followUp.onclick();
       if (imgToUpload && pendingImage === imgToUpload) clearPendingImage();
+      if (fileToUpload && pendingFile === fileToUpload) {
+        pendingFile = null; fileUploadInput.value = "";
+        if (!pendingImage) { imagePreviewChip.innerHTML = ""; imagePreviewChip.classList.add("hidden"); }
+      }
       setPromptExpanded(false);
       setChatView("thread");
     } catch (_) {

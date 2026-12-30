@@ -455,24 +455,22 @@ def _make_handler(app: CritterApp):
 
                 if action == "uploads":
                     data_url = str(body.get("data_url") or "").strip()
-                    orig_name = str(body.get("filename") or "image.png").strip()
-                    m = re.match(r"^data:image/(png|jpeg|jpg|gif|webp);base64,([A-Za-z0-9+/=]+)$", data_url, re.IGNORECASE)
+                    orig_name = Path(str(body.get("filename") or "upload.bin").strip()).name
+                    m = re.match(r"^data:([a-zA-Z0-9.+-]+/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$", data_url)
                     if not m:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid image data_url (supported: png, jpeg, gif, webp)."})
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid file data_url."})
                         return
-                    ext = m.group(1).lower()
-                    if ext == "jpeg":
-                        ext = "jpg"
                     try:
                         raw_bytes = base64.b64decode(m.group(2), validate=True)
                     except Exception:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid base64 image payload."})
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid base64 file payload."})
                         return
                     if not raw_bytes or len(raw_bytes) > 8 * 1024 * 1024:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Image must be between 1 byte and 8 MB."})
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "File must be between 1 byte and 8 MB."})
                         return
-                    stem = re.sub(r"[^a-zA-Z0-9_-]+", "_", Path(orig_name).stem).strip("_")[:40] or "image"
-                    safe_name = f"{int(time.time())}_{secrets.token_hex(3)}_{stem}.{ext}"
+                    suffix = re.sub(r"[^a-zA-Z0-9.]", "", Path(orig_name).suffix)[:12]
+                    stem = re.sub(r"[^a-zA-Z0-9_-]+", "_", Path(orig_name).stem).strip("_")[:40] or "upload"
+                    safe_name = f"{int(time.time())}_{secrets.token_hex(3)}_{stem}{suffix}"
                     target_dir = app.upload_dir / office_id
                     target_dir.mkdir(parents=True, exist_ok=True)
                     target_path = target_dir / safe_name
@@ -485,6 +483,7 @@ def _make_handler(app: CritterApp):
                             "url": f"/api/offices/{office_id}/uploads/{safe_name}",
                             "path": str(target_path),
                             "size": len(raw_bytes),
+                            "content_type": m.group(1),
                         },
                     )
                     return
