@@ -752,6 +752,49 @@
     ).join("");
   }
 
+  // Read markers are local to this browser and only advance when a chat is visible.
+  const reportReads = (() => {
+    try { return JSON.parse(localStorage.getItem("critter-report-reads") || "{}"); }
+    catch (_) { return {}; }
+  })();
+  function rememberVisibleReports(data) {
+    if (!building.classList.contains("hidden") || document.hidden) return;
+    const thread = (data.threads || []).find(t => t.thread_id === data.active_thread_id);
+    const latestReportId = thread?.latest_report_id;
+    if (!latestReportId) return;
+    reportReads[`${data.office.office_id}:${data.active_thread_id}`] = latestReportId;
+    try { localStorage.setItem("critter-report-reads", JSON.stringify(reportReads)); } catch (_) {}
+  }
+  function officeStatus(o) {
+    const unread = Object.entries(o.reports || {}).some(([thread, id]) => reportReads[`${o.office_id}:${thread}`] !== id);
+    return { unread, working: !!o.working, label: unread ? (o.working ? "Working - report unread" : "Report unread") : o.working ? "Working" : "Napping" };
+  }
+  function officeActors(o, working) {
+    const crew = (o.presence || []).slice(0, 5);
+    if (!crew.length) return `<span class="room-critter ${working ? "is-awake" : "is-asleep"}" style="--spot:30%">${avatarSvg("Pip")}${working ? "" : "<i>z</i>"}</span>`;
+    return crew.map((p, i) => `<span class="room-critter ${working && ["coding", "reading_kg", "reviewing", "waking"].includes(p.state) ? "is-awake" : "is-asleep"}" style="--delay:-${i * 2}s;--spot:${18 + i * 14}%">${avatarSvg(p.profile?.creature_name || p.agent_id)}${working && p.state !== "sleeping" ? "" : '<i>z</i>'}</span>`).join("");
+  }
+  let floorRefreshBusy = false;
+  async function refreshFloorStatus() {
+    if (building.classList.contains("hidden") || floorRefreshBusy) return;
+    floorRefreshBusy = true;
+    try {
+      const response = await fetch("/api/city");
+      const data = await response.json();
+      if (!data.ok || building.classList.contains("hidden")) return;
+      const updates = new Map((data.offices || []).map(o => [o.office_id, o]));
+      let changed = false;
+      for (const floor of floors.values()) floor.offices = floor.offices.map(o => {
+        const next = updates.get(o.office_id) || o;
+        if (JSON.stringify([o.working, o.presence, o.reports]) !== JSON.stringify([next.working, next.presence, next.reports])) changed = true;
+        return next;
+      });
+      if (changed) showFloor(currentFloorKey);
+    } catch (_) { /* Keep the last known state until the next refresh. */ }
+    finally { floorRefreshBusy = false; }
+  }
+  setInterval(refreshFloorStatus, 5000);
+
   function updateElevatorPeek(key) {
     const floor = floors.get(key);
     if (!floor) return;
@@ -781,13 +824,14 @@
     byId("floorSliderValue").textContent = key + 1;
     byId("floorSlider").setAttribute("aria-valuetext", `Floor ${key + 1}, ${district}`);
     byId("floorBadge").textContent = `Floor ${key + 1} · ${district} (${offices.length}/${MAX_OFFICES_PER_FLOOR})`;
-    const actors = strollingCrittersHtml();
-    rooms.innerHTML = offices.map(o =>
-      `<button data-office-id="${escHtml(o.office_id)}">
-        <div class="room-stage">${actors}</div>
-        <div class="room-label">${escHtml(o.name)} · ${o.kg_symbols || 0} sym</div>
-      </button>`
-    ).join("");
+    rooms.innerHTML = offices.map(o => {
+      const status = officeStatus(o);
+      return `<button data-office-id="${escHtml(o.office_id)}" class="${status.unread ? "has-unread" : ""}" aria-label="${escHtml(o.name)}: ${status.label}">
+        <div class="room-stage">${officeActors(o, status.working)}${status.unread ? '<b class="room-report">New report!</b>' : ""}</div>
+        <div class="room-label">${escHtml(o.name)} · ${status.label}</div>
+      </button>`;
+    }).join("");
+    refreshFloorStatus();
     for (let i = offices.length; i < MAX_OFFICES_PER_FLOOR; i++) {
       rooms.insertAdjacentHTML("beforeend", `<button data-add-slot="${escHtml(district)}">+ Open Office</button>`);
     }
@@ -887,6 +931,7 @@
     if (myReq < stateReqSeq && serverSeq < lastAppliedSeq) return data;
     lastAppliedSeq = Math.max(lastAppliedSeq, serverSeq);
     renderPanels(data);
+    rememberVisibleReports(data);
     return data;
   }
 

@@ -1007,3 +1007,16 @@ body {
   body { height: auto; overflow: auto; }
   .office-frame { min-height: 420px; }
 }
+
+/* Each hallway room reflects its own crew and unread reports. */
+.room-stage .room-critter { left: var(--spot, 30%); top: 76%; animation: nap-breathe 2.4s ease-in-out infinite alternate; }
+.room-stage .room-critter:nth-child(even) { top: 82%; animation-direction: alternate; }
+.room-stage .room-critter.is-awake { animation: room-work 3s ease-in-out var(--delay) infinite alternate; }
+.room-critter i { position: absolute; right: -2px; top: -8px; color: #61538e; font-style: normal; animation: nap-z 2s ease-out infinite; }
+.room-report { position: absolute; top: 6px; right: 6px; padding: 4px 7px; border-radius: 10px; background: #fff1aa; color: #6d4300; font-size: 11px; animation: report-glow 1.5s ease-in-out infinite alternate; }
+#rooms button.has-unread { border-color: #e8a62c; }
+@keyframes nap-breathe { from { transform: rotate(-18deg) scale(.72); } to { transform: rotate(-18deg) scale(.77); } }
+@keyframes nap-z { from { opacity: .3; transform: translateY(2px); } to { opacity: 1; transform: translateY(-8px); } }
+@keyframes room-work { from { transform: translateX(-5cqw) scale(.8); } to { transform: translateX(5cqw) scale(.8); } }
+@keyframes report-glow { from { box-shadow: 0 0 2px #f1b423; } to { box-shadow: 0 0 14px #f1b423; } }
+@media (prefers-reduced-motion: reduce) { .room-stage .room-critter, .room-critter i, .room-report { animation: none !important; } }

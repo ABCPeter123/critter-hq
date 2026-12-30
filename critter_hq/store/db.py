@@ -1111,7 +1111,8 @@ class CritterStore:
                        (SELECT COUNT(*) FROM messages m WHERE m.office_id = t.office_id AND m.thread_id = t.thread_id) AS message_count,
                        (SELECT m.body FROM messages m WHERE m.office_id = t.office_id AND m.thread_id = t.thread_id ORDER BY m.created_at DESC LIMIT 1) AS last_body,
                        (SELECT m.sender FROM messages m WHERE m.office_id = t.office_id AND m.thread_id = t.thread_id ORDER BY m.created_at DESC LIMIT 1) AS last_sender,
-                       (SELECT m.created_at FROM messages m WHERE m.office_id = t.office_id AND m.thread_id = t.thread_id ORDER BY m.created_at DESC LIMIT 1) AS last_at
+                       (SELECT m.created_at FROM messages m WHERE m.office_id = t.office_id AND m.thread_id = t.thread_id ORDER BY m.created_at DESC LIMIT 1) AS last_at,
+                       (SELECT m.message_id FROM messages m WHERE m.office_id = t.office_id AND m.thread_id = t.thread_id AND m.msg_type = 'final_report' ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1) AS latest_report_id
                 FROM chat_threads t
                 WHERE t.office_id = ?
                 ORDER BY COALESCE(last_at, t.updated_at) DESC
@@ -1134,6 +1135,7 @@ class CritterStore:
                         "last_message_preview": (body[:92] + "…") if len(body) > 92 else body,
                         "last_message_sender": str(r["last_sender"] or ""),
                         "last_message_at": str(r["last_at"] or r["updated_at"]),
+                        "latest_report_id": str(r["latest_report_id"] or ""),
                     }
                 )
             return out

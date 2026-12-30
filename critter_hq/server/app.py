@@ -142,6 +142,11 @@ def _make_handler(app: CritterApp):
                 return
             if path == "/api/city":
                 offices = app.store.list_offices()
+                for office in offices:
+                    oid = office["office_id"]
+                    office["presence"] = app.store.get_office_presence(oid)
+                    office["working"] = any(d["status"] == "running" for d in app.store.list_dispatches(oid, limit=25)) or any(p["state"] in ("coding", "reading_kg", "reviewing", "waking") for p in office["presence"])
+                    office["reports"] = {t["thread_id"]: t["latest_report_id"] for t in app.store.list_threads(oid) if t["latest_report_id"]}
                 districts = sorted({o["district"] for o in offices} | {"engineering"})
                 self._send_json(
                     HTTPStatus.OK,
