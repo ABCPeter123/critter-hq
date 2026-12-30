@@ -1438,13 +1438,18 @@ class OfficeOrchestrator:
     ) -> str:
         """Summarize the user-facing work and its evidence without another model call."""
         def clean_line(raw: str) -> str:
-            text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", str(raw or ""))
+            # Preserve clickable Markdown links to .md reports/docs; flatten other code links to display text.
+            text = re.sub(
+                r"\[([^\]]+)\]\(([^)]+)\)",
+                lambda m: m.group(0) if m.group(2).lower().split("#", 1)[0].endswith(".md") else m.group(1),
+                str(raw or ""),
+            )
             text = text.replace("**", "").replace("`", "").strip()
             text = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", text)
             text = re.sub(r"^(?:APPROVED|CHANGES_REQUIRED)\s*:?\s*", "", text, flags=re.I)
-            text = re.sub(r"^(?:[A-Za-z]:[\\/]|[./\\])*[\w.\\/-]+\.(?:py|js|jsx|ts|tsx|md|html|css|json)(?::\d+)?\s*[:—-]\s*", "", text, flags=re.I)
-            text = re.sub(r"\s+in\s+(?:[A-Za-z]:[\\/])?[\w.\\/-]+\.(?:py|js|jsx|ts|tsx|md|html|css|json)(?::\d+)?", "", text, flags=re.I)
-            text = re.sub(r"(?:[A-Za-z]:[\\/])?[\w.\\/-]+\.(?:py|js|jsx|ts|tsx|md|html|css|json)(?::\d+)?", "the implementation", text, flags=re.I)
+            text = re.sub(r"^(?:[A-Za-z]:[\\/]|[./\\])*[\w.\\/-]+\.(?:py|js|jsx|ts|tsx|html|css|json)(?::\d+)?\s*[:—-]\s*", "", text, flags=re.I)
+            text = re.sub(r"\s+in\s+(?:[A-Za-z]:[\\/])?[\w.\\/-]+\.(?:py|js|jsx|ts|tsx|html|css|json)(?::\d+)?", "", text, flags=re.I)
+            text = re.sub(r"(?:[A-Za-z]:[\\/])?[\w.\\/-]+\.(?:py|js|jsx|ts|tsx|html|css|json)(?::\d+)?", "the implementation", text, flags=re.I)
             return re.sub(r"\s+", " ", text).strip()
 
         def brief(raw: str, limit: int = 270) -> str:

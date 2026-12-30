@@ -1372,6 +1372,27 @@ class TestOrchestrator(unittest.TestCase):
         self.assertIn("SWCOMPAT_INSTALLER_URL", report)
         self.assertIn("Automated checks skipped", report)
 
+        # Markdown report links (.md) must be preserved instead of turned into "the implementation"
+        md_report = orch._compose_pip_final_report(
+            objective="research omlx and splash",
+            succeeded=True,
+            settings=self.office["settings"],
+            tasks=[
+                {
+                    "title": "[edit] research",
+                    "mode": "edit",
+                    "status": "completed",
+                    "result_summary": (
+                        "Added [RUNTIME_EVALUATION_OMLX_SPLASH.md](file:///E:/workspace/critter-hq/RUNTIME_EVALUATION_OMLX_SPLASH.md) "
+                        "documenting the evaluation.\n\n## What changed\n"
+                        "- Added a report at [RUNTIME_EVALUATION_OMLX_SPLASH.md](file:///E:/workspace/critter-hq/RUNTIME_EVALUATION_OMLX_SPLASH.md)."
+                    ),
+                },
+            ],
+        )
+        self.assertIn("RUNTIME_EVALUATION_OMLX_SPLASH.md", md_report)
+        self.assertNotIn("the implementation", md_report)
+
 
 if __name__ == "__main__":
     unittest.main()
