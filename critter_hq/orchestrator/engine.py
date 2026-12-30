@@ -676,7 +676,20 @@ class OfficeOrchestrator:
             if not edit_ladder:
                 raise ValueError("All agents are disabled in this office. Enable at least one in the Pip tab.")
 
-            balanced_order = choose_balanced_editor_order(settings, quota_status)
+            last_editor: str | None = None
+            try:
+                with self.store._lock:
+                    row = self.store.conn.execute(
+                        "SELECT d.agent_id FROM dispatches d JOIN tasks t ON d.task_id = t.task_id "
+                        "WHERE d.office_id = ? AND t.mode != 'read-only' AND d.agent_id IN ('gemini', 'codex') "
+                        "ORDER BY d.started_at DESC LIMIT 1",
+                        (office_id,),
+                    ).fetchone()
+                    if row:
+                        last_editor = str(row["agent_id"])
+            except Exception:
+                last_editor = None
+            balanced_order = choose_balanced_editor_order(settings, quota_status, last_editor=last_editor)
             by_prov: dict[str, dict[str, Any]] = {}
             for c in edit_ladder:
                 by_prov.setdefault(c["provider"], c)
@@ -2168,7 +2181,15 @@ class OfficeOrchestrator:
                 kg_matched_files = dossier_info["matched_files"]
                 kg_est_tok = dossier_info["est_tokens"]
             elif stage in ("review", "advisor"):
-                diff_info = get_git_diff_summary(workspace, max_chars=5000)
+                init_dirty = ctx_bag.get("initial_dirty_files")
+                run_changed: list[str] | None = None
+                if init_dirty is not None:
+                    cur_dirty = snapshot_changed_file_hashes(workspace)
+                    run_changed = sorted(
+                        name for name in (init_dirty.keys() | cur_dirty.keys())
+                        if init_dirty.get(name) != cur_dirty.get(name)
+                    ) or None
+                diff_info = get_git_diff_summary(workspace, max_chars=9000, only_files=run_changed)
                 files_hdr = ", ".join(diff_info["changed_files"]) or "(no tracked diff)"
                 kg_text = f"=== GIT DIFF TO REVIEW (changed files: {files_hdr}) ===\n{diff_info['diff'] or '(no diff detected)'}"
                 kg_matched_files = diff_info["changed_files"]

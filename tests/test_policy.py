@@ -139,10 +139,11 @@ class TestPolicy(unittest.TestCase):
         self.assertEqual(select_adaptive_model("gemini", "edit", "complex", DEFAULT_OFFICE_SETTINGS), "gemini-helium")
         self.assertEqual(select_adaptive_model("gemini", "edit", "complex", DEFAULT_OFFICE_SETTINGS, escalated=True), "gemini-4-neon")
         self.assertEqual(select_adaptive_model("codex", "review", "simple", DEFAULT_OFFICE_SETTINGS), "gpt-6-luna")
-        self.assertEqual(select_adaptive_model("codex", "edit", "moderate", DEFAULT_OFFICE_SETTINGS), "gpt-6-luna")
-        self.assertEqual(select_adaptive_model("codex", "edit", "complex", DEFAULT_OFFICE_SETTINGS), "gpt-6-luna")
+        self.assertEqual(select_adaptive_model("codex", "edit", "simple", DEFAULT_OFFICE_SETTINGS), "gpt-6-luna")
+        self.assertEqual(select_adaptive_model("codex", "edit", "moderate", DEFAULT_OFFICE_SETTINGS), "gpt-6.1-terra")
+        self.assertEqual(select_adaptive_model("codex", "edit", "complex", DEFAULT_OFFICE_SETTINGS), "gpt-6.2-sol")
         self.assertEqual(select_adaptive_model("codex", "review", "complex", DEFAULT_OFFICE_SETTINGS), "gpt-6-luna")
-        self.assertEqual(select_adaptive_model("codex", "edit", "complex", DEFAULT_OFFICE_SETTINGS, escalated=True), "gpt-6-luna")
+        self.assertEqual(select_adaptive_model("codex", "edit", "complex", DEFAULT_OFFICE_SETTINGS, escalated=True), "gpt-6.2-sol")
 
     def test_automatic_review_uses_low_model_when_high_cost_is_disabled(self) -> None:
         from critter_hq.core.policy import build_stage_escalation_ladder, DEFAULT_OFFICE_SETTINGS
@@ -208,12 +209,15 @@ class TestPolicy(unittest.TestCase):
         low_eff = apply_quota_guards(DEFAULT_OFFICE_SETTINGS, low_qs)
         self.assertEqual(low_eff["providers"]["gemini"]["effort"], "low")
 
-        # Live quota balancing distributes primary edits to Codex when Codex has >=15% more 5h quota remaining
+        # Live quota balancing distributes primary edits evenly (>2% gap picks higher remaining; ties alternate 50/50!)
         from critter_hq.core.policy import choose_balanced_editor_order
-        q_bal_codex = evaluate_provider_quotas(_make_q({"gemini": 55.0, "codex": 92.0, "claude": 50.0}))
+        q_bal_codex = evaluate_provider_quotas(_make_q({"gemini": 74.0, "codex": 80.0, "claude": 50.0}))
         self.assertEqual(choose_balanced_editor_order(DEFAULT_OFFICE_SETTINGS, q_bal_codex)[:2], ["codex", "gemini"])
-        q_bal_gem = evaluate_provider_quotas(_make_q({"gemini": 85.0, "codex": 80.0, "claude": 50.0}))
+        q_bal_gem = evaluate_provider_quotas(_make_q({"gemini": 80.0, "codex": 74.0, "claude": 50.0}))
         self.assertEqual(choose_balanced_editor_order(DEFAULT_OFFICE_SETTINGS, q_bal_gem)[:2], ["gemini", "codex"])
+        q_tied = evaluate_provider_quotas(_make_q({"gemini": 80.0, "codex": 80.0, "claude": 50.0}))
+        self.assertEqual(choose_balanced_editor_order(DEFAULT_OFFICE_SETTINGS, q_tied, last_editor="gemini")[:2], ["codex", "gemini"])
+        self.assertEqual(choose_balanced_editor_order(DEFAULT_OFFICE_SETTINGS, q_tied, last_editor="codex")[:2], ["gemini", "codex"])
 
 
 if __name__ == "__main__":

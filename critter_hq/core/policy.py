@@ -135,13 +135,15 @@ def evaluate_provider_quotas(
 def choose_balanced_editor_order(
     settings: dict[str, Any],
     quota_status: dict[str, Any] | None = None,
+    *,
+    last_editor: str | None = None,
 ) -> list[str]:
-    """Distribute primary edit load across Gemini (Nova) and Codex (Bolt) based on live 5h remaining quota.
+    """Distribute primary edit load evenly across Gemini (Nova) and Codex (Bolt) based on live remaining quota.
 
     - Keeps scarce Claude strictly in reserve escalation.
-    - When Codex has >=15 percentage points more remaining 5h quota than Gemini, Bolt takes primary [edit]
-      and Nova takes lightweight diff-only [review] so both subscriptions drain evenly.
-    - Otherwise Nova leads [edit] (7:1 token efficiency) and Bolt handles tiny single-turn context_only [review].
+    - Whichever of Codex / Gemini has >2 percentage points more remaining quota (min of 5h & weekly) leads [edit]
+      and the other handles lightweight single-turn [review] so both subscriptions drain evenly.
+    - When within ±2% (e.g. both near 100%) or telemetry is unavailable, alternates from `last_editor` (~50/50 split).
     """
     cfg = merge_office_settings(settings)
     provs = cfg["providers"]
@@ -156,7 +158,11 @@ def choose_balanced_editor_order(
     if gem_ok and codex_ok:
         g_rem = rem.get("gemini")
         c_rem = rem.get("codex")
-        if g_rem is not None and c_rem is not None and (float(c_rem) >= float(g_rem) + 15.0):
+        if g_rem is not None and c_rem is not None and (float(c_rem) > float(g_rem) + 2.0):
+            order.extend(["codex", "gemini"])
+        elif g_rem is not None and c_rem is not None and (float(g_rem) > float(c_rem) + 2.0):
+            order.extend(["gemini", "codex"])
+        elif (last_editor or "").strip().lower() == "gemini":
             order.extend(["codex", "gemini"])
         else:
             order.extend(["gemini", "codex"])
@@ -517,7 +523,11 @@ def select_adaptive_model(
         return base_model or DEFAULT_GEMINI_MODEL
 
     if norm == "codex":
-        return DEFAULT_CODEX_MODEL
+        if st == "review" or complexity == "simple":
+            return "gpt-6-luna"
+        if complexity == "complex" or escalated:
+            return "gpt-6.2-sol"
+        return "gpt-6.1-terra"
 
     if norm == "claude":
         return base_model or DEFAULT_CLAUDE_MODEL
@@ -537,8 +547,6 @@ def select_adaptive_effort(
     norm = normalize_agent(provider)
     if norm == "qwen":
         return "local"
-    if norm == "codex":
-        return "low"
     cfg = merge_office_settings(settings)
     tuning = cfg["tuning"]
     p_eff = str(cfg["providers"].get(norm, {}).get("effort") or "medium").strip().lower()
@@ -546,6 +554,10 @@ def select_adaptive_effort(
         return p_eff
 
     st = stage.strip().lower()
+    if norm == "codex":
+        if st == "review" or complexity == "simple":
+            return "low"
+        return "medium"
     # Keep scarce Claude reserve at low (or medium for complex rescue)
     if norm == "claude":
         return "medium" if complexity == "complex" and st != "review" else "low"

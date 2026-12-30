@@ -1301,20 +1301,31 @@ def snapshot_worktree(workspace: Path) -> str | None:
         return None
 
 
-def get_git_diff_summary(workspace: Path, *, max_chars: int = 5500) -> dict[str, Any]:
-    """Return changed file list and compact git diff (0 LLM tokens!) for diff-only Review stage."""
+def get_git_diff_summary(
+    workspace: Path,
+    *,
+    max_chars: int = 5500,
+    only_files: list[str] | None = None,
+) -> dict[str, Any]:
+    """Return changed file list and compact git diff (0 LLM tokens!) for diff-only Review stage.
+
+    When `only_files` is provided (files modified during the current run), scopes the diff strictly to those files
+    so pre-existing dirty files or large built bundles never truncate the current run's diff!
+    """
     git_exe = shutil.which("git")
+    scoped = [f for f in (only_files or []) if f and not f.startswith("..")]
     if not git_exe or not (workspace / ".git").exists():
         # Non-git workspace: list recently modified files within last 5 minutes
-        recent: list[str] = []
-        now = time.time()
-        for p in workspace.rglob("*"):
-            if p.is_file() and not any(part.startswith(".") or part == "__pycache__" for part in p.parts):
-                try:
-                    if now - p.stat().st_mtime <= 300:
-                        recent.append(str(p.relative_to(workspace)).replace("\\", "/"))
-                except OSError:
-                    continue
+        recent: list[str] = list(scoped)
+        if not recent:
+            now = time.time()
+            for p in workspace.rglob("*"):
+                if p.is_file() and not any(part.startswith(".") or part == "__pycache__" for part in p.parts):
+                    try:
+                        if now - p.stat().st_mtime <= 300:
+                            recent.append(str(p.relative_to(workspace)).replace("\\", "/"))
+                    except OSError:
+                        continue
         snippets: list[str] = []
         for rel in recent[:4]:
             try:
@@ -1329,9 +1340,25 @@ def get_git_diff_summary(workspace: Path, *, max_chars: int = 5500) -> dict[str,
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         st = subprocess.run([git_exe, "status", "--short"], **kwargs)
-        changed = [ln[3:].strip() for ln in (st.stdout or "").splitlines() if len(ln) > 3]
-        df = subprocess.run([git_exe, "diff", "--unified=3", "HEAD", "--"], **kwargs)
+        all_changed = [ln[3:].strip() for ln in (st.stdout or "").splitlines() if len(ln) > 3]
+        changed = scoped if scoped else all_changed
+        diff_cmd = [git_exe, "diff", "--unified=3", "HEAD", "--", *scoped] if scoped else [git_exe, "diff", "--unified=3", "HEAD", "--"]
+        df = subprocess.run(diff_cmd, **kwargs)
         diff_txt = (df.stdout or "").strip()
+        # Include previews of newly created untracked files in `scoped` (git diff HEAD skips untracked files!)
+        if scoped:
+            untracked_chunks: list[str] = []
+            for rel in scoped:
+                if f"a/{rel}" not in diff_txt and f"b/{rel}" not in diff_txt:
+                    fp = workspace / rel
+                    if fp.is_file() and fp.stat().st_size <= 64_000:
+                        try:
+                            content = fp.read_text(encoding="utf-8", errors="ignore")[:2000]
+                            untracked_chunks.append(f"=== NEW FILE: {rel} ===\n{content}")
+                        except OSError:
+                            pass
+            if untracked_chunks:
+                diff_txt = (diff_txt + "\n\n" + "\n\n".join(untracked_chunks)).strip()
         if len(diff_txt) > max_chars:
             diff_txt = diff_txt[:max_chars] + "\n... [diff truncated for token budget]"
         return {"is_git": True, "changed_files": changed[:25], "diff": diff_txt}
