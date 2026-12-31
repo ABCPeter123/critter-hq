@@ -674,7 +674,7 @@
               <div class="msg-avatar">${avatarSvg(m.sender)}</div>
               <div class="msg-col">
                 <div class="msg-meta"><strong>${escHtml(isBoss ? "You (Boss)" : m.sender)}</strong>${toLabel}${badge} · ${formatTime(m.created_at)}
-                  ${isBoss && m.run_id ? `<button type="button" class="btn btn-cream btn-xs" data-follow="${escHtml(m.run_id)}">Follow up</button>` : ""}
+                  ${isBoss && m.run_id ? `<button type="button" class="btn btn-cream btn-xs" data-follow="${escHtml(m.run_id)}" title="Queue a follow-up on this message">↩ Reply</button>` : ""}
                 </div>
                 <div class="bubble-box ${cls}">${bodyHtml}</div>
               </div>

@@ -909,6 +909,14 @@ class TestRunnerAndDiagnostics(unittest.TestCase):
         self.assertEqual(ev2["kind"], "thinking")
         if os.name == "nt":
             self.assertFalse(CritterHTTPServer.allow_reuse_address)
+            huge_prompt = ("A" * 20000) + ("\n" + "B" * 20000) + "\n=== TASK ===\nKEEP_ME_AT_END"
+            with mock.patch("critter_hq.runners.cli_runner.resolve_executable", return_value=["agy"]):
+                argv_huge, _, _, _, _ = build_headless_invocation(
+                    agent="gemini", prompt=huge_prompt, cwd=Path("."), mode="read-only"
+                )
+            self.assertLessEqual(len(argv_huge[-1]), 26200)
+            self.assertIn("KEEP_ME_AT_END", argv_huge[-1])
+            self.assertIn("truncated to fit Windows command-line limit", argv_huge[-1])
 
     def test_git_vcs_auto_commit_and_ensure_github_remote(self) -> None:
         import subprocess

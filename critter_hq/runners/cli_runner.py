@@ -250,6 +250,13 @@ def build_headless_invocation(
                 "(search_web, read_url_content) when external docs/GitHub research helps. NEVER call run_command or write/edit tools.]\n\n"
                 + img_hint + prompt
             )
+            # Windows CreateProcess caps argv at 32,767 chars; keep head + TASK tail safely under the limit.
+            if os.name == "nt" and len(guarded_prompt) > 26000:
+                guarded_prompt = (
+                    guarded_prompt[:14000]
+                    + "\n\n... [middle context truncated to fit Windows command-line limit] ...\n\n"
+                    + guarded_prompt[-11800:]
+                )
             argv = [
                 *prefix,
                 "--model", eff_model,
@@ -271,6 +278,12 @@ def build_headless_invocation(
                 if mode == "edit"
                 else (img_hint + prompt)
             )
+            if os.name == "nt" and len(guarded_prompt) > 26000:
+                guarded_prompt = (
+                    guarded_prompt[:14000]
+                    + "\n\n... [middle context truncated to fit Windows command-line limit] ...\n\n"
+                    + guarded_prompt[-11800:]
+                )
             argv = [
                 *prefix,
                 "--model", eff_model,
