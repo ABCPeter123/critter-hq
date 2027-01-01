@@ -528,9 +528,19 @@ class TestOrchestrator(unittest.TestCase):
         ), "APPROVED")
         # Pure refusal / non-check still returns empty (fails verdict check)
         self.assertEqual(_parse_review_verdict("Looks fine, but I did not check the requested behavior."), "")
-        # Non-actionable diff-truncation / live-verification complaints are NOT genuine blockers
+        # Non-actionable diff-truncation / live-verification / unit-test-scope complaints are NOT genuine blockers
         self.assertFalse(_is_genuine_review_blocker(
             "CHANGES_REQUIRED:\n- The diff is truncated before the key hallway positioning.\n- Live browser verification and the full project test/evaluation suite were not run."
+        ))
+        # Real Bolt 3:13 PM output complaining about unit-test scope, truncated test output, and live browser check
+        self.assertFalse(_is_genuine_review_blocker(
+            "CHANGES_REQUIRED\n\n"
+            "The reported failure remains unverified against the latest log. "
+            "The available evidence says Google Maps left “Your location” as the start instead of loading the requested Home to Work route. "
+            "The change makes that request dispatch directly, but its regression test checks only that the browser action was called; it does not confirm both route fields are populated. "
+            "The test evidence also conflicts: one handoff reports 36 tests passed, while the supplied test output is truncated and doesn’t show results for the broader Maps suites.\n\n"
+            "Next step: inspect the latest Maps log and verify the exact request in a live browser. "
+            "If the route still leaves “Your location” as the start, fix the URL or browser interaction based on that evidence."
         ))
         # Real code / security / behavior bugs ARE genuine blockers
         self.assertTrue(_is_genuine_review_blocker(

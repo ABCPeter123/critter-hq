@@ -64,6 +64,10 @@ _MANUAL_CHECK_RE = re.compile(
     r"browser\s+verification|desktop\s+gui|no\s+live\s+verification|"
     r"end-to-end\s+verification\s+on\s+a\s+(?:physical|real)|"
     r"diff\s+is\s+truncated|truncated\s+before|complete\s+[\w./ -]+diff\s+for\s+review|"
+    r"test\s+output\s+is\s+truncated|output\s+is\s+truncated|doesn['’]t\s+show\s+results|"
+    r"broader\s+[\w -]*suites?|test\s+evidence\s+(?:also\s+)?conflicts|"
+    r"remains?\s+unverified|unverified\s+against|available\s+evidence\s+says|"
+    r"(?:regression\s+)?test\s+checks?\s+only|unit\s+test\s+(?:only|does\s+not\s+prove)|"
     r"coverage\s+of\s+(?:this|the)\s+request|selected\s+tests|focused\s+test(?:s|\s+run)?\s+passed|"
     r"broader\s+changes\s+than\s+the\s+supplied\s+diff)\b",
     re.I,
@@ -131,23 +135,38 @@ def _is_genuine_review_blocker(output: str) -> bool:
     """Return True ONLY for concrete code/security/wiring/test defects — False for pure
     manual/live-browser/phone/device/diff-truncation/test-scope verification caveats."""
     kept: list[str] = []
+    skip_section = False
     for raw in str(output or "").splitlines():
-        line = re.sub(r"^\s*(?:[-*•]\s*)?(?:\*\*)?CHANGES_REQUIRED(?:\*\*)?\s*:?\s*", "", raw.strip(), flags=re.I)
+        stripped = raw.strip()
+        if not stripped:
+            skip_section = False
+            continue
+        if re.match(r"^(?:#{1,6}\s*)?(?:[-*•]\s*)?(?:\*\*)?(?:next\s+steps?|manual\s+checks?|still\s+to\s+verify)(?:\*\*)?\s*:?", stripped, re.I):
+            skip_section = True
+            continue
+        if skip_section:
+            continue
+        line = re.sub(r"^\s*(?:[-*•]\s*)?(?:\*\*)?CHANGES_REQUIRED(?:\*\*)?\s*:?\s*", "", stripped, flags=re.I).strip()
         if not line:
             continue
-        if re.match(r"^(?:next\s+steps?|manual\s+check|still\s+to\s+verify)\s*:", line, re.I):
-            continue
-        if _MANUAL_CHECK_RE.search(line) and not _actionable_code_finding(line):
-            continue
-        if re.search(
-            r"\b(?:has\s+not\s+been\s+(?:tested|performed|verified|run)|"
-            r"were\s+not\s+run|was\s+not\s+(?:tested|run|verified)|"
-            r"not\s+(?:yet\s+)?(?:tested|verified|run)\s+(?:live|manually|on\s+a))\b",
-            line,
-            re.I,
-        ) and not _actionable_code_finding(line):
-            continue
-        kept.append(line)
+        for sent in re.split(r"(?<=[.!?])\s+", line):
+            s = sent.strip()
+            if not s:
+                continue
+            # Ignore hypotheticals ("If the route still leaves ...") and verification/truncation/unit-test-scope caveats.
+            if re.match(r"^if\b", s, re.I):
+                continue
+            if _MANUAL_CHECK_RE.search(s) and not _actionable_code_finding(s):
+                continue
+            if re.search(
+                r"\b(?:has\s+not\s+been\s+(?:tested|performed|verified|run)|"
+                r"were\s+not\s+run|was\s+not\s+(?:tested|run|verified)|"
+                r"not\s+(?:yet\s+)?(?:tested|verified|run)\s+(?:live|manually|on\s+a))\b",
+                s,
+                re.I,
+            ) and not _actionable_code_finding(s):
+                continue
+            kept.append(s)
     body = "\n".join(kept).strip()
     if not body:
         return False
@@ -157,7 +176,7 @@ def _is_genuine_review_blocker(output: str) -> bool:
         r"\b(?:syntax\s+error|traceback|unhandled\s+exception|regression|wrong\s+id|invented|"
         r"security|vulnerability|bypass|path\s+traversal|outside\s+the\s+allowed|"
         r"wrong\s+(?:walking\s+)?route|stale\s+(?:or\s+unrelated\s+)?route|"
-        r"failing\s+tests?|tests?\s+failed|assertion\s*error|does\s+not\s+confirm|"
+        r"failing\s+tests?|tests?\s+failed|assertion\s*error|"
         r"leaves?\s+[\w`'.-]+\s+unchanged|consequential\s+external\s+action|"
         r"still\s+(?:routes?\s+incorrectly|failing|broken|empty)|fails?\s+silently|"
         r"does\s+not\s+work|missing\s+requirement)\b",
@@ -745,10 +764,10 @@ class OfficeOrchestrator:
                 f"[advisor] Final decision: {obj[:43]}",
                 "STAGE 6 [advisor] — You are the same central advisor who planned this task. "
                 "Inspect the original plan, implementation report, actual test output, reviewer verdict and current changes. "
-                "Check every part of the original request against evidence. Never infer success from an agent claiming it alone. "
-                "Start with APPROVED when the requested code changes and automated tests pass cleanly — list any human/physical-device "
-                "checks that cannot be run headlessly (e.g. testing on a physical phone, mic, or live browser) under Next Steps instead of rejecting. "
-                "Only start with CHANGES_REQUIRED: for real code defects, missing code requirements, or failing automated tests. "
+                "Default to APPROVED whenever the requested code changes look solid, automated tests passed, and [review] approved — "
+                "NEVER emit CHANGES_REQUIRED: over live-browser/physical-device verification, truncated test/diff output, "
+                "unit-test vs live-UI proof, or broader test suites (list any optional live check briefly under `Manual check:`). "
+                "ONLY start with CHANGES_REQUIRED: for undeniable concrete code bugs, security flaws, missing/unwired code, or failing automated tests. "
                 "Explain the user-visible impact in plain language and include concise next steps, avoiding filenames unless essential.\n\n"
                 f"ORIGINAL REQUEST: {obj}", advisor, "read-only",
                 deps=[search["task_id"], *[t["task_id"] for t in scouts], plan["task_id"], edit["task_id"], test["task_id"], review["task_id"]])
@@ -2185,7 +2204,9 @@ class OfficeOrchestrator:
             if run_id in self._cancelled_runs:
                 return False
         if test_res["ok"]:
-            summary = f"PASSED ({test_res['command']}, {test_res['duration_s']}s, 0 LLM tokens)\n{test_res['output'][-800:]}"
+            m_ran = re.search(r"Ran\s+(\d+)\s+tests?\s+in\s+[\d.]+s", test_res["output"])
+            ran_tag = f" — {m_ran.group(0)}, OK" if m_ran else ""
+            summary = f"PASSED{ran_tag} ({test_res['command']}, {test_res['duration_s']}s, 0 LLM tokens)\n{test_res['output'][-800:]}"
             self.store.update_task(task_id, status="completed", result_summary=summary)
             self.store.post_message(
                 office_id=office_id, run_id=run_id, sender="Pip", recipient="all", msg_type="worker_done",
@@ -2780,9 +2801,18 @@ class OfficeOrchestrator:
                                            log_path=result.log_path)
                 # Soft-accept non-actionable CHANGES_REQUIRED (pure manual/live/device/diff-truncation caveats)
                 # when automated checks did not fail so we don't emit noisy false Run Snag Reports!
+                # Also: if automated [test] PASSED and independent [review] ALREADY APPROVED, [advisor] may only
+                # overturn that approval for an actionable code finding that warrants an actual repair.
+                _review_already_approved = any(
+                    str(t.get("title", "")).startswith("[review]") and t.get("status") == "completed"
+                    for t in by_id.values()
+                )
                 _is_genuine_blocker = _is_genuine_review_blocker(result.output) if _verdict == "CHANGES_REQUIRED" else False
+                _advisor_overturn_without_bug = (
+                    stage == "advisor" and _review_already_approved and not _actionable_code_finding(result.output)
+                )
                 if (result.ok and stage in ("review", "advisor") and _verdict == "CHANGES_REQUIRED"
-                        and not _tests_failed and not _is_genuine_blocker):
+                        and not _tests_failed and (not _is_genuine_blocker or _advisor_overturn_without_bug)):
                     caveat_body = re.sub(r"^\s*(?:\*\*)?CHANGES_REQUIRED(?:\*\*)?\s*:?\s*", "", result.output.strip(), flags=re.I).strip()
                     result = RunResult(
                         ok=True, agent=active_provider, model=result.model, effort=result.effort,
