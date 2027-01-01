@@ -185,6 +185,72 @@ def _is_genuine_review_blocker(output: str) -> bool:
     ))
 
 
+MAX_CONTINUATION_WAVES = 5
+
+_LONG_TASK_RE = re.compile(
+    r"\b(?:take\s+your\s+time|keep\s+(?:going|looping|working)|continue\s+working|end\s+goal|"
+    r"until\b|way\s+more|proven\s+to\s+work|train(?:ing)?\b|simulat(?:e|ion|ing)|"
+    r"all\s+remaining|finish\s+all|from\s+beginning\s+to\s+end|every\s+single|"
+    r"comprehensive|thorough|zerg(?:ed|ing)?|swarm(?:ed)?|multi[- ]step|milestone|stage\s+\d+|phase\s+\d+)\b",
+    re.I,
+)
+
+
+def _is_long_running_objective(objective: str) -> bool:
+    """Return True when an edit objective warrants multi-wave autonomous continuation looping."""
+    text = " ".join((objective or "").strip().split())
+    if not text:
+        return False
+    if _LONG_TASK_RE.search(text):
+        return True
+    return classify_task_complexity(text) == "complex"
+
+
+def _parse_continuation_decision(output: str) -> list[dict[str, str]]:
+    """Parse Autonomous Continuation Controller output into 0 (GOAL_COMPLETE) or 1-2 next subtasks."""
+    text = str(output or "").strip()
+    if not text:
+        return []
+    first_lines = [ln.strip().lstrip("`*#_>- \t").upper() for ln in text.splitlines() if ln.strip()][:3]
+    if any(ln.startswith("GOAL_COMPLETE") for ln in first_lines):
+        return []
+    blocks = re.split(r"(?im)^\s*(?:[-*•]\s*)?(?:\*\*)?NEXT_SUBTASK(?:\*\*)?\s*:\s*", text)
+    subtasks: list[dict[str, str]] = []
+    for raw in blocks[1:]:
+        lines = [ln.rstrip() for ln in raw.splitlines()]
+        if not lines:
+            continue
+        title = lines[0].strip().strip("`*\"' ")[:90]
+        scope = ""
+        instr_lines: list[str] = []
+        in_instr = False
+        for ln in lines[1:]:
+            s = ln.strip()
+            m_scope = re.match(r"^(?:[-*•]\s*)?(?:\*\*)?SCOPE(?:\*\*)?\s*:\s*(.*)$", s, re.I)
+            m_instr = re.match(r"^(?:[-*•]\s*)?(?:\*\*)?INSTRUCTIONS?(?:\*\*)?\s*:\s*(.*)$", s, re.I)
+            if m_scope:
+                scope = m_scope.group(1).strip()
+                in_instr = False
+            elif m_instr:
+                in_instr = True
+                if m_instr.group(1).strip():
+                    instr_lines.append(m_instr.group(1).strip())
+            elif in_instr:
+                instr_lines.append(ln)
+            elif s and not scope:
+                instr_lines.append(s)
+        instructions = "\n".join(instr_lines).strip()
+        if title and (instructions or scope):
+            subtasks.append({
+                "title": title,
+                "scope": scope,
+                "instructions": instructions or f"Complete subtask: {title}",
+            })
+        if len(subtasks) == 2:
+            break
+    return subtasks
+
+
 def _parse_review_verdict(output: str) -> str:
     """Extract 'APPROVED', 'CHANGES_REQUIRED', or '' from a review/advisor response.
     Accepts explicit verdicts in the first few lines, plus clearly positive summaries
@@ -522,7 +588,7 @@ class OfficeOrchestrator:
         raw_settings = office["settings"]
         settings, quota_status = self._effective_settings_for_quotas(raw_settings)
         strategy_key = strategy.strip().lower()
-        swarm_requested = bool(re.search(r"\b(?:swarm|zerg)\b", objective, re.IGNORECASE))
+        swarm_requested = bool(re.search(r"\b(?:swarm(?:ed)?|zerg(?:ed|ing)?)\b", objective, re.IGNORECASE))
         if strategy_key == "5-stage" and mode == "read-only":
             raise ValueError("The five-stage implementation workflow needs edit mode. Choose auto for read-only analysis.")
         orch_mode = office.get("orchestrator_mode") or "deterministic"
@@ -684,11 +750,20 @@ class OfficeOrchestrator:
             advisor_ladder = build_stage_escalation_ladder("review", settings, mode="read-only", allow_high_cost=allow_high_cost)
             if not advisor_ladder:
                 raise ValueError("All agents are disabled in this office.")
+            q_cls = classify_complexity_with_qwen(obj, api_key=resolve_qwen_api_key()) if (isinstance(self.runner, HeadlessCLIRunner) and settings["providers"]["qwen"]["enabled"]) else None
+            complexity = q_cls if q_cls in ("simple", "moderate", "complex") else classify_task_complexity(obj)
             preferred = {"llm-qwen": "qwen", "llm-gemini": "gemini", "llm-terra": "codex", "llm-luna": "codex"}.get(orch_mode)
             preferred_route = next((r for r in advisor_ladder if r["provider"] == preferred), None) if preferred else None
             advisor = dict(preferred_route or next((r for r in advisor_ladder if r["provider"] in ("codex", "gemini") and r["effort"] == "low"), advisor_ladder[0]))
             if preferred_route and orch_mode in ("llm-terra", "llm-luna"):
                 advisor["model"] = "gpt-6.1-terra" if orch_mode == "llm-terra" else "gpt-6-luna"
+            else:
+                if not model:
+                    advisor["model"] = select_adaptive_model(advisor["provider"], "review", complexity, settings)
+                if not effort:
+                    advisor["effort"] = select_adaptive_effort(
+                        advisor["provider"], "review", complexity, settings, allow_high_cost=allow_high_cost
+                    )
             # Use one paid scout and bounded local triage in parallel with deterministic search.
             scouts = []
             paid_scout = next((r for r in advisor_ladder if r["provider"] == "gemini" and r["effort"] == "low"),
@@ -723,8 +798,6 @@ class OfficeOrchestrator:
                 "Give the implementation worker actionable steps, but do not invent facts or edit files.\n\n"
                 f"ORIGINAL REQUEST: {obj}", advisor, "read-only", deps=[search["task_id"], *[t["task_id"] for t in scouts]])
             edit_ladder = build_stage_escalation_ladder("edit", settings, mode=edit_mode, allow_high_cost=allow_high_cost)
-            q_cls = classify_complexity_with_qwen(obj, api_key=resolve_qwen_api_key()) if (isinstance(self.runner, HeadlessCLIRunner) and settings["providers"]["qwen"]["enabled"]) else None
-            complexity = q_cls if q_cls in ("simple", "moderate", "complex") else classify_task_complexity(obj)
             # Never force 4B local Qwen onto primary [edit] when a capable paid editor (Nova/Bolt) is enabled!
             gem_ed = [r for r in edit_ladder if r["provider"] == "gemini"]
             codex_ed = [r for r in edit_ladder if r["provider"] == "codex"]
@@ -937,11 +1010,31 @@ class OfficeOrchestrator:
             return [*edit_tasks, t_test, t_rev]
 
         tasks = []
+        def _pick_paid_qa_route(obj_text: str, fallback_route: dict[str, str]) -> dict[str, str]:
+            """Route questions to a balanced paid agent (Nova/Bolt) instead of auto-downgrading to local Qwen.
+            Falls back to local Qwen ONLY when no paid provider is enabled/available."""
+            capable = next((p for p in choose_balanced_editor_order(settings, quota_status) if p in ("gemini", "codex")), None)
+            if capable is None:
+                capable = next((p for p in ("gemini", "codex", "claude") if settings["providers"].get(p, {}).get("enabled")), None)
+            if capable is None:
+                return fallback_route
+            q_comp = classify_task_complexity(obj_text)
+            q_mod = model or select_adaptive_model(capable, "analysis", q_comp, settings)
+            q_eff = effort or select_adaptive_effort(capable, "analysis", q_comp, settings, allow_high_cost=allow_high_cost)
+            return resolve_route(
+                settings,
+                task_type="analysis",
+                explicit_provider=capable,
+                model_override=q_mod,
+                effort_override=q_eff,
+                allow_high_cost=allow_high_cost,
+            )
+
         if swarm_requested and strategy_key in ("auto", "smart") and mode != "read-only":
             tasks.extend(_build_advisor_dag(objective, mode))
 
         elif swarm_requested and strategy_key in ("auto", "smart"):
-            enabled = [p for p in ("qwen", "gemini", "codex", "claude") if settings["providers"][p]["enabled"]]
+            enabled = [p for p in ("gemini", "codex", "claude", "qwen") if settings["providers"][p]["enabled"]]
             if not enabled:
                 raise ValueError("All agents are disabled in this office. Enable at least one in the Pip tab.")
             routes = [resolve_route(settings, task_type="analysis", explicit_provider=p, effort_override=effort,
@@ -974,27 +1067,18 @@ class OfficeOrchestrator:
                 effort_override=effort,
                 allow_high_cost=allow_high_cost,
             )
-            if is_read_only_question(objective) and (mode != "read-only" or is_bug_diagnosis_question(objective)):
-                qa_route = primary
-                needs_vision_or_diag = is_bug_diagnosis_question(objective) or ("[Attached image:" in objective)
-                capable = next((p for p in choose_balanced_editor_order(settings, quota_status) if p in ("gemini", "codex")), None)
-                if needs_vision_or_diag and primary["provider"] == "qwen" and capable:
-                    qa_route = resolve_route(
-                        settings,
-                        task_type="analysis",
-                        explicit_provider=capable,
-                        effort_override="low",
-                        allow_high_cost=allow_high_cost,
-                    )
+            if is_read_only_question(objective):
+                qa_route = _pick_paid_qa_route(objective, primary)
                 tasks.append(make_task(objective[:72], objective, qa_route, "read-only"))
             elif mode != "read-only":
                 tasks.extend(_build_smart_auto_dag(objective, mode))
             elif inferred_type == "review":
                 review_ladder = build_stage_escalation_ladder("review", settings, mode="read-only", allow_high_cost=allow_high_cost)
-                review_route = next((r for r in review_ladder if r["provider"] in ("codex", "gemini") and r["effort"] == "low"), primary)
+                review_route = next((r for r in review_ladder if r["provider"] in ("codex", "gemini")), primary)
                 tasks.append(make_task(objective[:72], objective, review_route, "read-only"))
             else:
-                tasks.append(make_task(objective[:72], objective, primary, mode))
+                qa_route = _pick_paid_qa_route(objective, primary)
+                tasks.append(make_task(objective[:72], objective, qa_route, mode))
 
         elif strategy_key == "auto":
             primary = resolve_route(
@@ -1004,32 +1088,19 @@ class OfficeOrchestrator:
                 effort_override=effort,
                 allow_high_cost=allow_high_cost,
             )
-            # Smart Q&A shortcut: if Boss asks a pure question ("tell me the command to run jarvis"),
-            # answer quickly in read-only mode even if the UI dropdown was left on Edit!
-            # Route real bug/UI/performance diagnoses to Nova (low effort, fast & accurate) instead of 4B Mochi.
-            if is_read_only_question(objective) and mode == "read-only" and is_bug_diagnosis_question(objective):
-                qa_route = primary
-                needs_vision_or_diag = is_bug_diagnosis_question(objective) or ("[Attached image:" in objective)
-                capable = next((p for p in ("gemini", "codex") if settings["providers"].get(p, {}).get("enabled")), None)
-                if needs_vision_or_diag and primary["provider"] == "qwen" and capable:
-                    qa_route = resolve_route(
-                        settings,
-                        task_type="analysis",
-                        explicit_provider=capable,
-                        effort_override="low",
-                        allow_high_cost=allow_high_cost,
-                    )
+            if is_read_only_question(objective) and mode == "read-only":
+                qa_route = _pick_paid_qa_route(objective, primary)
                 tasks.append(make_task(objective[:72], objective, qa_route, "read-only"))
-            # Fast Paid-First Turbo Pipeline for real EDIT tasks (skips slow 2-min local search/plan waves!)
             elif mode != "read-only":
                 tasks.extend(_build_advisor_dag(objective, mode))
             elif inferred_type == "review":
-                # Start independent reviews directly on a low-effort paid reviewer when available.
+                # Start independent reviews directly on a paid reviewer when available.
                 review_ladder = build_stage_escalation_ladder("review", settings, mode="read-only", allow_high_cost=allow_high_cost)
-                review_route = next((r for r in review_ladder if r["provider"] in ("codex", "gemini") and r["effort"] == "low"), primary)
+                review_route = next((r for r in review_ladder if r["provider"] in ("codex", "gemini")), primary)
                 tasks.append(make_task(objective[:72], objective, review_route, "read-only"))
             else:
-                tasks.append(make_task(objective[:72], objective, primary, mode))
+                qa_route = _pick_paid_qa_route(objective, primary)
+                tasks.append(make_task(objective[:72], objective, qa_route, mode))
 
         elif strategy_key in ("planner-then-mochi", "gemini-then-qwen", "codex-then-qwen"):
             pref = "gemini" if strategy_key.startswith("gemini") else ("codex" if strategy_key.startswith("codex") else None)
@@ -1225,6 +1296,195 @@ class OfficeOrchestrator:
         effort = parts[2] if len(parts) > 2 and parts[2] else p_cfg.get("effort", "low")
         return provider, model, effort
 
+    def _maybe_enqueue_continuation_wave(
+        self,
+        *,
+        office_id: str,
+        run_id: str,
+        workspace: Path,
+        objective: str,
+        tasks: list[dict[str, Any]],
+        wave_index: int,
+        settings: dict[str, Any],
+        effort_override: str | None,
+        allow_high_cost: bool,
+        timeout_s: int,
+        run_context: dict[str, Any],
+    ) -> bool:
+        """For long/complex edit goals, inspect completed waves and enqueue the next subtask wave(s)
+        until the full Boss objective is genuinely complete (or cancelled / quota-bounded)."""
+        eff_settings, quota_status = self._effective_settings_for_quotas(settings)
+        balanced = choose_balanced_editor_order(
+            eff_settings, quota_status, last_editor=run_context.get("last_editor_provider")
+        )
+        paid_order = [p for p in balanced if p in ("gemini", "codex")]
+        if not paid_order:
+            return False
+
+        ctrl_prov = paid_order[0]
+        ctrl_model = select_adaptive_model(ctrl_prov, "plan", "moderate", eff_settings)
+        ctrl_effort = "medium"
+        ctrl_name = CREW_BY_ID[ctrl_prov].creature_name
+
+        # Build concise progress dossier of all completed waves so far
+        wave_notes: list[str] = []
+        for t in tasks:
+            if t.get("status") != "completed":
+                continue
+            title = str(t.get("title") or "")
+            if title.startswith(("[edit]", "[test]", "[review]")):
+                summary = str(t.get("result_summary") or "").strip()[:900]
+                wave_notes.append(f"### {title}\n{summary}")
+        diff_info = get_git_diff_summary(workspace, max_chars=2500)
+        changed_list = ", ".join(diff_info.get("changed_files") or []) or "(none)"
+
+        wave_num = wave_index + 1
+        max_waves = MAX_CONTINUATION_WAVES + 1
+        prompt = (
+            f"STAGE [continue] — Autonomous Continuation Controller (after Wave {wave_index} of up to {max_waves}).\n"
+            "Compare the Boss's FULL ORIGINAL OBJECTIVE against every completed wave below.\n"
+            "Rules:\n"
+            "1. If EVERY substantive, actionable code, harness, dataset, simulation, and test requirement in the Boss's "
+            "objective is genuinely completed and verified (only impossible physical-hardware/manual-click checks remain), "
+            "respond on line 1 with EXACTLY:\nGOAL_COMPLETE\n"
+            "2. Otherwise, if meaningful actionable work STILL remains (e.g. untested categories, wiring a real simulation/eval "
+            "harness, expanding training/test data, fixing remaining failures, or completing the next milestone toward the end goal), "
+            "output 1 or 2 concrete next subtasks (2 ONLY if they touch completely disjoint files so two agents can work in parallel). "
+            "NEVER repeat work already completed.\n"
+            "Use this exact format:\n"
+            "NEXT_SUBTASK: <short imperative title>\n"
+            "SCOPE: <target files/modules>\n"
+            "INSTRUCTIONS: <concrete, self-contained instructions building on prior waves>\n\n"
+            f"=== FULL ORIGINAL BOSS OBJECTIVE ===\n{objective}\n\n"
+            f"=== FILES MODIFIED SO FAR ===\n{changed_list}\n\n"
+            f"=== COMPLETED WAVES SO FAR ===\n" + "\n\n".join(wave_notes[-8:])
+        )
+
+        self.store.set_agent_presence(
+            office_id, "orchestrator", state="chatting", station="whiteboard",
+            bubble=f"Checking if Wave {wave_num}/{max_waves} is needed...",
+        )
+        ctrl_task_id = tasks[-1]["task_id"]
+        res = self._dispatch_once(
+            office_id=office_id,
+            run_id=run_id,
+            task_id=ctrl_task_id,
+            workspace=workspace,
+            provider=ctrl_prov,
+            model_name=ctrl_model,
+            eff_name=ctrl_effort,
+            mode="read-only",
+            prompt=prompt,
+            presence_id=ctrl_prov,
+            creature=ctrl_name,
+            work_state="reviewing",
+            allow_high_cost=allow_high_cost,
+            timeout_s=min(timeout_s, 180),
+            original_task_prompt=prompt,
+        )
+        self.store.set_agent_presence(office_id, ctrl_prov, state="sleeping", station="nap_zone", bubble="Zzz...")
+        with self._cancel_lock:
+            if run_id in self._cancelled_runs:
+                return False
+        if not res.ok:
+            return False
+
+        subtasks = _parse_continuation_decision(res.output)
+        if not subtasks:
+            return False
+
+        # Re-index workspace so the next wave sees all newly created/edited files!
+        try:
+            index_office_workspace(self.store, office_id, workspace)
+        except Exception:
+            pass
+
+        # Assign next wave subtask(s) across alternating paid providers (Nova <-> Bolt)
+        edit_tasks: list[dict[str, Any]] = []
+        prior_summary = "\n".join(wave_notes[-4:])[:2400]
+        for idx, sub in enumerate(subtasks[:2]):
+            prov = paid_order[idx % len(paid_order)]
+            mod = select_adaptive_model(prov, "edit", "complex", eff_settings)
+            eff = effort_override or select_adaptive_effort(
+                prov, "edit", "complex", eff_settings, allow_high_cost=allow_high_cost
+            )
+            if prov == "gemini" and mod == "gemini-4-hydrogen" and eff == "high":
+                eff = "medium"
+            sub_prompt = (
+                f"CONTINUATION WAVE {wave_num}/{max_waves} — Build on the previous wave(s) without repeating finished work.\n"
+                f"SUBTASK: {sub['title']}\n"
+                + (f"TARGET SCOPE: {sub['scope']}\n" if sub.get("scope") else "")
+                + f"\n=== INSTRUCTIONS ===\n{sub['instructions']}\n\n"
+                f"=== PRIOR COMPLETED WORK ===\n{prior_summary}\n\n"
+                f"=== FULL ORIGINAL OBJECTIVE ===\n{objective}\n\n"
+                "Implement this subtask thoroughly, run focused tests/simulations to prove it works, and include "
+                "'## What changed' (<=3 plain-language bullets), '## How to use', '## Verification', and '## Remaining'."
+            )
+            t_ed = self.store.create_task(
+                run_id=run_id,
+                office_id=office_id,
+                title=f"[edit] Wave {wave_num}: {sub['title'][:46]} [{mod}/{eff}]",
+                prompt=sub_prompt,
+                assigned_agent=f"{prov}|{mod}|{eff}",
+                mode="edit",
+                deps=[],
+                lease_paths=[],
+            )
+            edit_tasks.append(t_ed)
+
+        edit_ids = [t["task_id"] for t in edit_tasks]
+        t_test = self.store.create_task(
+            run_id=run_id,
+            office_id=office_id,
+            title=f"[test] Wave {wave_num} Automated verification [0-tok CI]",
+            prompt=f"Run automated verification for Wave {wave_num}: {objective}",
+            assigned_agent="orchestrator|deterministic-ci|zero-token",
+            mode="read-only",
+            deps=edit_ids,
+            lease_paths=[],
+        )
+        lead_prov = paid_order[0]
+        rev_ladder = build_stage_escalation_ladder(
+            "review", eff_settings, mode="read-only", exclude_provider=lead_prov, allow_high_cost=allow_high_cost
+        )
+        if rev_ladder:
+            r_route = dict(rev_ladder[0])
+            r_mod = select_adaptive_model(r_route["provider"], "review", "complex", eff_settings)
+            r_eff = select_adaptive_effort(r_route["provider"], "review", "complex", eff_settings, allow_high_cost=allow_high_cost)
+            self.store.create_task(
+                run_id=run_id,
+                office_id=office_id,
+                title=f"[review] Wave {wave_num}: {subtasks[0]['title'][:44]} [{r_mod}/{r_eff}]",
+                prompt=(
+                    f"{self._FAST_REVIEW_HEADER} Do NOT call tools or open files.\n"
+                    "Be practical and bug-focused:\n"
+                    "1. Start with `APPROVED` when Wave "
+                    f"{wave_num}'s diff is clean, advances the subtask with no concrete bugs/regressions, and automated tests pass "
+                    "(list any optional manual check under `Manual check:` after `APPROVED`).\n"
+                    "2. Start with `CHANGES_REQUIRED:` ONLY for concrete code defects, broken logic, security flaws, or failing tests.\n\n"
+                    f"WAVE {wave_num} SUBTASK: {subtasks[0]['title']}\n"
+                    f"BOSS OBJECTIVE: {objective}"
+                ),
+                assigned_agent=f"{r_route['provider']}|{r_mod}|{r_eff}",
+                mode="read-only",
+                deps=[t_test["task_id"], *edit_ids],
+                lease_paths=[],
+            )
+
+        sub_summary = "; ".join(
+            f"{CREW_BY_ID[paid_order[i % len(paid_order)]].creature_name}: “{s['title']}”"
+            for i, s in enumerate(subtasks[:2])
+        )
+        self.store.post_message(
+            office_id=office_id,
+            run_id=run_id,
+            sender="Pip",
+            recipient="all",
+            msg_type="chat",
+            body=f"🔁 **Wave {wave_num}/{max_waves}** — More work to hit your full goal! Continuing with {sub_summary}",
+        )
+        return True
+
     def execute_run(
         self,
         *,
@@ -1285,6 +1545,11 @@ class OfficeOrchestrator:
         }
 
         all_succeeded = True
+        continuation_wave = 0
+        continuation_allowed = (
+            _is_long_running_objective(objective_text)
+            and (isinstance(self.runner, HeadlessCLIRunner) or bool(getattr(self.runner, "enable_continuation", False)))
+        )
         with concurrent.futures.ThreadPoolExecutor(max_workers=5, thread_name_prefix="critter-worker") as pool:
             while True:
                 with self._cancel_lock:
@@ -1365,6 +1630,35 @@ class OfficeOrchestrator:
                             all_succeeded = False
                     if not tasks:
                         all_succeeded = False
+                    # Autonomous Multi-Wave Continuation Loop for long/complex edit goals:
+                    # After each clean wave, ask a paid controller whether meaningful actionable subtasks remain.
+                    # If yes, queue the next subtask wave(s) on alternating paid agents and KEEP LOOPING!
+                    has_edit_work = any(t.get("mode") in ("edit", "full") for t in tasks)
+                    if (
+                        all_succeeded
+                        and has_edit_work
+                        and continuation_allowed
+                        and continuation_wave < MAX_CONTINUATION_WAVES
+                    ):
+                        with self._cancel_lock:
+                            is_stopped = run_id in self._cancelled_runs
+                        if not is_stopped:
+                            queued_next = self._maybe_enqueue_continuation_wave(
+                                office_id=office_id,
+                                run_id=run_id,
+                                workspace=workspace,
+                                objective=objective_text,
+                                tasks=tasks,
+                                wave_index=continuation_wave + 1,
+                                settings=settings,
+                                effort_override=effort,
+                                allow_high_cost=high_ok,
+                                timeout_s=eff_timeout,
+                                run_context=run_context,
+                            )
+                            if queued_next:
+                                continuation_wave += 1
+                                continue
                     break
 
                 presence_by_id = {p["agent_id"]: p for p in self.store.get_office_presence(office_id)}
@@ -1789,13 +2083,38 @@ class OfficeOrchestrator:
             if worker_notes:
                 lines.append("**Worker answer (no files were modified):**\n" + worker_notes)
 
-        if editor:
+        all_editors = [
+            t for t in tasks
+            if (str(t.get("title") or "").startswith("[edit]") or t.get("mode") in ("edit", "full"))
+            and t.get("status") == "completed"
+        ]
+        if all_editors:
+            points: list[str] = []
+            for ed_task in all_editors:
+                for pt in change_points(str(ed_task.get("result_summary") or "")):
+                    if pt.casefold() not in {p.casefold() for p in points}:
+                        points.append(pt)
+                    if len(points) == 5:
+                        break
+                if len(points) == 5:
+                    break
+            if points:
+                label = "**What changed:**" if succeeded else "**Work reported:**"
+                lines.append(label + "\n" + "\n".join("- " + point for point in points))
+            elif editor and editor.get("status") == "completed":
+                lines.append("**What changed:** The implementation worker did not provide a clear summary of the changes.")
+            how_to = ""
+            for ed_task in reversed(all_editors):
+                how_to = usage_block(str(ed_task.get("result_summary") or ""))
+                if how_to:
+                    break
+            if how_to:
+                lines.append("**How to use it:**\n" + how_to)
+        elif editor:
             points = change_points(str(editor.get("result_summary") or ""))
             if points:
                 label = "**What changed:**" if succeeded else "**Work reported:**"
                 lines.append(label + "\n" + "\n".join("- " + point for point in points))
-            elif editor.get("status") == "completed":
-                lines.append("**What changed:** The implementation worker did not provide a clear summary of the changes.")
             how_to = usage_block(str(editor.get("result_summary") or ""))
             if how_to:
                 lines.append("**How to use it:**\n" + how_to)

@@ -129,23 +129,26 @@ class TestPolicy(unittest.TestCase):
         self.assertEqual(classify_task_complexity("Fix the login validation check"), "moderate")
         self.assertEqual(classify_task_complexity("Investigate JARVIS latency bottleneck and refactor worker pipeline"), "complex")
 
-        self.assertEqual(select_adaptive_effort("gemini", "edit", "simple", DEFAULT_OFFICE_SETTINGS), "low")
+        # Default simple/moderate runs use medium effort (+~50% reasoning depth); complex promotes to high; Claude stays reserve.
+        self.assertEqual(select_adaptive_effort("gemini", "edit", "simple", DEFAULT_OFFICE_SETTINGS), "medium")
         self.assertEqual(select_adaptive_effort("gemini", "edit", "moderate", DEFAULT_OFFICE_SETTINGS), "medium")
         self.assertEqual(select_adaptive_effort("gemini", "edit", "complex", DEFAULT_OFFICE_SETTINGS), "high")
-        # Review stays cheap (low on simple/moderate, medium on complex), and Claude stays low/medium
-        self.assertEqual(select_adaptive_effort("codex", "review", "moderate", DEFAULT_OFFICE_SETTINGS), "low")
-        self.assertEqual(select_adaptive_effort("codex", "review", "complex", DEFAULT_OFFICE_SETTINGS), "low")
+        self.assertEqual(select_adaptive_effort("codex", "edit", "simple", DEFAULT_OFFICE_SETTINGS), "medium")
+        self.assertEqual(select_adaptive_effort("codex", "review", "simple", DEFAULT_OFFICE_SETTINGS), "low")
+        self.assertEqual(select_adaptive_effort("codex", "review", "moderate", DEFAULT_OFFICE_SETTINGS), "medium")
+        self.assertEqual(select_adaptive_effort("codex", "review", "complex", DEFAULT_OFFICE_SETTINGS), "medium")
         self.assertEqual(select_adaptive_effort("claude", "review", "complex", DEFAULT_OFFICE_SETTINGS), "low")
 
         from critter_hq.core.policy import select_adaptive_model
         self.assertEqual(select_adaptive_model("gemini", "edit", "simple", DEFAULT_OFFICE_SETTINGS), "gemini-4-hydrogen")
+        self.assertEqual(select_adaptive_model("gemini", "edit", "moderate", DEFAULT_OFFICE_SETTINGS), "gemini-helium")
         self.assertEqual(select_adaptive_model("gemini", "edit", "complex", DEFAULT_OFFICE_SETTINGS), "gemini-helium")
         self.assertEqual(select_adaptive_model("gemini", "edit", "complex", DEFAULT_OFFICE_SETTINGS, escalated=True), "gemini-4-neon")
         self.assertEqual(select_adaptive_model("codex", "review", "simple", DEFAULT_OFFICE_SETTINGS), "gpt-6-luna")
-        self.assertEqual(select_adaptive_model("codex", "edit", "simple", DEFAULT_OFFICE_SETTINGS), "gpt-6-luna")
-        self.assertEqual(select_adaptive_model("codex", "edit", "moderate", DEFAULT_OFFICE_SETTINGS), "gpt-6.1-terra")
+        self.assertEqual(select_adaptive_model("codex", "edit", "simple", DEFAULT_OFFICE_SETTINGS), "gpt-6.1-terra")
+        self.assertEqual(select_adaptive_model("codex", "edit", "moderate", DEFAULT_OFFICE_SETTINGS), "gpt-6.2-sol")
         self.assertEqual(select_adaptive_model("codex", "edit", "complex", DEFAULT_OFFICE_SETTINGS), "gpt-6.2-sol")
-        self.assertEqual(select_adaptive_model("codex", "review", "complex", DEFAULT_OFFICE_SETTINGS), "gpt-6-luna")
+        self.assertEqual(select_adaptive_model("codex", "review", "complex", DEFAULT_OFFICE_SETTINGS), "gpt-6.1-terra")
         self.assertEqual(select_adaptive_model("codex", "edit", "complex", DEFAULT_OFFICE_SETTINGS, escalated=True), "gpt-6.2-sol")
 
     def test_automatic_review_uses_low_model_when_high_cost_is_disabled(self) -> None:
@@ -230,18 +233,18 @@ class TestPolicy(unittest.TestCase):
         in_4h5 = dt.datetime(2026, 12, 30, 16, 30, 0, tzinfo=dt.timezone.utc).isoformat()
         in_30m = dt.datetime(2026, 12, 30, 12, 30, 0, tzinfo=dt.timezone.utc).isoformat()
 
-        # Early in window (4.5h left, 100% rem): moderate ~10% cap so real edits finish
+        # Early in window (4.5h left, 100% rem): comfortable ~15% cap so rich runs & multi-wave tasks finish
         cap_early = compute_dynamic_run_quota_cap(100.0, in_4h5, now_epoch=now_ts)
-        self.assertGreaterEqual(cap_early, 8.0)
-        self.assertLessEqual(cap_early, 14.0)
+        self.assertGreaterEqual(cap_early, 10.0)
+        self.assertLessEqual(cap_early, 20.0)
 
         # Near reset (30m left, 60% rem): generous cap ("use it or lose it")
         cap_late = compute_dynamic_run_quota_cap(60.0, in_30m, now_epoch=now_ts)
-        self.assertEqual(cap_late, 25.0)
+        self.assertEqual(cap_late, 35.0)
 
-        # Low quota far from reset (4.5h left, 18% rem): tightened to ~3%
+        # Low quota far from reset (4.5h left, 18% rem): tightened to ~5%
         cap_low = compute_dynamic_run_quota_cap(18.0, in_4h5, now_epoch=now_ts)
-        self.assertEqual(cap_low, 3.0)
+        self.assertEqual(cap_low, 5.0)
 
         # Exhausted (<=5% rem): 0.0
         self.assertEqual(compute_dynamic_run_quota_cap(5.0, in_30m, now_epoch=now_ts), 0.0)

@@ -821,7 +821,7 @@ class TestOrchestrator(unittest.TestCase):
         self.assertTrue(next(t for t in complex_tasks if t["title"].startswith("[edit]"))["assigned_agent"].endswith(("|medium", "|high")))
         _, simple_tasks = orch.plan_tasks(office_id=oid, objective="rename label", mode="edit")
         self.assertTrue(next(t for t in simple_tasks if t["title"].startswith("[edit]"))["assigned_agent"].startswith("gemini|"))
-        self.assertTrue(next(t for t in simple_tasks if t["title"].startswith("[edit]"))["assigned_agent"].endswith("|low"))
+        self.assertTrue(next(t for t in simple_tasks if t["title"].startswith("[edit]"))["assigned_agent"].endswith("|medium"))
         self.store.update_office_settings(oid, {"providers": {"gemini": {"enabled": False}, "codex": {"enabled": False}}})
         _, fallback_tasks = orch.plan_tasks(office_id=oid, objective="rename label", mode="edit")
         self.assertTrue(next(t for t in fallback_tasks if t["title"].startswith("[edit]"))["assigned_agent"].startswith("qwen|"))
@@ -943,7 +943,7 @@ class TestOrchestrator(unittest.TestCase):
         )
         self.assertTrue(any(t["mode"] == "edit" for t in tasks_q))
 
-        # Pure questions in read-only mode run as a single fast read-only answer.
+        # Pure questions in read-only mode go straight to paid Nova/Bolt (no auto-downgrade to local Qwen).
         _, tasks_ro = orch.plan_tasks(
             office_id=oid,
             objective="tell me the commands to run jarvis",
@@ -952,7 +952,8 @@ class TestOrchestrator(unittest.TestCase):
         )
         self.assertEqual(len(tasks_ro), 1)
         self.assertEqual(tasks_ro[0]["mode"], "read-only")
-        self.assertTrue(tasks_ro[0]["assigned_agent"].startswith("qwen|"))
+        self.assertTrue(tasks_ro[0]["assigned_agent"].startswith(("gemini|", "codex|")))
+        self.assertTrue(tasks_ro[0]["assigned_agent"].endswith("|medium"))
 
     def test_5stage_edit_escalates_automatically_when_mochi_fails(self) -> None:
         # Simulate Mochi (qwen) failing — Pip must automatically escalate [search] and [edit] to Tier 2 paid agent!
@@ -1095,7 +1096,7 @@ class TestOrchestrator(unittest.TestCase):
             mode="edit",
         )
         self.assertTrue(next(t for t in tasks if t["title"].startswith("[edit]"))["assigned_agent"].startswith("gemini|gemini-helium|high"))
-        self.assertTrue(next(t for t in tasks if t["title"].startswith("[review]"))["assigned_agent"].endswith("|low"))
+        self.assertTrue(next(t for t in tasks if t["title"].startswith("[review]"))["assigned_agent"].endswith("|medium"))
         res = orch.execute_run(office_id=oid, run_id=run["run_id"])
         self.assertEqual(res["status"], "completed")
 
@@ -1214,7 +1215,7 @@ class TestOrchestrator(unittest.TestCase):
         self.assertNotIn("Hey Mochi", mem)
         self.assertNotIn("🧪 [test] failed", mem)
 
-        # Bug-diagnosis read-only questions route to Nova (low) instead of 4B Mochi
+        # Bug-diagnosis read-only questions route to paid Nova/Bolt (medium) instead of 4B Mochi
         _, diag_tasks = orch.plan_tasks(
             office_id=oid,
             objective="The UI is mismatched in the floor plan where agents are not aligned, please check.",
@@ -1222,8 +1223,8 @@ class TestOrchestrator(unittest.TestCase):
             mode="read-only",
         )
         self.assertEqual(diag_tasks[0]["mode"], "read-only")
-        self.assertTrue(diag_tasks[0]["assigned_agent"].startswith("gemini|"))
-        self.assertTrue(diag_tasks[0]["assigned_agent"].endswith("|low"))
+        self.assertTrue(diag_tasks[0]["assigned_agent"].startswith(("gemini|", "codex|")))
+        self.assertTrue(diag_tasks[0]["assigned_agent"].endswith("|medium"))
 
     def test_follow_up_retains_failure_and_exact_error_without_crew_noise(self) -> None:
         oid = self.office["office_id"]
@@ -1256,8 +1257,8 @@ class TestOrchestrator(unittest.TestCase):
     def test_read_only_troubleshooting_uses_available_capable_provider(self) -> None:
         orch = OfficeOrchestrator(self.store, runner=FakeRunner())
         _, tasks = orch.plan_tasks(office_id=self.office["office_id"], objective="There are no messages", mode="read-only")
-        self.assertTrue(tasks[0]["assigned_agent"].startswith("gemini|"))
-        self.assertTrue(tasks[0]["assigned_agent"].endswith("|low"))
+        self.assertTrue(tasks[0]["assigned_agent"].startswith(("gemini|", "codex|")))
+        self.assertTrue(tasks[0]["assigned_agent"].endswith("|medium"))
 
     def test_missing_dependency_cannot_dispatch_or_report_success(self) -> None:
         oid = self.office["office_id"]
@@ -1297,10 +1298,17 @@ class TestOrchestrator(unittest.TestCase):
         orch = OfficeOrchestrator(self.store, runner=runner)
         oid = self.office["office_id"]
 
-        # Tier 1 Simple -> 2 tasks (1 paid call + 0-tok CI)
+        # Tier 1 Simple -> 2 tasks (1 medium-effort paid call + 0-tok CI)
         _, t_simple = orch.plan_tasks(office_id=oid, objective="Fix typo in button label", strategy="smart", mode="edit")
         self.assertEqual([t["title"].split()[0] for t in t_simple], ["[edit]", "[test]"])
-        self.assertTrue(t_simple[0]["assigned_agent"].endswith("|low"))
+        self.assertTrue(t_simple[0]["assigned_agent"].endswith("|medium"))
+
+        # Questions in smart strategy use paid agents (no auto-downgrade to local Qwen)
+        _, t_qa = orch.plan_tasks(office_id=oid, objective="what does app.py do?", strategy="smart", mode="edit")
+        self.assertEqual(len(t_qa), 1)
+        self.assertEqual(t_qa[0]["mode"], "read-only")
+        self.assertTrue(t_qa[0]["assigned_agent"].startswith(("gemini|", "codex|")))
+        self.assertTrue(t_qa[0]["assigned_agent"].endswith("|medium"))
 
         # Tier 2 Moderate -> 3 tasks (edit + 0-tok CI + cross-model review)
         _, t_mod = orch.plan_tasks(
@@ -1327,6 +1335,67 @@ class TestOrchestrator(unittest.TestCase):
         self.assertTrue(t_bal[0]["assigned_agent"].startswith("codex|"))
         self.assertTrue(t_bal[2]["assigned_agent"].startswith("gemini|"))
         self.assertIn("NEVER reject solely because untouched files, a truncated tail of a large diff, or a physical device", t_bal[2]["prompt"])
+
+    def test_autonomous_multi_wave_continuation_loops_until_goal_complete(self) -> None:
+        from critter_hq.orchestrator.engine import _is_long_running_objective, _parse_continuation_decision
+        self.assertTrue(_is_long_running_objective("Train it with way more data until proven to work and simulate prompts"))
+        self.assertTrue(_is_long_running_objective("continue working towards the end goal of getting the project completed"))
+        self.assertFalse(_is_long_running_objective("Fix typo in button label"))
+        parsed = _parse_continuation_decision(
+            "NEXT_SUBTASK: Build live prompt simulation harness\n"
+            "SCOPE: jarvis_sim.py, test_sim.py\n"
+            "INSTRUCTIONS: Hook into JARVIS router and replay 100 prompts across all tool categories."
+        )
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]["title"], "Build live prompt simulation harness")
+        self.assertEqual(_parse_continuation_decision("GOAL_COMPLETE\nEverything requested is done."), [])
+
+        class MultiWaveRunner(FakeRunner):
+            enable_continuation = True
+
+            def __init__(self):
+                super().__init__()
+                self.cont_calls = 0
+
+            def execute(self, **kwargs):
+                res = super().execute(**kwargs)
+                p = str(kwargs.get("prompt") or "")
+                if "STAGE [continue]" in p:
+                    self.cont_calls += 1
+                    if self.cont_calls == 1:
+                        res.output = (
+                            "NEXT_SUBTASK: Expand simulation suite to all tool categories\n"
+                            "SCOPE: app.py\n"
+                            "INSTRUCTIONS: Add multi-category simulation checks and fix remaining gaps."
+                        )
+                    else:
+                        res.output = "GOAL_COMPLETE"
+                elif kwargs.get("mode") == "edit":
+                    wave_tag = "Wave 2 multi-category simulation" if "CONTINUATION WAVE 2" in p else "Wave 1 initial parser fix"
+                    res.output = f"## What changed\n- Completed {wave_tag}.\n\n## How to use\n1. Run python -m unittest.\n"
+                return res
+
+        runner = MultiWaveRunner()
+        orch = OfficeOrchestrator(self.store, runner=runner)
+        oid = self.office["office_id"]
+        run, _ = orch.plan_tasks(
+            office_id=oid,
+            objective="Take your time, build a full simulation harness and train with way more data until proven to work",
+            strategy="smart",
+            mode="edit",
+        )
+        res = orch.execute_run(office_id=oid, run_id=run["run_id"])
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(runner.cont_calls, 2)
+        edit_tasks = [t for t in res["tasks"] if t["title"].startswith("[edit]")]
+        self.assertEqual(len(edit_tasks), 2)
+        self.assertIn("Wave 2:", edit_tasks[1]["title"])
+        # Alternating paid agents across waves
+        self.assertNotEqual(edit_tasks[0]["assigned_agent"].split("|")[0], edit_tasks[1]["assigned_agent"].split("|")[0])
+        msgs = self.store.list_messages(oid, limit=30)
+        final_msg = next(m for m in msgs if m["msg_type"] == "final_report")
+        self.assertIn("Wave 1 initial parser fix", final_msg["body"])
+        self.assertIn("Wave 2 multi-category simulation", final_msg["body"])
 
     def test_pip_report_includes_how_to_use_even_on_snag(self) -> None:
         orch = OfficeOrchestrator(self.store, runner=FakeRunner())
@@ -1508,7 +1577,8 @@ class TestOrchestrator(unittest.TestCase):
         )
         self.assertEqual(len(t_qa), 1)
         self.assertEqual(t_qa[0]["mode"], "read-only")
-        self.assertTrue(t_qa[0]["assigned_agent"].startswith("qwen|"))
+        self.assertTrue(t_qa[0]["assigned_agent"].startswith(("gemini|", "codex|")))
+        self.assertTrue(t_qa[0]["assigned_agent"].endswith("|medium"))
 
         _, t_edit = orch.plan_tasks(
             office_id=oid,

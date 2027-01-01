@@ -65,8 +65,8 @@ def compute_dynamic_run_quota_cap(
             hours_left = max(0.1, min(window_hours, (reset_ts - now_ts) / 3600.0))
         except Exception:
             pass
-    raw_cap = rem * (0.55 / max(0.55, hours_left)) * 0.85
-    cap = max(3.0, min(25.0, raw_cap))
+    raw_cap = rem * (0.75 / max(0.55, hours_left)) * 0.90
+    cap = max(5.0, min(35.0, raw_cap))
     return round(min(cap, max(1.0, rem - 2.0)), 1)
 
 
@@ -343,13 +343,13 @@ DEFAULT_OFFICE_SETTINGS: dict[str, Any] = {
     },
     "routing": {
         "coding": {"provider": "qwen", "model": DEFAULT_QWEN_MODEL, "effort": "local"},
-        "analysis": {"provider": "qwen", "model": DEFAULT_QWEN_MODEL, "effort": "local"},
+        "analysis": {"provider": "gemini", "model": DEFAULT_GEMINI_MODEL, "effort": "medium"},
         "review": {"provider": "codex", "model": DEFAULT_CODEX_MODEL, "effort": "low"},
         "architecture": {"provider": "gemini", "model": DEFAULT_GEMINI_MODEL, "effort": "medium"},
     },
     "tuning": {
-        "kg_packet_chars": 2200,
-        "task_timeout_s": 600,
+        "kg_packet_chars": 3400,
+        "task_timeout_s": 1200,
         "allow_high_cost": False,
         "adaptive_effort": True,
         "auto_git_push": True,
@@ -552,16 +552,18 @@ def select_adaptive_model(
     if norm == "gemini":
         if escalated:
             return "gemini-4-neon"
-        if complexity == "complex" and st in ("edit", "plan", "architecture"):
+        if st == "review":
+            return "gemini-helium" if complexity == "complex" else (base_model or DEFAULT_GEMINI_MODEL)
+        if complexity in ("moderate", "complex") and st in ("edit", "plan", "architecture", "analysis"):
             return "gemini-helium"
         return base_model or DEFAULT_GEMINI_MODEL
 
     if norm == "codex":
-        if st == "review" or complexity == "simple":
-            return "gpt-6-luna"
-        if complexity == "complex" or escalated:
-            return "gpt-6.2-sol"
-        return "gpt-6.1-terra"
+        if st == "review":
+            return "gpt-6-luna" if complexity == "simple" else "gpt-6.1-terra"
+        if complexity == "simple" and not escalated:
+            return "gpt-6.1-terra"
+        return "gpt-6.2-sol"
 
     if norm == "claude":
         return base_model or DEFAULT_CLAUDE_MODEL
@@ -577,7 +579,7 @@ def select_adaptive_effort(
     *,
     allow_high_cost: bool | None = None,
 ) -> str:
-    """Choose optimal effort (low / medium / high) by task complexity & stage to save tokens without sacrificing quality."""
+    """Choose rich, balanced effort (low / medium / high) by task complexity & stage."""
     norm = normalize_agent(provider)
     if norm == "qwen":
         return "local"
@@ -588,23 +590,21 @@ def select_adaptive_effort(
         return p_eff
 
     st = stage.strip().lower()
-    if norm == "codex":
-        if st == "review" or complexity == "simple":
-            return "low"
-        return "medium"
     # Keep scarce Claude reserve at low (or medium for complex rescue)
     if norm == "claude":
         return "medium" if complexity == "complex" and st != "review" else "low"
 
-    # Diff-only reviews have tiny input (~1k tok): low for simple/moderate, medium for complex
+    # Cross-model reviews: low for simple, medium for moderate/complex for deeper catch rate
     if st == "review":
-        return "medium" if complexity == "complex" else "low"
+        return "low" if complexity == "simple" else "medium"
 
-    # Edit / Plan on Nova (Gemini) or Bolt (Codex): scale automatically!
-    if complexity == "simple":
-        return "low"
+    # Read-only Q&A / analysis: always rich medium effort (never blocked by high-cost guard)
+    if st == "analysis":
+        return "medium"
+
+    # Edit / Plan on Nova (Gemini) or Bolt (Codex):
+    # Default even simple runs to medium (+~50% reasoning depth & credit usage), complex -> high!
     if complexity == "complex":
-        # Auto-promote complex/critical tasks to 'high' unless caller explicitly blocked high cost
         if allow_high_cost is False:
             return "medium"
         return "high"

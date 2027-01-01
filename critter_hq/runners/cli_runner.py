@@ -1048,8 +1048,8 @@ class HeadlessCLIRunner:
                 stuck_strikes = 0
                 quota_stop_reason = ""
                 timeout_reason = ""
-                # Real silence guard: if a CLI produces zero output/events for 120s, stop & escalate instead of hanging!
-                idle_limit = min(float(timeout_s), 120.0)
+                # Real silence guard: if a CLI produces zero output/events for 240s, stop & escalate instead of hanging!
+                idle_limit = min(float(timeout_s), 240.0)
                 hard_ceiling = float(timeout_s)
                 try:
                     while proc.poll() is None:
