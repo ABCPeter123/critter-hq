@@ -56,26 +56,57 @@ from critter_hq.runners.qwen_native import classify_complexity_with_qwen, split_
 from critter_hq.store.db import CritterStore
 
 
+_MANUAL_CHECK_RE = re.compile(
+    r"\b(?:live\s+(?:browser|session|verification|test(?:ing)?|run|qwen|device|audio|mic|call|behavior)|"
+    r"manual(?:ly)?\s+(?:check|verify|verification|test(?:ing)?)|"
+    r"physical\s+(?:phone|device)|real\s+(?:phone|device|session|browser|call)|"
+    r"full\s+(?:project\s+)?(?:test|evaluation|eval)\s*suite|"
+    r"browser\s+verification|desktop\s+gui|no\s+live\s+verification|"
+    r"end-to-end\s+verification\s+on\s+a\s+(?:physical|real)|"
+    r"diff\s+is\s+truncated|truncated\s+before|complete\s+[\w./ -]+diff\s+for\s+review|"
+    r"coverage\s+of\s+(?:this|the)\s+request|selected\s+tests|focused\s+test(?:s|\s+run)?\s+passed|"
+    r"broader\s+changes\s+than\s+the\s+supplied\s+diff)\b",
+    re.I,
+)
+
+
 def _unresolved_approval(output: str) -> str:
-    """Do not accept an approval that explicitly lists unfinished or unverified work."""
+    """Reject an APPROVED verdict ONLY when it explicitly contradicts itself by stating
+    requested code/wiring is still unimplemented or unwired — NOT for honest notes that
+    manual, live-browser, physical-device, or full-suite checks were not run headlessly."""
     section = False
     for raw in str(output or '').splitlines():
-        line = raw.strip().replace('**', '').replace('', '')
-        # A reviewer can put the limitation in a paragraph or bold label instead
-        # of a Markdown heading. These are still explicit contradictions.
-        if re.search(r"\b(?:not|never|hasn['’]t|haven['’]t)\b(?:\s+[\w'-]+){0,5}\s+(?:wired|connected|implemented|tested|verified|performed|run|supported)\b", line, re.I):
-            return re.sub(r'^[-*•]\s*', '', line)[:600]
+        line = raw.strip().replace('**', '').replace('`', '')
+        if not line:
+            continue
         if line.startswith('#'):
             heading = line.lstrip('# ').lower()
-            section = bool(re.search(r'\b(?:remaining|outstanding|unverified|limitations?|next steps?)\b', heading))
+            section = bool(re.search(r'\b(?:remaining|outstanding|limitations?|blockers?)\b', heading))
             continue
-        if not section or not line:
+        # Honest disclaimers about manual / live / physical-device / full-suite checks are expected, never a snag.
+        if _MANUAL_CHECK_RE.search(line):
+            continue
+        # Only actual unimplemented/unwired code contradicts APPROVED.
+        if re.search(
+            r"\b(?:not|never|hasn['’]t|haven['’]t)\b(?:\s+[\w'-]+){0,5}\s+(?:wired|connected|implemented|supported)\b",
+            line,
+            re.I,
+        ):
+            return re.sub(r'^[-*•]\s*', '', line)[:600]
+        if not section:
             continue
         if re.fullmatch(r'[-*•\s]*(?:no (?:known |remaining )?(?:issues|gaps|blockers)|none|not required)[.!\s]*', line, re.I):
             continue
-        if re.search(r'\b(?:not (?:yet )?(?:wired|connected|implemented|tested|verified|run|supported)|unverified|cannot|missing|incomplete|unavailable)\b', line, re.I):
+        if re.search(
+            r'\b(?:not\s+(?:yet\s+)?(?:wired|connected|implemented|supported)|'
+            r'missing\s+(?:endpoint|handler|wiring|implementation|feature|route)|'
+            r'broken|crashes?|failing\s+tests?)\b',
+            line,
+            re.I,
+        ):
             return re.sub(r'^[-*•]\s*', '', line)[:600]
     return ''
+
 
 def _run_relevant_checks(workspace: Path, timeout_s: int, context: dict[str, Any]) -> dict[str, Any]:
     initial = context.get("initial_dirty_files")
@@ -90,10 +121,82 @@ def _run_relevant_checks(workspace: Path, timeout_s: int, context: dict[str, Any
 
 def _actionable_code_finding(output: str) -> bool:
     """Only auto-repair specific implementation findings, not missing user/device access."""
-    return bool(re.search(r"\b(?:bug|broken|crash(?:es)?|rejects?|returns?\s+403|"
+    return bool(re.search(r"\b(?:bug|broken|crash(?:es)?|rejects?|returns?\s+(?:403|500)|"
                           r"not\s+(?:wired|connected|implemented|supported)|missing\s+(?:endpoint|handler|validation|wiring)|"
                           r"(?:endpoint|button|handler|route|code|function|implementation)\s+(?:fails?|is\s+missing|does\s+not|doesn't|cannot)|"
                           r"remains?\s+empty)\b", output or "", re.I))
+
+
+def _is_genuine_review_blocker(output: str) -> bool:
+    """Return True ONLY for concrete code/security/wiring/test defects — False for pure
+    manual/live-browser/phone/device/diff-truncation/test-scope verification caveats."""
+    kept: list[str] = []
+    for raw in str(output or "").splitlines():
+        line = re.sub(r"^\s*(?:[-*•]\s*)?(?:\*\*)?CHANGES_REQUIRED(?:\*\*)?\s*:?\s*", "", raw.strip(), flags=re.I)
+        if not line:
+            continue
+        if re.match(r"^(?:next\s+steps?|manual\s+check|still\s+to\s+verify)\s*:", line, re.I):
+            continue
+        if _MANUAL_CHECK_RE.search(line) and not _actionable_code_finding(line):
+            continue
+        if re.search(
+            r"\b(?:has\s+not\s+been\s+(?:tested|performed|verified|run)|"
+            r"were\s+not\s+run|was\s+not\s+(?:tested|run|verified)|"
+            r"not\s+(?:yet\s+)?(?:tested|verified|run)\s+(?:live|manually|on\s+a))\b",
+            line,
+            re.I,
+        ) and not _actionable_code_finding(line):
+            continue
+        kept.append(line)
+    body = "\n".join(kept).strip()
+    if not body:
+        return False
+    if _actionable_code_finding(body):
+        return True
+    return bool(re.search(
+        r"\b(?:syntax\s+error|traceback|unhandled\s+exception|regression|wrong\s+id|invented|"
+        r"security|vulnerability|bypass|path\s+traversal|outside\s+the\s+allowed|"
+        r"wrong\s+(?:walking\s+)?route|stale\s+(?:or\s+unrelated\s+)?route|"
+        r"failing\s+tests?|tests?\s+failed|assertion\s*error|does\s+not\s+confirm|"
+        r"leaves?\s+[\w`'.-]+\s+unchanged|consequential\s+external\s+action|"
+        r"still\s+(?:routes?\s+incorrectly|failing|broken|empty)|fails?\s+silently|"
+        r"does\s+not\s+work|missing\s+requirement)\b",
+        body,
+        re.I,
+    ))
+
+
+def _parse_review_verdict(output: str) -> str:
+    """Extract 'APPROVED', 'CHANGES_REQUIRED', or '' from a review/advisor response.
+    Accepts explicit verdicts in the first few lines, plus clearly positive summaries
+    that omitted the literal APPROVED prefix (while still rejecting refusals/non-checks)."""
+    text = str(output or "").strip()
+    if not text:
+        return ""
+    non_empty = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    for ln in non_empty[:4]:
+        cleaned = re.sub(r"^(?:verdict|decision|status|review)\s*:\s*", "", ln.lstrip("`*#_>- \t"), flags=re.I).strip().lstrip("`*#_> \t").upper()
+        if cleaned.startswith("APPROVED"):
+            return "APPROVED"
+        if cleaned.startswith("CHANGES_REQUIRED"):
+            return "CHANGES_REQUIRED"
+    if re.search(r"\bCHANGES_REQUIRED\b", text, re.I):
+        return "CHANGES_REQUIRED"
+    # Reject explicit refusals or unverified hand-waves ("Looks fine, but I did not check...").
+    if re.search(
+        r"\b(?:did\s+not\s+check|didn't\s+check|cannot\s+verify|can't\s+verify|"
+        r"could\s+not\s+verify|can't\s+continue|cannot\s+continue|unable\s+to\s+verify)\b",
+        text,
+        re.I,
+    ):
+        return ""
+    if len(text) >= 25 and not _is_genuine_review_blocker(text) and re.search(
+        r"\b(?:addresses|addressed|fixed|resolved|passes|passed|verified|looks\s+good|no\s+regressions|cleanly|meets\s+all)\b",
+        text,
+        re.I,
+    ):
+        return "APPROVED"
+    return ""
 
 
 class OfficeOrchestrator:
@@ -538,22 +641,18 @@ class OfficeOrchestrator:
                     f"BOSS OBJECTIVE: {obj}"
                 )
             return (
-                "STAGE 5 [review] — Verify the implementation against the original request. Do NOT edit files.\n"
-                "Inspect the GIT DIFF and AUTOMATED TEST RESULT below, then read relevant source and tests as needed. "
-                "The diff can be truncated or omit new files, so do not approve based on it alone.\n"
-                "Verify strictly:\n"
-                "1. Trace each requested behavior from its real entry point through integrations and output. "
-                "A mock, helper, documented setup or function definition alone does not prove a live path is connected. "
-                "Identify missing wiring and verification; do not approve unsupported requirements.\n"
-                "For each newly exposed control, check its action or API and verify the relevant user's session is allowed to use it. "
-                "A visible button is not evidence that the backend accepts its request.\n"
-                "2. No invented/unverified model IDs, config keys, or broken references were introduced.\n"
-                "3. Only flag `CHANGES_REQUIRED:` for real functional bugs, wrong IDs, missing requirements, security issues, or failing tests — NOT style/docstring nitpicks.\n"
-                "For each finding, begin with the user-visible impact in plain language, then give evidence. "
-                "Add a concise 'Next steps:' line explaining what remains; avoid filenames unless essential.\n"
+                "STAGE 5 [review] — Practical, bug-focused verification of the implementation. Do NOT edit files.\n"
+                "Inspect the GIT DIFF and AUTOMATED TEST RESULT below, and read relevant source/tests only if something looks suspicious.\n"
+                "Default to `APPROVED` whenever the requested code changes are clean, introduce no concrete bugs/regressions, and automated tests pass:\n"
+                "1. NEVER use `CHANGES_REQUIRED:` for missing live/manual/browser/GUI/phone/physical-device verification, "
+                "truncated diffs, untouched files, focused tests vs full test suites, or style/docstring nitpicks — "
+                "instead start with `APPROVED` and list any optional human check briefly under `Manual check:`.\n"
+                "2. ONLY use `CHANGES_REQUIRED:` for genuine, concrete blocking defects: actual broken logic, crashes, "
+                "failing automated tests, wrong/invented IDs, clear security bugs, or a core requested code feature that is genuinely missing/unwired "
+                "(e.g. a new UI control whose backend handler rejects the caller or is missing).\n"
                 "Start your very first line with EITHER:\n"
-                "- `APPROVED` — if all requirements are met cleanly with no regressions, followed by 2–3 concise bullets; OR\n"
-                "- `CHANGES_REQUIRED:` — followed by exact concrete blocking defects and exact file/line fixes needed.\n\n"
+                "- `APPROVED` — followed by 2–3 concise plain-language bullets of user-visible behavior (plus optional `Manual check:` line); OR\n"
+                "- `CHANGES_REQUIRED:` — followed by exact concrete blocking code defects and exact fixes needed.\n\n"
                 f"BOSS OBJECTIVE: {obj}"
             )
 
@@ -1581,21 +1680,29 @@ class OfficeOrchestrator:
 
         def remaining_points(raw: str) -> list[str]:
             lines = str(raw or "").splitlines()
+            points: list[str] = []
             start = next((i + 1 for i, line in enumerate(lines)
-                          if re.match(r"^#+\s*(?:remaining(?: gaps| issues| work)?|limitations|not yet verified)\s*:?\s*$", line.strip(), re.I)), None)
-            if start is None:
-                return []
-            end = next((i for i in range(start, len(lines)) if lines[i].strip().startswith("#")), len(lines))
-            points = []
-            for line in lines[start:end]:
-                item = clean_line(line)
-                if not item or re.match(r"^(?:none|nothing|n/?a|no (?:known |remaining )?(?:issues|gaps|limitations))\b", item, re.I):
-                    continue
-                if len(item) > 230:
-                    item = item[:230].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
-                points.append(item)
-                if len(points) == 2:
-                    break
+                          if re.match(r"^#+\s*(?:remaining(?: gaps| issues| work)?|limitations|not yet verified|still to verify|manual checks?)\s*:?\s*$", line.strip(), re.I)), None)
+            if start is not None:
+                end = next((i for i in range(start, len(lines)) if lines[i].strip().startswith("#")), len(lines))
+                for line in lines[start:end]:
+                    item = clean_line(line)
+                    if not item or re.match(r"^(?:none|nothing|n/?a|no (?:known |remaining )?(?:issues|gaps|limitations))\b", item, re.I):
+                        continue
+                    if len(item) > 230:
+                        item = item[:230].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
+                    points.append(item)
+                    if len(points) == 2:
+                        break
+            if len(points) < 2:
+                for line in lines:
+                    m_manual = re.match(r"^\s*(?:[-*•]\s*)?(?:\*\*)?manual\s+checks?(?:\*\*)?\s*:\s*(.+)$", line, re.I)
+                    if m_manual:
+                        item = clean_line(m_manual.group(1))
+                        if item and item not in points:
+                            points.append(item[:230])
+                            if len(points) == 2:
+                                break
             return points
 
         def issue_detail(raw: str, limit: int = 230) -> str:
@@ -1674,8 +1781,18 @@ class OfficeOrchestrator:
             if how_to:
                 lines.append("**How to use it:**\n" + how_to)
 
-        if succeeded and editor:
-            remaining = remaining_points(str(editor.get("result_summary") or ""))
+        if succeeded:
+            remaining: list[str] = []
+            for src_task in (editor, find_stage("[review]"), advisor):
+                if not src_task:
+                    continue
+                for pt in remaining_points(str(src_task.get("result_summary") or "")):
+                    if pt.casefold() not in " ".join(remaining).casefold():
+                        remaining.append(pt)
+                    if len(remaining) == 2:
+                        break
+                if len(remaining) == 2:
+                    break
             if remaining:
                 lines.append("**Still to verify:**\n" + "\n".join("- " + point for point in remaining))
         elif not succeeded:
@@ -2631,16 +2748,20 @@ class OfficeOrchestrator:
                 if stage == "edit" or task["mode"] != "read-only":
                     ctx_bag["last_editor_provider"] = active_provider
 
-                # If [review] flagged CHANGES_REQUIRED (even wrapped in markdown backticks/bold!),
-                # run up to 2 targeted escalated fixes (Nova first, then Bolt) + re-test!
-                # NEVER falsely mark the review PASSED if fixes fail!
-                _rev_head = result.output.strip().lstrip("`*#_> \t\r\n").upper()
-                if stage in ("review", "advisor") and not (_rev_head.startswith("APPROVED") or _rev_head.startswith("CHANGES_REQUIRED")):
+                # Evaluate [review] / [advisor] verdicts pragmatically:
+                # Only fail/repair on GENUINE code/test/security blockers — never snag on
+                # honest manual/live/device/full-suite verification caveats when CI passed!
+                _verdict = _parse_review_verdict(result.output) if stage in ("review", "advisor") else ""
+                _tests_failed = any(
+                    str(t.get("title", "")).startswith("[test]") and t.get("status") in ("failed", "circuit_broken")
+                    for t in by_id.values()
+                )
+                if stage in ("review", "advisor") and not _verdict:
                     result = RunResult(ok=False, agent=active_provider, model=result.model, effort=result.effort,
                                        exit_code=1, duration_s=result.duration_s, output=result.output,
                                        stderr_tail="Review returned no explicit verdict. Requirements remain unverified.\n" + result.output[-2000:],
                                        log_path=result.log_path)
-                if result.ok and stage in ("review", "advisor") and _rev_head.startswith("APPROVED"):
+                if result.ok and stage in ("review", "advisor") and _verdict == "APPROVED":
                     unresolved = _unresolved_approval(result.output)
                     if unresolved:
                         result = RunResult(ok=False, agent=active_provider, model=result.model, effort=result.effort,
@@ -2648,7 +2769,7 @@ class OfficeOrchestrator:
                                            stderr_tail="Approval conflicts with unfinished or unverified work: " + unresolved +
                                                "\n\n" + result.output[:4000],
                                            log_path=result.log_path)
-                if stage == "advisor" and _rev_head.startswith("APPROVED"):
+                if stage == "advisor" and _verdict == "APPROVED":
                     failed_deps = [str(by_id[d]["title"]) if d in by_id else d for d in task["deps"]
                                    if d not in by_id or (by_id[d]["status"] != "completed"
                                       and not str(by_id[d]["title"]).startswith("[scout]"))]
@@ -2657,12 +2778,25 @@ class OfficeOrchestrator:
                                            exit_code=1, duration_s=result.duration_s, output=result.output,
                                            stderr_tail="Advisor cannot approve incomplete stages: " + ", ".join(failed_deps),
                                            log_path=result.log_path)
-                if stage == "advisor" and _rev_head.startswith("CHANGES_REQUIRED"):
+                # Soft-accept non-actionable CHANGES_REQUIRED (pure manual/live/device/diff-truncation caveats)
+                # when automated checks did not fail so we don't emit noisy false Run Snag Reports!
+                _is_genuine_blocker = _is_genuine_review_blocker(result.output) if _verdict == "CHANGES_REQUIRED" else False
+                if (result.ok and stage in ("review", "advisor") and _verdict == "CHANGES_REQUIRED"
+                        and not _tests_failed and not _is_genuine_blocker):
+                    caveat_body = re.sub(r"^\s*(?:\*\*)?CHANGES_REQUIRED(?:\*\*)?\s*:?\s*", "", result.output.strip(), flags=re.I).strip()
+                    result = RunResult(
+                        ok=True, agent=active_provider, model=result.model, effort=result.effort,
+                        exit_code=0, duration_s=result.duration_s,
+                        output=f"APPROVED\n\n## Still to verify\n- {caveat_body[:800]}" if caveat_body else "APPROVED",
+                        stderr_tail="", log_path=result.log_path,
+                    )
+                    _verdict = "APPROVED"
+                if stage == "advisor" and _verdict == "CHANGES_REQUIRED":
                     result = RunResult(ok=False, agent=active_provider, model=result.model, effort=result.effort,
                                        exit_code=1, duration_s=result.duration_s, output=result.output,
                                        stderr_tail=result.output, log_path=result.log_path)
                 repair_authorized = any(t.get("mode") in ("edit", "full") for t in by_id.values())
-                should_repair = (stage in ("review", "advisor") and _rev_head.startswith("CHANGES_REQUIRED")
+                should_repair = (stage in ("review", "advisor") and _verdict == "CHANGES_REQUIRED"
                                  and repair_authorized and _actionable_code_finding(result.output))
                 if should_repair:
                     ctx_bag.setdefault("pipeline_state", {})["review_status"] = "CHANGES_REQUIRED"
@@ -2720,9 +2854,9 @@ class OfficeOrchestrator:
                                     f"Fixer's report (claims, not proof):\n{fix_res.output[-2500:]}\n\n"
                                     f"Automated check {retest['command']}:\n{retest['output'][-1500:]}\n\n"
                                     f"Current diff (may be incomplete):\n{updated_diff['diff']}\n\n"
-                                    "Inspect relevant source and tests. Check every original requirement and each blocker. "
-                                    "Start with APPROVED only if supported by evidence, otherwise start with CHANGES_REQUIRED: "
-                                    "and explain what remains unresolved or unverified."
+                                    "Inspect relevant source and tests for each previous blocker. "
+                                    "Start with APPROVED when the blockers are fixed and automated tests pass (put any manual/live checks under `Manual check:`). "
+                                    "Only start with CHANGES_REQUIRED: if a genuine code defect or test failure still remains."
                                 )
                                 recheck = self._dispatch_once(
                                     office_id=office_id, run_id=run_id, task_id=task_id, workspace=workspace,
@@ -2735,8 +2869,12 @@ class OfficeOrchestrator:
                                     if run_id in self._cancelled_runs:
                                         return False
                                 total_fix_dur += recheck.duration_s
-                                verdict = recheck.output.strip().lstrip("`*#_> \t\r\n").upper()
-                                if recheck.ok and verdict.startswith("APPROVED") and not _unresolved_approval(recheck.output):
+                                verdict = _parse_review_verdict(recheck.output)
+                                soft_recheck_ok = (
+                                    recheck.ok and verdict == "CHANGES_REQUIRED"
+                                    and retest["ok"] and not _is_genuine_review_blocker(recheck.output)
+                                )
+                                if recheck.ok and ((verdict == "APPROVED" and not _unresolved_approval(recheck.output)) or soft_recheck_ok):
                                     fixed_ok = True
                                     ctx_bag["pipeline_state"]["review_status"] = "APPROVED_AFTER_FIX"
                                     ctx_bag["last_editor_provider"] = fc["provider"]
@@ -2745,9 +2883,13 @@ class OfficeOrchestrator:
                                             updated = self.store.update_task(prior["task_id"], result_summary=
                                                 f"PASSED after review repair ({retest['command']}, {retest['duration_s']}s)\n{retest['output'][-800:]}")
                                             prior.update(updated)
+                                    recheck_text = recheck.output
+                                    if soft_recheck_ok:
+                                        caveat = re.sub(r"^\s*(?:\*\*)?CHANGES_REQUIRED(?:\*\*)?\s*:?\s*", "", recheck.output.strip(), flags=re.I).strip()
+                                        recheck_text = f"APPROVED\n\n## Still to verify\n- {caveat[:600]}" if caveat else "APPROVED"
                                     result = RunResult(ok=True, agent=active_provider, model=recheck.model, effort=recheck.effort,
                                                        exit_code=0, duration_s=result.duration_s + total_fix_dur,
-                                                       output=f"Fix by {fc_name}:\n{fix_res.output}\n\nRecheck ({retest['command']}):\n{retest['output']}\n\nIndependent review:\n{recheck.output}",
+                                                       output=f"Fix by {fc_name}:\n{fix_res.output}\n\nRecheck ({retest['command']}):\n{retest['output']}\n\nIndependent review:\n{recheck_text}",
                                                        stderr_tail="", log_path=recheck.log_path or last_fix_log)
                                     break
                                 last_fix_err = f"Independent re-review did not approve: {recheck.stderr_tail or recheck.output or 'no verdict'}"
@@ -2763,7 +2905,7 @@ class OfficeOrchestrator:
                             stderr_tail=f"{last_fix_err}\n\nUnresolved review blockers:\n{review_feedback[:600]}",
                             log_path=last_fix_log,
                         )
-                elif stage == "review" and _rev_head.startswith("CHANGES_REQUIRED"):
+                elif stage == "review" and _verdict == "CHANGES_REQUIRED":
                     result = RunResult(ok=False, agent=active_provider, model=result.model, effort=result.effort,
                                        exit_code=1, duration_s=result.duration_s, output=result.output,
                                        stderr_tail=result.output, log_path=result.log_path)

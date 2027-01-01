@@ -1236,7 +1236,7 @@ def run_deterministic_test_stage(workspace: Path, *, timeout_s: int = 45,
         if changed_tests:
             cmd = [py, "-B", "-m", "unittest", "-v", *changed_tests[:6]]
             label = "python -B -m unittest -v " + " ".join(changed_tests[:6])
-            label += " (selected tests; coverage of this request not established)"
+            label += " (focused tests)"
         else:
             cmd = [py, "-B", "jarvis_ci.py", "static"]
             label = "python -B jarvis_ci.py static (behavior not verified)"

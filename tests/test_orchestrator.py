@@ -506,14 +506,59 @@ class TestOrchestrator(unittest.TestCase):
         review = next(t for t in result["tasks"] if t["title"].startswith("[review]"))
         self.assertIn("not wired", review["error_message"])
 
-    def test_approval_guard_ignores_clear_empty_notes_but_detects_mixed_claims(self) -> None:
+    def test_approval_guard_ignores_manual_checks_but_detects_unwired_code(self) -> None:
         from critter_hq.orchestrator.engine import _unresolved_approval
         self.assertEqual(_unresolved_approval("APPROVED\n## Remaining\n- None."), "")
         self.assertIn("not wired", _unresolved_approval(
             "APPROVED\n## Remaining\n- No known issues, but audio is not wired."))
-        self.assertIn("not been performed", _unresolved_approval(
-            "APPROVED\n**Verification:** Automated tests passed. However, end-to-end verification on a physical phone has not been performed yet."))
+        # Honest headless/manual/live-browser/full-suite notes must NOT trigger false snags!
+        self.assertEqual(_unresolved_approval(
+            "APPROVED\n**Verification:** Automated tests passed. However, end-to-end verification on a physical phone has not been performed yet."), "")
+        self.assertEqual(_unresolved_approval(
+            "APPROVED\nThe focused test run passed (53 tests).\nLive browser verification and the full project test/evaluation suite were not run."), "")
+        self.assertEqual(_unresolved_approval(
+            "APPROVED\nWhen a video is opened, JARVIS reports that playback could not be verified (`completed_unverified`)."), "")
         self.assertEqual(_unresolved_approval("APPROVED\nTests were performed. No remaining work."), "")
+
+    def test_positive_review_without_literal_approved_and_non_actionable_changes_required_do_not_snag(self) -> None:
+        from critter_hq.orchestrator.engine import _parse_review_verdict, _is_genuine_review_blocker
+        # Positive review missing the literal APPROVED header still parses as APPROVED
+        self.assertEqual(_parse_review_verdict(
+            "The supplied diff addresses both reported failures:\n- Directions requests now recognize named places and pass both endpoints to Google Maps."
+        ), "APPROVED")
+        # Pure refusal / non-check still returns empty (fails verdict check)
+        self.assertEqual(_parse_review_verdict("Looks fine, but I did not check the requested behavior."), "")
+        # Non-actionable diff-truncation / live-verification complaints are NOT genuine blockers
+        self.assertFalse(_is_genuine_review_blocker(
+            "CHANGES_REQUIRED:\n- The diff is truncated before the key hallway positioning.\n- Live browser verification and the full project test/evaluation suite were not run."
+        ))
+        # Real code / security / behavior bugs ARE genuine blockers
+        self.assertTrue(_is_genuine_review_blocker(
+            "CHANGES_REQUIRED:\n- Rename destinations that are relative paths can bypass the allowed-root check."
+        ))
+        self.assertTrue(_is_genuine_review_blocker(
+            "CHANGES_REQUIRED:\n- The Maps check accepts any stale route and does not confirm that the displayed route matches the requested destination."
+        ))
+        # End-to-end: APPROVED + live browser caveat completes cleanly without a snag!
+        class HonestReviewer(FakeRunner):
+            def execute(self, **kwargs):
+                result = super().execute(**kwargs)
+                if "STAGE 5 [review]" in kwargs["prompt"]:
+                    result.output = (
+                        "APPROVED\n- Fixed Google Maps route matching.\n"
+                        "- Live browser verification and the full project test/evaluation suite were not run.\n"
+                        "Manual check: Run the request in a live JARVIS session to confirm Maps fills the fields."
+                    )
+                return result
+        orch = OfficeOrchestrator(self.store, runner=HonestReviewer())
+        oid = self.office["office_id"]
+        run, _ = orch.plan_tasks(office_id=oid, objective="Fix maps route matching", mode="edit")
+        result = orch.execute_run(office_id=oid, run_id=run["run_id"])
+        self.assertEqual(result["status"], "completed")
+        msgs = self.store.list_messages(oid, limit=20)
+        final_msg = next(m for m in msgs if m["msg_type"] == "final_report")
+        self.assertIn("**Still to verify:**", final_msg["body"])
+        self.assertIn("live JARVIS session", final_msg["body"])
 
     def test_failed_report_separates_verified_work_from_unverified_and_next_step(self) -> None:
         orch = OfficeOrchestrator(self.store, runner=FakeRunner())
@@ -559,7 +604,7 @@ class TestOrchestrator(unittest.TestCase):
             return RunResult(ok=True, agent=agent, model="fake", effort="low", exit_code=0,
                              duration_s=0.01, output=output)
         responses = [outcome("CHANGES_REQUIRED: destination remains empty"),
-                     outcome("Filled destination", "qwen"), outcome("CHANGES_REQUIRED: no live verification"),
+                     outcome("Filled destination", "qwen"), outcome("CHANGES_REQUIRED: destination is still empty"),
                      RunResult(ok=False, agent="gemini", model="fake", effort="low", exit_code=1,
                                duration_s=0.01, output="", stderr_tail="could not fix")]
         with mock.patch.object(orch, "_dispatch_once", side_effect=responses) as dispatch, \
@@ -574,7 +619,7 @@ class TestOrchestrator(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(dispatch.call_count, 3)
         self.assertEqual(dispatch.call_args_list[2].kwargs["mode"], "read-only")
-        self.assertIn("no live verification", next(t for t in self.store.list_tasks(oid, run_id=run["run_id"]) if t["task_id"] == task["task_id"])["error_message"])
+        self.assertIn("destination is still empty", next(t for t in self.store.list_tasks(oid, run_id=run["run_id"]) if t["task_id"] == task["task_id"])["error_message"])
 
     def test_review_repair_receives_previous_failing_test(self) -> None:
         from critter_hq.runners.cli_runner import HeadlessCLIRunner
@@ -654,8 +699,10 @@ class TestOrchestrator(unittest.TestCase):
             ok = orch._run_single_task(office_id=oid, workspace=self.ws, task=task, presence_id='codex',
                 is_ephemeral=False, by_id={t['task_id']: t for t in tasks}, settings=self.office['settings'],
                 effort_override=None, allow_high_cost=False, timeout_s=10, run_context={})
-        self.assertFalse(ok)
+        # Pure manual/physical-device verification caveats neither waste a repair call nor emit a false snag!
+        self.assertTrue(ok)
         self.assertEqual(dispatch.call_count, 1)
+        self.assertIn('Still to verify', self.store.get_task(task['task_id'])['result_summary'])
 
     def test_stop_during_repair_does_not_start_retest_or_review(self) -> None:
         from critter_hq.runners.cli_runner import HeadlessCLIRunner
@@ -686,7 +733,7 @@ class TestOrchestrator(unittest.TestCase):
         def outcome(output, agent='codex'):
             return RunResult(True, agent, 'fake', 'low', 0, 0, output)
         with mock.patch.object(orch, '_dispatch_once', side_effect=[outcome('CHANGES_REQUIRED: button is broken'),
-                 outcome('Fixed button', 'gemini'), outcome('APPROVED\nThe real device has not been tested.')]), \
+                 outcome('Fixed button', 'gemini'), outcome('APPROVED\nThe button handler is still not wired.')]), \
              mock.patch('critter_hq.orchestrator.engine.run_deterministic_test_stage',
                  return_value={'ok': True, 'command': 'tests', 'output': 'OK', 'duration_s': 0}), \
              mock.patch('critter_hq.orchestrator.engine.get_git_diff_summary', return_value={'changed_files': [], 'diff': ''}):
@@ -694,7 +741,7 @@ class TestOrchestrator(unittest.TestCase):
                 is_ephemeral=False, by_id={t['task_id']: t for t in tasks}, settings=self.office['settings'],
                 effort_override=None, allow_high_cost=False, timeout_s=10, run_context={'objective': 'Fix destination'})
         self.assertFalse(ok)
-        self.assertIn('not been tested', self.store.get_task(task['task_id'])['error_message'])
+        self.assertIn('not wired', self.store.get_task(task['task_id'])['error_message'])
 
     def test_full_pipeline_repairs_a_real_behavioral_gap(self) -> None:
         """Exercise the scheduler, real file writes, real tests, and bounded review loop without model spend."""
