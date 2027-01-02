@@ -579,7 +579,76 @@
   const liveRunChip = byId("liveRunChip");
   const liveRunText = byId("liveRunText");
   const btnStopRun = byId("btnStopRun");
+  const btnPreviewApp = byId("btnPreviewApp");
+  const btnStopPreview = byId("btnStopPreview");
   let activeDispatches = [];
+  let previewState = { running: false, url: "", port: 0 };
+
+  function renderPreviewButtons() {
+    if (!btnPreviewApp || !btnStopPreview) return;
+    if (previewState.running && previewState.url) {
+      btnPreviewApp.textContent = `🌐 Open :${previewState.port}`;
+      btnPreviewApp.title = `Open live app at ${previewState.url}`;
+      btnStopPreview.classList.remove("hidden");
+    } else {
+      btnPreviewApp.textContent = "🚀 Launch App";
+      btnPreviewApp.title = "Build & launch this office's app locally";
+      btnStopPreview.classList.add("hidden");
+    }
+  }
+
+  async function refreshPreviewStatus(officeId) {
+    if (!officeId) return;
+    try {
+      const r = await fetch(`/api/offices/${officeId}/preview`);
+      const d = await r.json();
+      if (currentOfficeId === officeId && d.ok) {
+        previewState = d;
+        renderPreviewButtons();
+      }
+    } catch {}
+  }
+
+  if (btnPreviewApp) {
+    btnPreviewApp.addEventListener("click", async () => {
+      if (!currentOfficeId) return;
+      if (previewState.running && previewState.url) {
+        window.open(previewState.url, "_blank", "noopener");
+        return;
+      }
+      btnPreviewApp.disabled = true;
+      btnPreviewApp.textContent = "⏳ Launching...";
+      try {
+        const r = await fetch(`/api/offices/${currentOfficeId}/preview/start`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ rebuild: false, run_qa: true }),
+        });
+        const d = await r.json();
+        if (d.ok && d.url) {
+          previewState = d;
+          renderPreviewButtons();
+          window.open(d.url, "_blank", "noopener");
+        } else {
+          alert(d.error || "Could not launch local app preview.");
+          renderPreviewButtons();
+        }
+      } catch (err) {
+        alert(`Launch failed: ${err?.message || err}`);
+        renderPreviewButtons();
+      } finally {
+        btnPreviewApp.disabled = false;
+      }
+    });
+  }
+  if (btnStopPreview) {
+    btnStopPreview.addEventListener("click", async () => {
+      if (!currentOfficeId) return;
+      await fetch(`/api/offices/${currentOfficeId}/preview/stop`, { method: "POST" });
+      previewState = { running: false, url: "", port: 0 };
+      renderPreviewButtons();
+    });
+  }
 
   btnStopRun.addEventListener("click", async () => {
     if (!currentOfficeId) return;
@@ -1144,6 +1213,7 @@
     sprites.clear();
     if (sse) { sse.close(); sse = null; }
     const data = await refreshOfficeState(officeId);
+    refreshPreviewStatus(officeId);
     if (!data.ok) return;
 
     sse = new EventSource(`/api/offices/${officeId}/events?since=${data.latest_seq || 0}`);

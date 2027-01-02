@@ -1701,6 +1701,28 @@ class TestOrchestrator(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(dispatch.call_count, 1)
 
+    def test_local_deploy_request_launches_preview_manager_and_reports_live_url(self) -> None:
+        from critter_hq.runners.app_preview import AppPreviewManager
+        pm = AppPreviewManager(self.root / "previews")
+        fake_res = {
+            "ok": True, "running": True, "url": "http://127.0.0.1:3141", "port": 3141, "pid": 4242,
+            "label": "npm start",
+            "qa": {"ok": True, "browser": "chrome.exe", "http_status": 200, "dom_text_len": 850, "issues": []},
+        }
+        orch = OfficeOrchestrator(self.store, runner=FakeRunner(), preview_manager=pm)
+        oid = self.office["office_id"]
+        run, tasks = orch.plan_tasks(office_id=oid, objective="for now, make the app deploy locally", strategy="smart", mode="edit")
+        self.assertEqual(len(tasks), 1)
+        self.assertTrue(tasks[0]["title"].startswith("[deploy]"))
+        with mock.patch.object(pm, "start_preview", return_value=fake_res) as start_mock:
+            res = orch.execute_run(office_id=oid, run_id=run["run_id"])
+        self.assertEqual(res["status"], "completed")
+        start_mock.assert_called_once()
+        msgs = self.store.list_messages(oid, limit=20)
+        final_msg = next(m for m in msgs if m["msg_type"] == "final_report")
+        self.assertIn("http://127.0.0.1:3141", final_msg["body"])
+        self.assertIn("Visual QA passed", final_msg["body"])
+
 
 if __name__ == "__main__":
     unittest.main()

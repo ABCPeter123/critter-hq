@@ -29,6 +29,7 @@ from critter_hq.core.policy import (
     classify_task_type,
     evaluate_provider_quotas,
     is_bug_diagnosis_question,
+    is_local_deploy_request,
     is_quota_exhausted_error,
     is_read_only_question,
     normalize_agent,
@@ -52,6 +53,7 @@ from critter_hq.runners.cli_runner import (
     run_deterministic_test_stage,
     try_optional_local_triage,
 )
+from critter_hq.runners.app_preview import AppPreviewManager
 from critter_hq.runners.git_vcs import auto_commit_and_push, is_temp_workspace
 from critter_hq.runners.qwen_native import classify_complexity_with_qwen, split_parallel_subtasks_with_qwen
 from critter_hq.store.db import CritterStore
@@ -314,11 +316,13 @@ class OfficeOrchestrator:
         runner: AgentRunner | None = None,
         log_dir: Path | None = None,
         quota_provider: Callable[[], dict[str, Any]] | None = None,
+        preview_manager: AppPreviewManager | None = None,
     ) -> None:
         self.store = store
         self.runner: AgentRunner = runner or HeadlessCLIRunner()
         self.log_dir = log_dir or (store.db_path.parent / "logs")
         self.checkpoint_dir = store.db_path.parent / "checkpoints"
+        self.preview_manager = preview_manager
         self._quota_provider = quota_provider
         self._quota_lock = threading.Lock()
         self._quota_cooldowns: dict[str, float] = {}
@@ -1048,7 +1052,21 @@ class OfficeOrchestrator:
                 allow_high_cost=allow_high_cost,
             )
 
-        if swarm_requested and strategy_key in ("auto", "smart") and mode != "read-only":
+        if is_local_deploy_request(objective) and self.preview_manager is not None and strategy_key in ("auto", "smart"):
+            tasks.append(
+                self.store.create_task(
+                    run_id=run_id,
+                    office_id=office_id,
+                    title="[deploy] Launch local app preview [0-tok]",
+                    prompt=objective,
+                    assigned_agent="orchestrator|app-preview|zero-token",
+                    mode="edit",
+                    deps=[],
+                    lease_paths=[],
+                )
+            )
+
+        elif swarm_requested and strategy_key in ("auto", "smart") and mode != "read-only":
             tasks.extend(_build_advisor_dag(objective, mode))
 
         elif swarm_requested and strategy_key in ("auto", "smart"):
@@ -1339,7 +1357,11 @@ class OfficeOrchestrator:
         if not paid_order:
             return False
 
-        ctrl_prov = paid_order[0]
+        # Always prefer a DIFFERENT paid provider from whoever just wrote the last wave
+        # so an agent never rubber-stamps its own homework as GOAL_COMPLETE!
+        last_ed = str(run_context.get("last_editor_provider") or "").strip().lower()
+        other_paid = [p for p in paid_order if p != last_ed]
+        ctrl_prov = other_paid[0] if other_paid else paid_order[0]
         ctrl_model = select_adaptive_model(ctrl_prov, "plan", "moderate", eff_settings)
         ctrl_effort = "medium"
         ctrl_name = CREW_BY_ID[ctrl_prov].creature_name
@@ -2421,6 +2443,8 @@ class OfficeOrchestrator:
     @staticmethod
     def _detect_stage(title: str, mode: str) -> str:
         low = (title or "").strip().lower()
+        if low.startswith("[deploy]"):
+            return "deploy"
         if low.startswith("[search]"):
             return "search"
         if low.startswith("[plan]"):
@@ -2768,6 +2792,42 @@ class OfficeOrchestrator:
         if effort_override:
             eff_name = effort_override
         stage = self._detect_stage(task["title"], task["mode"])
+
+        if stage == "deploy" and provider == "orchestrator" and self.preview_manager is not None:
+            with self._cancel_lock:
+                if run_id in self._cancelled_runs:
+                    return False
+                self.store.update_task(task_id, status="dispatched", increment_attempts=True)
+            self.store.set_agent_presence(
+                office_id, "orchestrator", state="coding", station="whiteboard",
+                bubble="🚀 Building & launching local app preview...", active_task_id=task_id,
+            )
+            res = self.preview_manager.start_preview(office_id, workspace, rebuild=False, run_qa=True)
+            if res.get("ok"):
+                qa = res.get("qa") or {}
+                qa_line = (
+                    f"Headless browser Visual QA passed ({qa.get('browser', 'HTTP')}, HTTP {qa.get('http_status', 200)}, "
+                    f"{qa.get('dom_text_len', 0)} rendered chars)."
+                    if qa.get("ok")
+                    else f"Live server responded HTTP {qa.get('http_status', 200)}, visual QA note: {'; '.join(qa.get('issues') or [])}"
+                )
+                summary = (
+                    f"## What changed\n"
+                    f"- Deployed and started the app locally at {res['url']} (PID {res['pid']}, `{res.get('label', 'local server')}`).\n"
+                    f"- {qa_line}\n\n"
+                    f"## How to use\n"
+                    f"1. Open the live app directly: {res['url']}\n"
+                    f"2. Use the **🚀 Open App / ⏹** button in the office top bar anytime to open or stop it.\n"
+                )
+                self.store.update_task(task_id, status="completed", result_summary=summary)
+                self.store.post_message(
+                    office_id=office_id, run_id=run_id, sender="Pip", recipient="all", msg_type="worker_done",
+                    body=f"🚀 Local app is live at {res['url']} (PID {res['pid']})!",
+                )
+                return True
+            err = str(res.get("error") or "Failed to launch local app preview.")
+            self.store.update_task(task_id, status="failed", error_message=err)
+            return False
 
         if stage == "search" and provider == "orchestrator":
             with self._cancel_lock:

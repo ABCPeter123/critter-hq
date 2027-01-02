@@ -433,10 +433,11 @@ _MUTATION_KEYWORDS = (
     "fix", "implement", "impement", "implem", "build", "write", "add ", "create ", "patch", "edit",
     "move ", "configure", "change ", "replace ", "update ", "remove ", "delete ",
     "rename", "migrate", "install", "commit", "push", "enable ", "disable ",
-    "display", "support ", "switch ", "i want ", "i need ", "make it ", "make this ", "smarter",
+    "display", "support ", "switch ", "i want ", "i need ", "make it ", "make this ", "make the ", "smarter",
     "should be able to ", "incorporate", "refactor", "redesign",
     "improve", "optimize", "speed up", "faster", "accelerate", "boost", "upgrade", "apply ",
     "finish", "complete", "continue", "retry", "resume", "do it",
+    "deploy", "launch ", "start the ", "serve ", "host ", "preview ", "run the ", "boot ", "spin up",
 )
 
 
@@ -483,6 +484,29 @@ def is_bug_diagnosis_question(objective: str) -> bool:
     """Return True if a read-only question is a real bug/UI/performance diagnosis (needs Nova low, not 4B Mochi)."""
     lower = " ".join((objective or "").lower().split())
     return bool(_BUG_DIAGNOSIS_RE.search(lower))
+
+
+_LOCAL_DEPLOY_RE = re.compile(
+    r"\b(?:deploy(?:\s+(?:the\s+|this\s+)?app)?\s+locally|"
+    r"make\s+(?:the\s+|this\s+)?app\s+deploy\s+locally|"
+    r"(?:start|launch|boot|run|serve|host|preview|spin\s+up)\s+(?:the\s+|this\s+)?(?:local\s+)?(?:app|server|preview|site|frontend|ui)\b|"
+    r"run\s+(?:it|the\s+app)\s+locally)\b",
+    re.I,
+)
+_DEPLOY_WITH_CODE_CHANGE_RE = re.compile(
+    r"\b(?:fix|bug|add|implement|build|create|refactor|redesign|change|update|remove|delete|write|test|polish|improve|style)\b",
+    re.I,
+)
+
+
+def is_local_deploy_request(objective: str) -> bool:
+    """Return True when the Boss is asking to launch/deploy/preview the office's app locally (without code edits)."""
+    text = " ".join((objective or "").strip().split())
+    if not text or len(text) > 180:
+        return False
+    if _PURE_QUESTION_START.match(text.lower()):
+        return False
+    return bool(_LOCAL_DEPLOY_RE.search(text)) and not bool(_DEPLOY_WITH_CODE_CHANGE_RE.search(text))
 
 
 def is_read_only_question(objective: str) -> bool:

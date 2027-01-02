@@ -20,6 +20,7 @@ from critter_hq.core.models import DEFAULT_CREW, ORCHESTRATOR_MODES
 from critter_hq.core.policy import MODEL_CATALOG, TASK_TYPES
 from critter_hq.kg.query import build_context_packet, get_blast_radius, get_graph_overview, get_visual_graph, search_symbols
 from critter_hq.orchestrator.engine import OfficeOrchestrator
+from critter_hq.runners.app_preview import AppPreviewManager
 from critter_hq.runners.cli_runner import AgentRunner, HeadlessCLIRunner, doctor_status
 from critter_hq.runners.qwen_server import qwen_server_status, restart_qwen_server, start_qwen_server, stop_qwen_server
 from critter_hq.runners.shell_runner import OfficeShellManager
@@ -44,6 +45,10 @@ class CritterApp:
         if runner is None:
             self.telemetry.get_codex_guard_quota()
         self.shells = OfficeShellManager()
+        self.ui_dir = ui_dir or UI_DIR
+        base_data = (REPO_ROOT / ".data") if str(db_path) == ":memory:" else Path(db_path).resolve().parent
+        self.upload_dir = base_data / "uploads"
+        self.preview_manager = AppPreviewManager(base_data / "previews")
         self.orchestrator = OfficeOrchestrator(
             self.store,
             runner=runner or HeadlessCLIRunner(
@@ -51,12 +56,11 @@ class CritterApp:
                 quota_provider=self.telemetry.get_quota_snapshot,
             ),
             quota_provider=self.telemetry.get_quota_snapshot,
+            preview_manager=self.preview_manager,
         )
-        self.ui_dir = ui_dir or UI_DIR
-        base_data = (REPO_ROOT / ".data") if str(db_path) == ":memory:" else Path(db_path).resolve().parent
-        self.upload_dir = base_data / "uploads"
 
     def close(self) -> None:
+        self.preview_manager.stop_all()
         self.store.close()
 
 
@@ -241,6 +245,18 @@ def _make_handler(app: CritterApp):
                     self._send_json(HTTPStatus.OK, {"ok": True, "path": rel, "dependents": deps})
                     return
 
+                if sub == "preview":
+                    self._send_json(HTTPStatus.OK, app.preview_manager.get_status(office_id))
+                    return
+
+                if sub == "preview/screenshot":
+                    shot = app.preview_manager.get_screenshot_path(office_id)
+                    if not shot:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "No preview screenshot yet."})
+                        return
+                    self._send_file(shot, cache="no-cache", allowed_root=app.preview_manager.preview_root)
+                    return
+
                 if sub.startswith("uploads/"):
                     fname = sub[len("uploads/"):]
                     if ".." not in fname and "/" not in fname and "\\" not in fname and fname:
@@ -310,6 +326,7 @@ def _make_handler(app: CritterApp):
                 return
             if path == "/api/system/shutdown":
                 stopped_runs = app.orchestrator.stop_all_offices()
+                app.preview_manager.stop_all()
                 stop_qwen = bool(body.get("stop_qwen", True))
                 qwen_res = stop_qwen_server() if stop_qwen else {"ok": True, "skipped": True}
                 self._send_json(
@@ -424,6 +441,18 @@ def _make_handler(app: CritterApp):
                 if action == "stop":
                     stopped = app.orchestrator.stop_office_runs(office_id)
                     self._send_json(HTTPStatus.OK, {"ok": True, "stopped": stopped})
+                    return
+
+                if action == "preview/start":
+                    rebuild = bool(body.get("rebuild", False))
+                    run_qa = bool(body.get("run_qa", True))
+                    res = app.preview_manager.start_preview(office_id, Path(office["workspace_path"]), rebuild=rebuild, run_qa=run_qa)
+                    self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_GATEWAY, res)
+                    return
+
+                if action == "preview/stop":
+                    res = app.preview_manager.stop_preview(office_id)
+                    self._send_json(HTTPStatus.OK, res)
                     return
 
                 if action == "threads":

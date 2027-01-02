@@ -93,6 +93,12 @@ class TestPolicy(unittest.TestCase):
         self.assertTrue(is_read_only_question("give me the full comamnd to generate the R2 URL and how to update the secret"))
         self.assertTrue(is_read_only_question("Give me the command to update my API key"))
         self.assertFalse(is_read_only_question("Give me the command and please update the README"))
+        self.assertFalse(is_read_only_question("for now, make the app deploy locally"))
+        from critter_hq.core.policy import is_local_deploy_request
+        self.assertTrue(is_local_deploy_request("for now, make the app deploy locally"))
+        self.assertTrue(is_local_deploy_request("start the app"))
+        self.assertFalse(is_local_deploy_request("fix the crash and deploy locally"))
+        self.assertFalse(is_local_deploy_request("how do i deploy the app locally?"))
         from critter_hq.core.policy import is_bug_diagnosis_question
         self.assertTrue(is_bug_diagnosis_question("The UI is mismatched in the floor plan, please check"))
         self.assertTrue(is_bug_diagnosis_question("why is jarvis slow?"))
