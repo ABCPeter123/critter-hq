@@ -12,6 +12,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -157,54 +158,57 @@ def run_headless_browser_qa(url: str, out_dir: Path, *, timeout_s: int = 20) -> 
         }
 
     shot_path = out_dir / "preview_desktop.png"
-    base_flags = [
-        browser,
-        "--headless=new",
-        "--disable-gpu",
-        "--no-sandbox",
-        "--hide-scrollbars",
-        "--virtual-time-budget=3500",
-        "--window-size=1440,900",
-    ]
     issues: list[str] = []
     dom_text_len = 0
     page_title = ""
-    try:
-        dom_proc = subprocess.run(
-            [*base_flags, "--dump-dom", url],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="ignore",
-            timeout=timeout_s,
-            creationflags=_win_no_window(),
-        )
-        dom = dom_proc.stdout or ""
-        m_title = re.search(r"<title[^>]*>(.*?)</title>", dom, re.I | re.S)
-        page_title = (m_title.group(1).strip() if m_title else "")[:120]
-        if "vite-error-overlay" in dom.lower():
-            issues.append("Vite build/runtime error overlay detected in rendered DOM.")
-        body_m = re.search(r"<body[^>]*>(.*?)</body>", dom, re.I | re.S)
-        body_html = body_m.group(1) if body_m else dom
-        body_clean = re.sub(r"<script\b[^>]*>.*?</script>", "", body_html, flags=re.I | re.S)
-        body_clean = re.sub(r"<style\b[^>]*>.*?</style>", "", body_clean, flags=re.I | re.S)
-        body_text = re.sub(r"<[^>]+>", " ", body_clean)
-        body_text = " ".join(body_text.split())
-        dom_text_len = len(body_text)
-        if re.search(r'<div\s+id=["\']root["\']\s*>\s*</div>', dom, re.I) and dom_text_len < 12:
-            issues.append("Blank page detected: #root did not mount any visible content.")
-    except Exception as exc:
-        issues.append(f"Headless DOM inspection failed: {exc}")
+    with tempfile.TemporaryDirectory(prefix="critter-qa-") as tmp_profile:
+        base_flags = [
+            browser,
+            "--headless=new",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--disable-extensions",
+            "--hide-scrollbars",
+            f"--user-data-dir={tmp_profile}",
+            "--timeout=6000",
+            "--window-size=1440,900",
+        ]
+        try:
+            dom_proc = subprocess.run(
+                [*base_flags, "--dump-dom", url],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="ignore",
+                timeout=timeout_s,
+                creationflags=_win_no_window(),
+            )
+            dom = dom_proc.stdout or ""
+            m_title = re.search(r"<title[^>]*>(.*?)</title>", dom, re.I | re.S)
+            page_title = (m_title.group(1).strip() if m_title else "")[:120]
+            if "vite-error-overlay" in dom.lower():
+                issues.append("Vite build/runtime error overlay detected in rendered DOM.")
+            body_m = re.search(r"<body[^>]*>(.*?)</body>", dom, re.I | re.S)
+            body_html = body_m.group(1) if body_m else dom
+            body_clean = re.sub(r"<script\b[^>]*>.*?</script>", "", body_html, flags=re.I | re.S)
+            body_clean = re.sub(r"<style\b[^>]*>.*?</style>", "", body_clean, flags=re.I | re.S)
+            body_text = re.sub(r"<[^>]+>", " ", body_clean)
+            body_text = " ".join(body_text.split())
+            dom_text_len = len(body_text)
+            if re.search(r'<div\s+id=["\']root["\']\s*>\s*</div>', dom, re.I) and dom_text_len < 12:
+                issues.append("Blank page detected: #root did not mount any visible content.")
+        except Exception as exc:
+            issues.append(f"Headless DOM inspection failed: {exc}")
 
-    try:
-        subprocess.run(
-            [*base_flags, f"--screenshot={shot_path}", url],
-            capture_output=True,
-            timeout=timeout_s,
-            creationflags=_win_no_window(),
-        )
-    except Exception:
-        pass
+        try:
+            subprocess.run(
+                [*base_flags, f"--screenshot={shot_path}", url],
+                capture_output=True,
+                timeout=timeout_s,
+                creationflags=_win_no_window(),
+            )
+        except Exception:
+            pass
 
     return {
         "ok": len(issues) == 0,
