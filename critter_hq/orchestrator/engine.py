@@ -1550,11 +1550,12 @@ class OfficeOrchestrator:
             "1. Preserve ALL exact user intent, error logs, file paths, commands, and special keywords (like `swarm`, `zerg`, `keep looping`) verbatim.\n"
             "2. Use the Repo Context & Chat Memory below to avoid repeating work already in recent commits, name the right active git branch/files/harnesses, "
             "and remind the crew to use authenticated CLI tools (e.g., `gh` CLI in PowerShell) instead of giving up on blocked MCP tools or doing doc-only edits.\n"
-            "3. Break edit requests into 2-4 concrete numbered deliverables with clear acceptance criteria and verification commands.\n"
-            "4. Never turn a read-only question into a file edit. Output ONLY the enhanced prompt text (no preamble like 'Here is the enhanced prompt:').\n\n"
+            "3. If recent chat memory shows an incomplete/snagged previous run with `Still unresolved:` items, make checking & fixing any genuinely open items Deliverable #1 before final verification.\n"
+            "4. Break edit requests into 2-4 concrete numbered deliverables with clear acceptance criteria and verification commands.\n"
+            "5. Never turn a read-only question into a file edit. Output ONLY the enhanced prompt text (no preamble like 'Here is the enhanced prompt:').\n\n"
             f"MODE: {mode_note}\n"
             f"=== BOSS RAW PROMPT ===\n{raw_objective}\n\n"
-            + (f"=== RECENT CHAT MEMORY ===\n{thread_memory[:1000]}\n\n" if thread_memory else "")
+            + (f"=== RECENT CHAT MEMORY (LATEST) ===\n{thread_memory[-2000:]}\n\n" if thread_memory else "")
             + (f"=== REPO ORIENTATION ===\n{repo_ctx}\n\n" if repo_ctx else "")
             + (f"=== TOP WORKSPACE FILES ===\n{kg_hint[:1000]}\n" if kg_hint else "")
         )
@@ -3173,13 +3174,25 @@ class OfficeOrchestrator:
                             "no changes needed",
                             "no changes were needed",
                             "no new code changes",
+                            "no new code",
                             "no code changes",
+                            "no files were changed",
+                            "no files modified",
                             "no edits needed",
                             "already implemented",
                             "already present",
                             "already displays",
                             "already wired",
+                            "already in place",
+                            "already applied",
+                            "already fixed",
+                            "remain uncommitted",
+                            "remain unstaged",
                         )
+                    )
+                    verified_existing_dirty = (
+                        bool(ctx_bag.get("initial_dirty_files"))
+                        and bool(re.search(r"\b(?:\d+/\d+\s+passed|tests?\s+ran|all\s+passed|##\s*verification)\b", low_out))
                     )
                     if (
                         before_diff is not None
@@ -3187,6 +3200,7 @@ class OfficeOrchestrator:
                         and before_diff == after_diff
                         and (task_before_diff is None or task_before_diff == after_diff)
                         and not no_changes_claimed
+                        and not verified_existing_dirty
                     ):
                         last_err = ("Previous editor finished without modifying any files on disk. "
                                     "Their notes are unverified and may help locate the issue:\n" + (result.output or "")[-1600:])

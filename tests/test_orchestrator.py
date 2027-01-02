@@ -1679,6 +1679,27 @@ class TestOrchestrator(unittest.TestCase):
         )
         self.assertEqual(rep.count("```") % 2, 0)
 
+    def test_edit_verifying_preexisting_uncommitted_changes_does_not_snag(self) -> None:
+        from critter_hq.runners.cli_runner import HeadlessCLIRunner
+        orch = OfficeOrchestrator(self.store, runner=HeadlessCLIRunner())
+        oid = self.office["office_id"]
+        _, tasks = orch.plan_tasks(office_id=oid, objective="continue, you were cutoff", strategy="smart", mode="edit")
+        ed_task = next(t for t in tasks if t["title"].startswith("[edit]"))
+        verified_out = (
+            "## What changed\n- No files were changed in this continuation; existing uncommitted changes remain ready.\n\n"
+            "## Verification\n- 232/232 passed (100%). All 50 tests ran and passed.\n"
+        )
+        with mock.patch.object(orch, "_dispatch_once", return_value=RunResult(True, "gemini", "gemini-4-hydrogen", "medium", 0, 1.0, verified_out)) as dispatch, \
+             mock.patch("critter_hq.orchestrator.engine.snapshot_worktree", return_value="dirty-unchanged"):
+            ok = orch._run_single_task(
+                office_id=oid, workspace=self.ws, task=ed_task, presence_id="gemini",
+                is_ephemeral=False, by_id={t["task_id"]: t for t in tasks}, settings=self.office["settings"],
+                effort_override=None, allow_high_cost=False, timeout_s=10,
+                run_context={"objective": "continue, you were cutoff", "initial_dirty_files": {"app.py": "abc123"}},
+            )
+        self.assertTrue(ok)
+        self.assertEqual(dispatch.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
