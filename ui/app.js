@@ -679,8 +679,9 @@
 
     renderInstagramThreadList();
 
-    chatFeed.innerHTML = (data.messages || []).length
-      ? data.messages.map((m) => {
+    const visibleMessages = (data.messages || []).filter((m) => m.msg_type !== "bubble");
+    chatFeed.innerHTML = visibleMessages.length
+      ? visibleMessages.map((m) => {
           const isBoss = m.sender.toLowerCase() === "boss";
           const isReport = m.msg_type === "final_report";
           const cls = isReport ? "report" : m.msg_type === "worker_done" ? "done" : m.msg_type === "escalation" ? "alert" : "";

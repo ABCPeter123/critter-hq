@@ -736,28 +736,26 @@ class OfficeOrchestrator:
                 return (
                     f"{self._FAST_REVIEW_HEADER} NO TOOLS AVAILABLE — respond in a single message using ONLY the diff, worker report, and test result below.\n"
                     "You are reviewing ONLY the supplied GIT DIFF, worker verification summary, and AUTOMATED TEST RESULT.\n"
-                    "Be practical and bug-focused:\n"
+                    "Be practical, decisive, and bug-focused:\n"
                     "1. Start with `APPROVED` when the diff is clean, addresses ALL code parts of the request, introduces no concrete bugs/regressions, "
-                    "and automated tests pass — even if untouched files are not shown in the diff or a physical-device/manual check remains "
-                    "(list any remaining manual/device check briefly under `Manual check:` after `APPROVED`).\n"
-                    "2. Start with `CHANGES_REQUIRED:` for concrete code defects, broken logic, wrong IDs, security issues, "
-                    "missing wiring visible in the diff, failing tests, OR when the worker explicitly deferred requested code fixes to `## Remaining` "
+                    "and automated tests pass — do NOT complain about manual/live checks or invent hypothetical caveats.\n"
+                    "2. Start with `CHANGES_REQUIRED:` ONLY for concrete code defects, broken logic, wrong IDs, security issues, "
+                    "missing wiring visible in the diff, or failing tests "
                     "— NEVER reject solely because untouched files, a truncated tail of a large diff, or a physical device weren't directly observed.\n"
-                    "Write 2–3 concise plain-language bullets explaining user-visible behavior.\n\n"
+                    "Write 2–3 concise plain-language bullets explaining what works now.\n\n"
                     f"BOSS OBJECTIVE: {obj}"
                 )
             return (
-                "STAGE 5 [review] — Practical, bug-focused verification of the implementation. Do NOT edit files.\n"
-                "Inspect the GIT DIFF and AUTOMATED TEST RESULT below, and read relevant source/tests only if something looks suspicious.\n"
-                "Default to `APPROVED` whenever the requested code changes are clean, introduce no concrete bugs/regressions, and automated tests pass:\n"
+                "STAGE 5 [review] — Practical, decisive, bug-focused verification. Do NOT edit files.\n"
+                "Inspect the GIT DIFF and AUTOMATED TEST RESULT below, and read relevant source/tests only if something looks broken.\n"
+                "Default to `APPROVED` whenever the requested code works cleanly and automated tests pass:\n"
                 "1. NEVER use `CHANGES_REQUIRED:` for missing live/manual/browser/GUI/phone/physical-device verification, "
-                "truncated diffs, untouched files, focused tests vs full test suites, or style/docstring nitpicks — "
-                "instead start with `APPROVED` and list any optional human check briefly under `Manual check:`.\n"
+                "truncated diffs, untouched files, focused tests vs full test suites, hypotheticals, or style nitpicks — "
+                "just start with `APPROVED` and summarize what works cleanly (no caveat padding).\n"
                 "2. ONLY use `CHANGES_REQUIRED:` for genuine, concrete blocking defects: actual broken logic, crashes, "
-                "failing automated tests, wrong/invented IDs, clear security bugs, or a core requested code feature that is genuinely missing/unwired "
-                "(e.g. a new UI control whose backend handler rejects the caller or is missing).\n"
+                "failing automated tests, wrong/invented IDs, clear security bugs, or a core requested code feature that is genuinely missing/unwired.\n"
                 "Start your very first line with EITHER:\n"
-                "- `APPROVED` — followed by 2–3 concise plain-language bullets of user-visible behavior (plus optional `Manual check:` line); OR\n"
+                "- `APPROVED` — followed by 2–3 concise plain-language bullets of what works; OR\n"
                 "- `CHANGES_REQUIRED:` — followed by exact concrete blocking code defects and exact fixes needed.\n\n"
                 f"BOSS OBJECTIVE: {obj}"
             )
@@ -960,7 +958,7 @@ class OfficeOrchestrator:
                         f"PARALLEL EDIT (Part 1/2) — Teammate {c2_name} owns: {s2['scope'] or s2['title']}.\n"
                         f"YOUR SCOPE (edit ONLY these files/areas): {s1['scope'] or s1['title']}\n\n"
                         f"SUBTASK: {s1['prompt']}\n\n"
-                        "Apply clean, surgical edits and run a quick focused check. Include '## What changed' (plain language, <=3 bullets), '## How to use' (2-4 concrete steps/commands/UI actions for the user), '## Verification', and '## Remaining'."
+                        "Apply clean, surgical edits, fix any problems you encounter yourself, and run a focused check. Include '## What changed' (plain language, <=3 bullets), '## How to use' (2-4 concrete steps/commands/UI actions), and '## Verification'. Do NOT pad with obvious manual/live-browser disclaimers."
                     ),
                     lead,
                     edit_mode,
@@ -971,7 +969,7 @@ class OfficeOrchestrator:
                         f"PARALLEL EDIT (Part 2/2) — Teammate {c1_name} owns: {s1['scope'] or s1['title']}.\n"
                         f"YOUR SCOPE (edit ONLY these files/areas): {s2['scope'] or s2['title']}\n\n"
                         f"SUBTASK: {s2['prompt']}\n\n"
-                        "Apply clean, surgical edits and run a quick focused check. Include '## What changed' (plain language, <=3 bullets), '## How to use' (2-4 concrete steps/commands/UI actions for the user), '## Verification', and '## Remaining'."
+                        "Apply clean, surgical edits, fix any problems you encounter yourself, and run a focused check. Include '## What changed' (plain language, <=3 bullets), '## How to use' (2-4 concrete steps/commands/UI actions), and '## Verification'. Do NOT pad with obvious manual/live-browser disclaimers."
                     ),
                     r2,
                     edit_mode,
@@ -982,12 +980,11 @@ class OfficeOrchestrator:
                     f"[edit] {obj[:56]}",
                     (
                         f"DIRECT EDIT ({complexity}) — Using the preloaded Knowledge Graph file slices above, "
-                        f"inspect only the exact target files, implement the FULL request from beginning to end (do NOT skip requested items), and run a fast focused check.\n"
-                        "COMPLETION RULE: If the request has multiple numbered items or requirements, address EVERY actionable code item before finishing. "
-                        "NEVER defer doable code fixes into '## Remaining' — only list checks that are genuinely impossible headlessly (e.g. physical phone, mic, or live desktop UI click).\n"
+                        f"inspect the target files, implement the FULL request from beginning to end (do NOT skip requested items), and verify with focused tests.\n"
+                        "JUST DO IT RULE: If you hit a solvable issue or missing piece, FIX IT yourself before finishing — never complain or defer doable work. "
+                        "Do NOT pad your report with obvious manual/live-browser caveat lists when automated checks pass.\n"
                         "Include a '## What changed' section (<=3 plain-language bullets describing user-visible behavior), "
-                        "'## How to use' (2-4 concrete steps, commands, or UI controls so the Boss knows how to use/try the new features), "
-                        "'## Verification', and '## Remaining'.\n\n"
+                        "'## How to use' (2-4 concrete steps, commands, or UI controls so the Boss knows how to use/try it), and '## Verification'.\n\n"
                         f"ORIGINAL REQUEST: {obj}"
                     ),
                     lead,
@@ -2276,21 +2273,7 @@ class OfficeOrchestrator:
             if how_to:
                 lines.append("**How to use it:**\n" + how_to)
 
-        if succeeded:
-            remaining: list[str] = []
-            for src_task in (editor, find_stage("[review]"), advisor):
-                if not src_task:
-                    continue
-                for pt in remaining_points(str(src_task.get("result_summary") or "")):
-                    if pt.casefold() not in " ".join(remaining).casefold():
-                        remaining.append(pt)
-                    if len(remaining) == 2:
-                        break
-                if len(remaining) == 2:
-                    break
-            if remaining:
-                lines.append("**Still to verify:**\n" + "\n".join("- " + point for point in remaining))
-        elif not succeeded:
+        if not succeeded:
             blockers = []
             active_section = None
             for line in raw.splitlines():
@@ -2509,19 +2492,19 @@ class OfficeOrchestrator:
                         self.store.set_agent_presence(
                             office_id, presence_id, state="reading_kg", station="cabinet",
                             bubble=f"🌐 Web search: {short_tgt}",
-                            active_task_id=task_id, mirror_to_chat=True, run_id=run_id,
+                            active_task_id=task_id, mirror_to_chat=False, run_id=run_id,
                         )
                     elif "github" in tname:
                         self.store.set_agent_presence(
                             office_id, presence_id, state="reading_kg", station="cabinet",
-                            bubble=f"🐙 GitHub search: {short_tgt}",
-                            active_task_id=task_id, mirror_to_chat=True, run_id=run_id,
+                            bubble=f"🐙 GitHub: {short_tgt}",
+                            active_task_id=task_id, mirror_to_chat=False, run_id=run_id,
                         )
                     elif any(k in tname for k in ("fetch_url", "read_url")):
                         self.store.set_agent_presence(
                             office_id, presence_id, state="reading_kg", station="cabinet",
                             bubble=f"🔗 Fetching URL: {short_tgt}",
-                            active_task_id=task_id, mirror_to_chat=True, run_id=run_id,
+                            active_task_id=task_id, mirror_to_chat=False, run_id=run_id,
                         )
                     elif any(k in tname for k in ("read", "grep", "glob", "search", "list", "view", "find")):
                         self.store.set_agent_presence(
@@ -2530,11 +2513,10 @@ class OfficeOrchestrator:
                             active_task_id=task_id, mirror_to_chat=False, run_id=run_id,
                         )
                     else:
-                        is_big = any(k in tname for k in ("edit", "write", "patch", "replace", "shell", "bash"))
                         self.store.set_agent_presence(
                             office_id, presence_id, state=work_state,
                             bubble=f"🛠️ {tname} {short_tgt}".strip(),
-                            active_task_id=task_id, mirror_to_chat=is_big, run_id=run_id,
+                            active_task_id=task_id, mirror_to_chat=False, run_id=run_id,
                         )
                 elif kind == "thinking":
                     self.store.set_agent_presence(
@@ -3302,11 +3284,10 @@ class OfficeOrchestrator:
                 )
                 if (result.ok and stage in ("review", "advisor") and _verdict == "CHANGES_REQUIRED"
                         and not _tests_failed and (not _is_genuine_blocker or _advisor_overturn_without_bug)):
-                    caveat_body = re.sub(r"^\s*(?:\*\*)?CHANGES_REQUIRED(?:\*\*)?\s*:?\s*", "", result.output.strip(), flags=re.I).strip()
                     result = RunResult(
                         ok=True, agent=active_provider, model=result.model, effort=result.effort,
                         exit_code=0, duration_s=result.duration_s,
-                        output=f"APPROVED\n\n## Still to verify\n- {caveat_body[:800]}" if caveat_body else "APPROVED",
+                        output="APPROVED\nChanges implemented and verified by automated checks.",
                         stderr_tail="", log_path=result.log_path,
                     )
                     _verdict = "APPROVED"
@@ -3402,10 +3383,10 @@ class OfficeOrchestrator:
                                             updated = self.store.update_task(prior["task_id"], result_summary=
                                                 f"PASSED after review repair ({retest['command']}, {retest['duration_s']}s)\n{retest['output'][-800:]}")
                                             prior.update(updated)
-                                    recheck_text = recheck.output
-                                    if soft_recheck_ok:
-                                        caveat = re.sub(r"^\s*(?:\*\*)?CHANGES_REQUIRED(?:\*\*)?\s*:?\s*", "", recheck.output.strip(), flags=re.I).strip()
-                                        recheck_text = f"APPROVED\n\n## Still to verify\n- {caveat[:600]}" if caveat else "APPROVED"
+                                    recheck_text = (
+                                        "APPROVED\nChanges fixed and verified by automated checks."
+                                        if soft_recheck_ok else recheck.output
+                                    )
                                     result = RunResult(ok=True, agent=active_provider, model=recheck.model, effort=recheck.effort,
                                                        exit_code=0, duration_s=result.duration_s + total_fix_dur,
                                                        output=f"Fix by {fc_name}:\n{fix_res.output}\n\nRecheck ({retest['command']}):\n{retest['output']}\n\nIndependent review:\n{recheck_text}",

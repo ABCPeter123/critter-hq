@@ -396,7 +396,7 @@ class TestOrchestrator(unittest.TestCase):
         self.assertIn("Calls can now start with your confirmation", report)
         self.assertIn("Jarvis can process live call audio", report)
         self.assertIn("8 automated tests passed", report)
-        self.assertIn("A real phone call has not been tested", report)
+        self.assertNotIn("**Still to verify:**", report)
         self.assertLess(len(report), 1000)
 
     def test_incomplete_report_explains_work_and_remaining_blockers(self) -> None:
@@ -567,8 +567,9 @@ class TestOrchestrator(unittest.TestCase):
         self.assertEqual(result["status"], "completed")
         msgs = self.store.list_messages(oid, limit=20)
         final_msg = next(m for m in msgs if m["msg_type"] == "final_report")
-        self.assertIn("**Still to verify:**", final_msg["body"])
-        self.assertIn("live JARVIS session", final_msg["body"])
+        # Completed reports stay crisp and noise-free without nagging 'Still to verify' caveat lists
+        self.assertNotIn("**Still to verify:**", final_msg["body"])
+        self.assertIn("**Outcome:**", final_msg["body"])
 
     def test_failed_report_separates_verified_work_from_unverified_and_next_step(self) -> None:
         orch = OfficeOrchestrator(self.store, runner=FakeRunner())
@@ -712,7 +713,7 @@ class TestOrchestrator(unittest.TestCase):
         # Pure manual/physical-device verification caveats neither waste a repair call nor emit a false snag!
         self.assertTrue(ok)
         self.assertEqual(dispatch.call_count, 1)
-        self.assertIn('Still to verify', self.store.get_task(task['task_id'])['result_summary'])
+        self.assertTrue(self.store.get_task(task['task_id'])['result_summary'].startswith('APPROVED'))
 
     def test_stop_during_repair_does_not_start_retest_or_review(self) -> None:
         from critter_hq.runners.cli_runner import HeadlessCLIRunner
