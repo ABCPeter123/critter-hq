@@ -1369,6 +1369,43 @@ def snapshot_worktree(workspace: Path) -> str | None:
         return None
 
 
+def get_repo_brief_context(workspace: Path) -> str:
+    """Gather fast (<50ms), zero-token repo orientation for the Prompt Enhancer (branch, recent commits, handoff)."""
+    parts: list[str] = []
+    try:
+        br = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=str(workspace), capture_output=True, text=True, timeout=3,
+        )
+        if br.returncode == 0 and br.stdout.strip():
+            parts.append(f"Current git branch: {br.stdout.strip()}")
+        lg = subprocess.run(
+            ["git", "log", "-n", "5", "--oneline"],
+            cwd=str(workspace), capture_output=True, text=True, timeout=3,
+        )
+        if lg.returncode == 0 and lg.stdout.strip():
+            parts.append("Recent commits:\n" + lg.stdout.strip()[:700])
+        st = subprocess.run(
+            ["git", "status", "--short"],
+            cwd=str(workspace), capture_output=True, text=True, timeout=3,
+        )
+        if st.returncode == 0 and st.stdout.strip():
+            parts.append("Modified/untracked files:\n" + st.stdout.strip()[:500])
+    except Exception:
+        pass
+    for rel in ("docs/PROJECT_HANDOFF.md", "PROJECT_HANDOFF.md", "PROJECT_GRAPH.md", "README.md"):
+        fp = workspace / rel
+        if fp.is_file():
+            try:
+                head = fp.read_text(encoding="utf-8", errors="ignore").strip()[:1600]
+                if head:
+                    parts.append(f"=== {rel} (top) ===\n{head}")
+                    break
+            except OSError:
+                pass
+    return "\n\n".join(parts)[:2800]
+
+
 def get_git_diff_summary(
     workspace: Path,
     *,

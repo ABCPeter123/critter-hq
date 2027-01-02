@@ -44,6 +44,7 @@ from critter_hq.runners.cli_runner import (
     HeadlessCLIRunner,
     RunResult,
     get_git_diff_summary,
+    get_repo_brief_context,
     snapshot_worktree,
     snapshot_changed_file_hashes,
     get_live_qwen_ctx,
@@ -126,8 +127,11 @@ def _run_relevant_checks(workspace: Path, timeout_s: int, context: dict[str, Any
 def _actionable_code_finding(output: str) -> bool:
     """Only auto-repair specific implementation findings, not missing user/device access."""
     return bool(re.search(r"\b(?:bug|broken|crash(?:es)?|rejects?|returns?\s+(?:403|500)|"
-                          r"not\s+(?:wired|connected|implemented|supported)|missing\s+(?:endpoint|handler|validation|wiring)|"
-                          r"(?:endpoint|button|handler|route|code|function|implementation)\s+(?:fails?|is\s+missing|does\s+not|doesn't|cannot)|"
+                          r"not\s+(?:wired|connected|implemented|supported)|missing\s+(?:endpoint|handler|validation|wiring|guard)|"
+                          r"(?:endpoint|button|handler|route|code|function|implementation|parser)\s+(?:fails?|is\s+missing|does\s+not|doesn't|cannot|accepts?|explicitly\s+accepts?)|"
+                          r"still\s+(?:calls?|routes?|fails?|broken|empty)|unconditionally|despite\s+the\s+[\w -]+guard|"
+                          r"wrong\s+(?:walking\s+)?route|stale\s+(?:or\s+unrelated\s+)?route|bypass|path\s+traversal|"
+                          r"outside\s+the\s+allowed|leaves?\s+[\w`'.-]+\s+unchanged|fails?\s+silently|"
                           r"remains?\s+empty)\b", output or "", re.I))
 
 
@@ -161,6 +165,7 @@ def _is_genuine_review_blocker(output: str) -> bool:
             if re.search(
                 r"\b(?:has\s+not\s+been\s+(?:tested|performed|verified|run)|"
                 r"were\s+not\s+run|was\s+not\s+(?:tested|run|verified)|"
+                r"do(?:es)?\s+not\s+cover\s+these|"
                 r"not\s+(?:yet\s+)?(?:tested|verified|run)\s+(?:live|manually|on\s+a))\b",
                 s,
                 re.I,
@@ -173,16 +178,32 @@ def _is_genuine_review_blocker(output: str) -> bool:
     if _actionable_code_finding(body):
         return True
     return bool(re.search(
-        r"\b(?:syntax\s+error|traceback|unhandled\s+exception|regression|wrong\s+id|invented|"
-        r"security|vulnerability|bypass|path\s+traversal|outside\s+the\s+allowed|"
-        r"wrong\s+(?:walking\s+)?route|stale\s+(?:or\s+unrelated\s+)?route|"
+        r"\b(?:syntax\s+error|traceback|unhandled\s+exception|"
+        r"(?:causes?|introduces?|introduced)\s+(?:a\s+)?regression|regression\s+in|"
+        r"wrong\s+id|invented\s+model|"
+        r"security\s+(?:flaw|issue|bug|vulnerability)|vulnerability|"
         r"failing\s+tests?|tests?\s+failed|assertion\s*error|"
-        r"leaves?\s+[\w`'.-]+\s+unchanged|consequential\s+external\s+action|"
-        r"still\s+(?:routes?\s+incorrectly|failing|broken|empty)|fails?\s+silently|"
+        r"consequential\s+external\s+action|"
         r"does\s+not\s+work|missing\s+requirement)\b",
         body,
         re.I,
     ))
+
+
+def _should_enhance_prompt(objective: str, tasks: list[dict[str, Any]]) -> bool:
+    """Return True when a user prompt is casual/brief enough to benefit from Prompt Enhancer translation.
+    Skips already-structured multi-item specs and trivial short lookups."""
+    text = " ".join((objective or "").strip().split())
+    if not text or len(text) < 6:
+        return False
+    # Skip if the user already pasted a detailed multi-step numbered brief
+    if len(text) >= 420 and re.search(r"\b1\.\s", text) and re.search(r"\b2\.\s", text):
+        return False
+    # Skip trivial short non-edit lookup questions ("how do i run jarvis?")
+    has_edit = any(t.get("mode") in ("edit", "full") for t in tasks)
+    if not has_edit and is_read_only_question(text) and len(text) < 120 and not is_bug_diagnosis_question(text):
+        return False
+    return True
 
 
 MAX_CONTINUATION_WAVES = 5
@@ -1485,6 +1506,117 @@ class OfficeOrchestrator:
         )
         return True
 
+    def _maybe_enhance_objective(
+        self,
+        *,
+        office_id: str,
+        run_id: str,
+        workspace: Path,
+        raw_objective: str,
+        tasks: list[dict[str, Any]],
+        settings: dict[str, Any],
+        thread_memory: str,
+        allow_high_cost: bool,
+        timeout_s: int,
+    ) -> str:
+        """Translate a casual user prompt into a crisp, repo-aware structured engineering brief
+        (fast single-turn context-only call on a lightweight paid agent) before delegating to the crew."""
+        if not settings.get("tuning", {}).get("enhance_prompts", True):
+            return ""
+        if not (isinstance(self.runner, HeadlessCLIRunner) or bool(getattr(self.runner, "enable_prompt_enhancer", False))):
+            return ""
+        if not _should_enhance_prompt(raw_objective, tasks):
+            return ""
+
+        eff_settings, quota_status = self._effective_settings_for_quotas(settings)
+        balanced = choose_balanced_editor_order(eff_settings, quota_status)
+        prov = next((p for p in balanced if p in ("gemini", "codex")), None)
+        if not prov:
+            return ""
+        mod = "gemini-4-hydrogen" if prov == "gemini" else "gpt-6-luna"
+        eff = "low"
+        cname = CREW_BY_ID[prov].creature_name
+
+        repo_ctx = get_repo_brief_context(workspace)
+        kg_hint = build_context_packet(self.store, office_id, raw_objective, max_chars=1200)["packet"]
+        has_edit = any(t.get("mode") in ("edit", "full") for t in tasks)
+        mode_note = "CODE / IMPLEMENTATION / VERIFICATION TASK" if has_edit else "READ-ONLY ANALYSIS / QUESTION"
+
+        translator_prompt = (
+            "STAGE [enhance] — Fast single-turn Prompt Translator. Do NOT call tools or open files.\n"
+            "Rewrite the Boss's casual request into a crystal-clear, actionable, repo-aware engineering directive "
+            "for the coding crew — concise (~150-300 words, max 1600 chars), concrete, and directly executable.\n"
+            "Rules:\n"
+            "1. Preserve ALL exact user intent, error logs, file paths, commands, and special keywords (like `swarm`, `zerg`, `keep looping`) verbatim.\n"
+            "2. Use the Repo Context & Chat Memory below to avoid repeating work already in recent commits, name the right active git branch/files/harnesses, "
+            "and remind the crew to use authenticated CLI tools (e.g., `gh` CLI in PowerShell) instead of giving up on blocked MCP tools or doing doc-only edits.\n"
+            "3. Break edit requests into 2-4 concrete numbered deliverables with clear acceptance criteria and verification commands.\n"
+            "4. Never turn a read-only question into a file edit. Output ONLY the enhanced prompt text (no preamble like 'Here is the enhanced prompt:').\n\n"
+            f"MODE: {mode_note}\n"
+            f"=== BOSS RAW PROMPT ===\n{raw_objective}\n\n"
+            + (f"=== RECENT CHAT MEMORY ===\n{thread_memory[:1000]}\n\n" if thread_memory else "")
+            + (f"=== REPO ORIENTATION ===\n{repo_ctx}\n\n" if repo_ctx else "")
+            + (f"=== TOP WORKSPACE FILES ===\n{kg_hint[:1000]}\n" if kg_hint else "")
+        )
+
+        self.store.set_agent_presence(
+            office_id, "orchestrator", state="waking", station="boss_desk",
+            bubble=f"Polishing your prompt with {cname}...",
+        )
+        t0 = time.monotonic()
+        res = self._dispatch_once(
+            office_id=office_id,
+            run_id=run_id,
+            task_id=tasks[0]["task_id"],
+            workspace=workspace,
+            provider=prov,
+            model_name=mod,
+            eff_name=eff,
+            mode="read-only",
+            prompt=translator_prompt,
+            presence_id=prov,
+            creature=cname,
+            work_state="reviewing",
+            allow_high_cost=allow_high_cost,
+            timeout_s=min(timeout_s, 45),
+            original_task_prompt=translator_prompt,
+            context_only=True,
+        )
+        self.store.set_agent_presence(office_id, prov, state="sleeping", station="nap_zone", bubble="Zzz...")
+        with self._cancel_lock:
+            if run_id in self._cancelled_runs:
+                return ""
+        if not res.ok:
+            return ""
+        enhanced = (res.output or "").strip()
+        enhanced = re.sub(r"^(?:here(?:'s| is) the enhanced prompt:?\s*)", "", enhanced, flags=re.I).strip()
+        if len(enhanced) < 30 or len(enhanced) > 3500:
+            return ""
+        dur = round(time.monotonic() - t0, 1)
+        self.store.post_message(
+            office_id=office_id,
+            run_id=run_id,
+            sender="Pip",
+            recipient="all",
+            msg_type="chat",
+            subject="Enhanced Directive",
+            body=f"✨ **Enhanced Directive** (translated by {cname} in {dur}s):\n\n{enhanced}",
+        )
+        # Inject the upgraded directive into all pending tasks for this run!
+        for t in tasks:
+            if str(t.get("title") or "").startswith("[test]"):
+                continue
+            updated_prompt = (
+                f"=== ENHANCED ENGINEERING DIRECTIVE ===\n{enhanced}\n\n"
+                f"=== ORIGINAL TASK ===\n{t['prompt']}"
+            )
+            self.store.conn.execute(
+                "UPDATE tasks SET prompt = ? WHERE task_id = ?",
+                (updated_prompt, t["task_id"]),
+            )
+        self.store.conn.commit()
+        return enhanced
+
     def execute_run(
         self,
         *,
@@ -1527,9 +1659,26 @@ class OfficeOrchestrator:
         )
 
         index_office_workspace(self.store, office_id, workspace)
+        # Optional Prompt Enhancer layer: translate casual Boss prompts into crisp, repo-aware engineering briefs!
+        initial_tasks = self.store.list_tasks(office_id, run_id=run_id)
+        enhanced_objective = ""
+        if initial_tasks:
+            enhanced_objective = self._maybe_enhance_objective(
+                office_id=office_id,
+                run_id=run_id,
+                workspace=workspace,
+                raw_objective=objective_text,
+                tasks=initial_tasks,
+                settings=settings,
+                thread_memory=thread_memory,
+                allow_high_cost=high_ok,
+                timeout_s=eff_timeout,
+            )
+        effective_objective = enhanced_objective or objective_text
         # Preserve recent requests and outcomes in a bounded per-chat handoff.
         run_context: dict[str, Any] = {
-            "objective": objective_text,
+            "objective": effective_objective,
+            "raw_objective": objective_text,
             "thread_id": thread_id,
             "thread_memory": thread_memory,
             "last_editor_provider": None,
@@ -1547,7 +1696,7 @@ class OfficeOrchestrator:
         all_succeeded = True
         continuation_wave = 0
         continuation_allowed = (
-            _is_long_running_objective(objective_text)
+            (_is_long_running_objective(objective_text) or _is_long_running_objective(effective_objective))
             and (isinstance(self.runner, HeadlessCLIRunner) or bool(getattr(self.runner, "enable_continuation", False)))
         )
         with concurrent.futures.ThreadPoolExecutor(max_workers=5, thread_name_prefix="critter-worker") as pool:
@@ -1647,7 +1796,7 @@ class OfficeOrchestrator:
                                 office_id=office_id,
                                 run_id=run_id,
                                 workspace=workspace,
-                                objective=objective_text,
+                                objective=effective_objective,
                                 tasks=tasks,
                                 wave_index=continuation_wave + 1,
                                 settings=settings,
@@ -1980,15 +2129,22 @@ class OfficeOrchestrator:
                 ),
                 None,
             )
+            def _safe_trim_fences(chunk: str, limit: int = 1400) -> str:
+                trimmed = chunk[:limit].rstrip()
+                if trimmed.count("```") % 2 == 1:
+                    cut = trimmed.rfind("```")
+                    trimmed = trimmed[:cut].rstrip()
+                return trimmed
+
             if start is not None:
                 end = next((i for i in range(start, len(lines)) if lines[i].strip().startswith("#")), len(lines))
                 body = "\n".join(lines[start:end]).strip()
                 if body:
-                    return body[:1400]
+                    return _safe_trim_fences(body, 1400)
             # Fallback: capture trailing "To start / To run / Run ..." instructions & fenced command blocks (e.g. PowerShell)
             m = re.search(r"(?ims)^(?:to (?:start|run|use|open|launch)[^\n]*:\s*\n(?:.*?\n)*?```[\s\S]*?```(?:\s*\n+(?:to (?:start|run|use|open|launch)[^\n]*:\s*\n)?```[\s\S]*?```)*)", text)
             if m:
-                return m.group(0).strip()[:1400]
+                return _safe_trim_fences(m.group(0).strip(), 1400)
             return ""
 
         def remaining_points(raw: str) -> list[str]:
@@ -3146,15 +3302,15 @@ class OfficeOrchestrator:
                                        stderr_tail=result.output, log_path=result.log_path)
                 repair_authorized = any(t.get("mode") in ("edit", "full") for t in by_id.values())
                 should_repair = (stage in ("review", "advisor") and _verdict == "CHANGES_REQUIRED"
-                                 and repair_authorized and _actionable_code_finding(result.output))
+                                 and repair_authorized and (_actionable_code_finding(result.output) or _is_genuine_review_blocker(result.output)))
                 if should_repair:
                     ctx_bag.setdefault("pipeline_state", {})["review_status"] = "CHANGES_REQUIRED"
                     fix_ladder = build_stage_escalation_ladder("edit", settings, mode="edit", allow_high_cost=allow_high_cost)
-                    # One repair and one independent re-review; do not restart the paid review loop.
-                    eligible = [c for c in fix_ladder if c["effort"] in ("local", "low")
-                                and c["provider"] != active_provider]
-                    fix_order = ([c for c in eligible if c["provider"] != "qwen"]
-                                 + [c for c in eligible if c["provider"] == "qwen"])[:1]
+                    # One medium-effort repair on the alternate paid agent and one independent re-review.
+                    eligible = [c for c in fix_ladder if c["provider"] != active_provider]
+                    paid_rep = [dict(c, effort="medium") for c in eligible if c["provider"] in ("gemini", "codex")]
+                    local_rep = [c for c in eligible if c["provider"] == "qwen"]
+                    fix_order = (paid_rep + local_rep)[:1]
                     fixed_ok = False
                     last_fix_err = "No repair attempted yet."
                     review_feedback = result.output[:3500]

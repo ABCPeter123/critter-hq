@@ -1589,6 +1589,96 @@ class TestOrchestrator(unittest.TestCase):
         self.assertIn("do NOT skip requested items", t_edit[0]["prompt"])
         self.assertIn("NO TOOLS AVAILABLE", t_edit[2]["prompt"])
 
+    def test_review_edge_case_finding_triggers_auto_repair_instead_of_dead_end_snag(self) -> None:
+        from critter_hq.runners.cli_runner import HeadlessCLIRunner
+        from critter_hq.orchestrator.engine import _actionable_code_finding
+        bolt_review = (
+            "CHANGES_REQUIRED:\n"
+            "- “How do I get from home to work?” is classified as chat, but `_run_single` still calls `direct_maps_route` unconditionally.\n"
+            "- The new standalone directions parser accepts a destination containing a second action. Add a multi-step guard and regression cases for both issues."
+        )
+        self.assertTrue(_actionable_code_finding(bolt_review))
+
+        orch = OfficeOrchestrator(self.store, runner=HeadlessCLIRunner())
+        oid = self.office["office_id"]
+        _, tasks = orch.plan_tasks(office_id=oid, objective="Fix maps routing", strategy="smart", mode="edit")
+        rev_task = next(t for t in tasks if t["title"].startswith("[review]"))
+        def _res(out, agent="codex"):
+            return RunResult(True, agent, "fake", "medium", 0, 0.01, out)
+        with mock.patch.object(
+            orch,
+            "_dispatch_once",
+            side_effect=[_res(bolt_review, "codex"), _res("Fixed both parser guards and added 2 tests.", "gemini"), _res("APPROVED\nBoth edge cases are fixed.", "codex")],
+        ) as dispatch, \
+             mock.patch("critter_hq.orchestrator.engine.run_deterministic_test_stage",
+                        return_value={"ok": True, "command": "unittest", "output": "Ran 52 tests in 1s\n\nOK", "duration_s": 1.0}), \
+             mock.patch("critter_hq.orchestrator.engine.get_git_diff_summary",
+                        return_value={"changed_files": ["app.py"], "diff": "+guard"}):
+            ok = orch._run_single_task(
+                office_id=oid, workspace=self.ws, task=rev_task, presence_id="codex",
+                is_ephemeral=False, by_id={t["task_id"]: t for t in tasks}, settings=self.office["settings"],
+                effort_override=None, allow_high_cost=False, timeout_s=10, run_context={"objective": "Fix maps routing"},
+            )
+        self.assertTrue(ok)
+        self.assertEqual([c.kwargs["mode"] for c in dispatch.call_args_list], ["read-only", "edit", "read-only"])
+        self.assertEqual(dispatch.call_args_list[1].kwargs["eff_name"], "medium")
+
+    def test_prompt_enhancer_translates_casual_prompt_and_respects_toggle(self) -> None:
+        from critter_hq.orchestrator.engine import _should_enhance_prompt
+        self.assertTrue(_should_enhance_prompt("continue working on solidworks", [{"mode": "edit"}]))
+        self.assertFalse(_should_enhance_prompt("how do i run jarvis?", [{"mode": "read-only"}]))
+        long_structured = "Continue building on commit c3c299b.\n1. Build live simulator.\n2. Expand dataset.\n" + ("x" * 400)
+        self.assertFalse(_should_enhance_prompt(long_structured, [{"mode": "edit"}]))
+
+        class EnhancerRunner(FakeRunner):
+            enable_prompt_enhancer = True
+
+            def execute(self, **kwargs):
+                res = super().execute(**kwargs)
+                if "STAGE [enhance]" in str(kwargs.get("prompt") or ""):
+                    res.output = (
+                        "1. Check out the active Stage 10 branch and avoid doc-only edits on main.\n"
+                        "2. Run the live check via gh CLI and fix the concrete UI occlusion bug.\n"
+                        "3. Run automated tests and report exact verification commands."
+                    )
+                return res
+
+        runner = EnhancerRunner()
+        orch = OfficeOrchestrator(self.store, runner=runner)
+        oid = self.office["office_id"]
+        run, _ = orch.plan_tasks(office_id=oid, objective="continue working on solidworks", strategy="smart", mode="edit")
+        res = orch.execute_run(office_id=oid, run_id=run["run_id"])
+        self.assertEqual(res["status"], "completed")
+        self.assertTrue(any("STAGE [enhance]" in str(c["prompt"]) for c in runner.calls))
+        edit_call = next(c for c in runner.calls if c["mode"] == "edit")
+        self.assertIn("ENHANCED ENGINEERING DIRECTIVE", str(edit_call["prompt"]))
+        self.assertIn("Check out the active Stage 10 branch", str(edit_call["prompt"]))
+        msgs = self.store.list_messages(oid, limit=25)
+        self.assertTrue(any("Enhanced Directive" in (m.get("body") or "") for m in msgs))
+
+        # When toggled OFF in Pip tuning, enhancer does not run
+        self.store.update_office_settings(oid, {"tuning": {"enhance_prompts": False}})
+        runner2 = EnhancerRunner()
+        orch2 = OfficeOrchestrator(self.store, runner=runner2)
+        run2, _ = orch2.plan_tasks(office_id=oid, objective="continue working on solidworks", strategy="smart", mode="edit")
+        res2 = orch2.execute_run(office_id=oid, run_id=run2["run_id"])
+        self.assertEqual(res2["status"], "completed")
+        self.assertFalse(any("STAGE [enhance]" in str(c["prompt"]) for c in runner2.calls))
+
+    def test_usage_block_never_leaves_unclosed_code_fence(self) -> None:
+        orch = OfficeOrchestrator(self.store, runner=FakeRunner())
+        ed_out = (
+            "## What changed\n- Added prompt simulator.\n\n"
+            "## How to use\nRun:\n```powershell\npython sim.py\n```\n"
+            + ("More details about simulator options and flags.\n" * 35)
+            + "```powershell\npython sim.py --all\n```\n"
+        )
+        rep = orch._compose_pip_final_report(
+            objective="Simulator", succeeded=True, settings={},
+            tasks=[{"title": "[edit] Sim", "mode": "edit", "status": "completed", "result_summary": ed_out}],
+        )
+        self.assertEqual(rep.count("```") % 2, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

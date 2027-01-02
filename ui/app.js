@@ -412,10 +412,11 @@
   function renderPipControls() {
     if (!currentSettings || !modelCatalog) return;
     const adaptiveOn = currentSettings.tuning?.adaptive_effort !== false;
+    const enhanceOn = currentSettings.tuning?.enhance_prompts !== false;
     const provMeta = [
       { id: "gemini", emoji: "🐰", name: "Nova · Gemini", role: "Primary Editor & Mapper" },
       { id: "codex", emoji: "🦊", name: "Bolt · Codex", role: "Independent Reviewer & Fixer" },
-      { id: "qwen", emoji: "🐹", name: "Mochi · Qwen", role: "Free Local Q&A & Fallback" },
+      { id: "qwen", emoji: "🐹", name: "Mochi · Qwen", role: "Free Local Fallback" },
       { id: "claude", emoji: "🐱", name: "Sage · Claude", role: "Scarce Reserve Escalation" },
     ];
 
@@ -429,8 +430,21 @@
           </label>
         </div>
         <div class="helper-text">${adaptiveOn
-          ? "Live: Simple/Mod → <b>hydrogen / sol</b> · Complex → <b>helium / sol</b> · Rare Rescue → <b>neon / astra</b>."
+          ? "Live: Simple → <b>hydro/terra (med)</b> · Mod/Complex → <b>helium/sol (med/high)</b> · Rare Rescue → <b>neon</b>."
           : "Manual mode: locked to exact models & effort dropdowns below."
+        }</div>
+      </div>
+      <div class="rule-row" style="background:#f3f8ff;border-color:#cdddf4">
+        <div class="rule-top">
+          <strong>✨ Prompt Enhancer (Auto-Translate)</strong>
+          <label class="switch">
+            <input type="checkbox" id="pipEnhanceToggle" ${enhanceOn ? "checked" : ""} />
+            <span>${enhanceOn ? "ON (Auto)" : "OFF (Raw)"}</span>
+          </label>
+        </div>
+        <div class="helper-text">${enhanceOn
+          ? "Translates casual prompts into detailed, repo-aware engineering briefs before delegating (~3–5s)."
+          : "Off: sends your exact raw prompt directly to the crew without translation."
         }</div>
       </div>`;
 
@@ -467,6 +481,10 @@
     const adaptEl = byId("pipAdaptiveToggle");
     if (adaptEl) {
       adaptEl.addEventListener("change", () => saveSettingsPatch({ tuning: { adaptive_effort: adaptEl.checked } }));
+    }
+    const enhanceEl = byId("pipEnhanceToggle");
+    if (enhanceEl) {
+      enhanceEl.addEventListener("change", () => saveSettingsPatch({ tuning: { enhance_prompts: enhanceEl.checked } }));
     }
     providerRulesBox.querySelectorAll("[data-prov-toggle]").forEach((el) => {
       el.addEventListener("change", () => saveSettingsPatch({ providers: { [el.dataset.provToggle]: { enabled: el.checked } } }));

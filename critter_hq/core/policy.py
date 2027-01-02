@@ -353,6 +353,7 @@ DEFAULT_OFFICE_SETTINGS: dict[str, Any] = {
         "allow_high_cost": False,
         "adaptive_effort": True,
         "auto_git_push": True,
+        "enhance_prompts": True,
     },
     "extra_folders": [],
 }
@@ -404,6 +405,8 @@ def merge_office_settings(saved: dict[str, Any] | None) -> dict[str, Any]:
             merged["tuning"]["adaptive_effort"] = bool(tuning["adaptive_effort"])
         if "auto_git_push" in tuning:
             merged["tuning"]["auto_git_push"] = bool(tuning["auto_git_push"])
+        if "enhance_prompts" in tuning:
+            merged["tuning"]["enhance_prompts"] = bool(tuning["enhance_prompts"])
     if isinstance(saved.get("extra_folders"), list):
         seen_f: set[str] = set()
         clean_folders: list[str] = []
